@@ -408,7 +408,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
             val approved = action["approved"]?.jsonPrimitive?.booleanOrNull ?: true
             val editedInput = action["editedToolInput"]?.jsonPrimitive?.contentOrNull
             val nextStatus = if (approved) ToolCallStatus.RUNNING else ToolCallStatus.CANCELLED
-            updateTurn(turns, id) { turn ->
+            updateTurn(turns, id, createIfMissing = false) { turn ->
                 val parts = turn.parts.map { part ->
                     if (part is ChatPart.ToolCall && part.id == callId) {
                         part.copy(
@@ -427,7 +427,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
             val callId = action["toolCallId"]?.jsonPrimitive?.contentOrNull ?: return turns
             val approved = action["approved"]?.jsonPrimitive?.booleanOrNull ?: true
             val nextStatus = if (approved) ToolCallStatus.COMPLETED else ToolCallStatus.CANCELLED
-            updateTurn(turns, id) { turn ->
+            updateTurn(turns, id, createIfMissing = false) { turn ->
                 val parts = turn.parts.map { part ->
                     if (part is ChatPart.ToolCall && part.id == callId) {
                         part.copy(status = nextStatus)
@@ -462,7 +462,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
         "chat/toolCallAuthResolved" -> {
             val id = turnId ?: turns.lastOrNull()?.id ?: return turns
             val callId = action["toolCallId"]?.jsonPrimitive?.contentOrNull ?: return turns
-            updateTurn(turns, id) { turn ->
+            updateTurn(turns, id, createIfMissing = false) { turn ->
                 val parts = turn.parts.map { part ->
                     if (part is ChatPart.ToolCall && part.id == callId) {
                         part.copy(status = ToolCallStatus.RUNNING, authDescription = "")
@@ -806,12 +806,17 @@ fun AhpParser.mergeDeltaBypassTurns(
 private fun updateTurn(
     turns: List<ChatTurn>,
     turnId: String,
+    // Actions that only update an existing part must not invent a turn: the placeholder had no content,
+    // stayed "active" forever and later hid the real turn when it was loaded.
+    createIfMissing: Boolean = true,
     transform: (ChatTurn) -> ChatTurn
 ): List<ChatTurn> {
     val idx = turns.indexOfFirst { it.id == turnId }
     return if (idx >= 0) {
         turns.toMutableList().apply { this[idx] = transform(this[idx]) }
-    } else {
+    } else if (createIfMissing) {
         turns + transform(ChatTurn(id = turnId, isActive = true))
+    } else {
+        turns
     }
 }

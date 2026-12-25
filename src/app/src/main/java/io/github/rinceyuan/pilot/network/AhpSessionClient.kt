@@ -124,6 +124,8 @@ class AhpSessionClient(
 
     /** Terminal (uri to title) / automation catalogue the open UI sheet wants; re-subscribed after a reconnect. */
     @Volatile internal var wantedTerminal: Pair<String, String>? = null
+    /** Bumped by closeTerminal(); a createTerminal that finishes after the sheet closed must not open it. */
+    @Volatile internal var terminalOpenGeneration = 0L
     @Volatile internal var automationsWanted = false
     internal val lastCursorReplyMs = ConcurrentHashMap<String, Long>()
 
@@ -183,6 +185,8 @@ class AhpSessionClient(
     private val githubRefsParseMemo = LastValueMemo<JsonElement?, List<GitHubReferenceItem>>()
     @Volatile
     internal var currentChangesetUri: String? = null
+    /** Bumped by every openChangeset / closeChangeset; an older open's late result is discarded. */
+    internal val changesetRequestGen = AtomicLong(0L)
     @Volatile
     internal var sessionChangesetDescriptors: List<ChangesetDescriptor> = emptyList()
     @Volatile
@@ -409,6 +413,12 @@ class AhpSessionClient(
 
     fun isConnectedToHost(envId: String): Boolean =
         webSocket != null && connectedEnvId == envId
+
+    fun clearTrimmedHistoryMarker() {
+        _state.update {
+            if (it.turnsNextCursor == io.github.rinceyuan.pilot.data.TRIMMED_HISTORY_CURSOR) it.copy(turnsNextCursor = null) else it
+        }
+    }
 
     /** Chats attached via the delta-bypass path because they looked heavy (tokens / checkpoints), not measured. */
     internal val proactiveBypassChatUris: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
@@ -839,7 +849,9 @@ class AhpSessionClient(
             sessionTitle = s.sessionTitle,
             workingDirectory = s.workingDirectory,
             turns = s.turns.takeLast(MAX_CACHED_TURNS_PER_SESSION),
-            turnsNextCursor = s.turnsNextCursor,
+            turnsNextCursor = if (s.turns.size > MAX_CACHED_TURNS_PER_SESSION) {
+                io.github.rinceyuan.pilot.data.TRIMMED_HISTORY_CURSOR
+            } else s.turnsNextCursor,
             pendingMessages = s.pendingMessages,
             selectedModelId = s.selectedModelId,
             selectedReasoningEffort = s.selectedReasoningEffort,
@@ -864,8 +876,10 @@ class AhpSessionClient(
         }
         val disk = snapshotDiskCache
         if (disk != null && snapshot.turns.isNotEmpty()) {
+            // Taken now so a clear / evict requested right after (logout, dispose) wins even if it runs first.
+            val generation = disk.writeGeneration(snapshot.sessionUri)
             backfillScope.launch {
-                disk.save(snapshot)
+                disk.save(snapshot, generation)
             }
         }
     }

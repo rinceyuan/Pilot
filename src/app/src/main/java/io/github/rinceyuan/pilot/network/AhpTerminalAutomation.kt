@@ -211,8 +211,12 @@ private fun AhpSessionClient.answerCursorQuery(channel: String) {
 }
 
 fun AhpSessionClient.closeTerminal() {
+    // A session switch resets terminalView before the sheet is disposed; the host-side subscription (still
+    // streaming output on the reused socket) is then only known from wantedTerminal.
+    val wanted = wantedTerminal?.first
     wantedTerminal = null
-    val uri = _state.value.terminalView.uri ?: return
+    terminalOpenGeneration++
+    val uri = _state.value.terminalView.uri ?: wanted ?: return
     pendingExtraActions.remove(uri)
     runCatching { rpcNotify("unsubscribe", buildJsonObject { put("channel", uri) }) }
     _state.update { it.copy(terminalView = TerminalViewState()) }
@@ -242,6 +246,7 @@ fun AhpSessionClient.sendTerminalInput(data: String): Boolean {
 suspend fun AhpSessionClient.createClientTerminal(cwdPath: String?) {
     val clientId = currentClientId ?: error("尚未连接宿主机")
     val uri = "ahp-terminal:/pilot-${UUID.randomUUID()}"
+    val generation = terminalOpenGeneration
     rpcCall(
         "createTerminal",
         buildJsonObject {
@@ -259,6 +264,12 @@ suspend fun AhpSessionClient.createClientTerminal(cwdPath: String?) {
         timeoutMs = 15_000
     )
     val winDir = cwdPath?.trim()?.takeIf { Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(it) }?.replace('/', '\\')
+    if (terminalOpenGeneration != generation) {
+        // The sheet closed while the shell was being created: opening it now would leave an orphan
+        // subscription that every reconnect restores. Dispose the unused shell instead.
+        runCatching { rpcCall("disposeTerminal", buildJsonObject { put("channel", uri) }, timeoutMs = 10_000) }
+        return
+    }
     openTerminal(uri, "Pilot 终端", pendingCmdCwd = winDir)
 }
 

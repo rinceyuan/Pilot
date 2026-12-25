@@ -1689,6 +1689,7 @@ suspend fun AhpSessionClient.loadOlderTurns(): Int {
     val sessionUri = subscription.sessionUri
     val chatUri = subscription.chatUri
     val cursor = _state.value.turnsNextCursor?.takeIf { it.isNotBlank() } ?: return 0
+    if (cursor == io.github.rinceyuan.pilot.data.TRIMMED_HISTORY_CURSOR) return 0
     if (_state.value.isLoadingOlderTurns) return 0
     val turnsCountBefore = _state.value.turns.size
     _state.update { it.copy(isLoadingOlderTurns = true) }

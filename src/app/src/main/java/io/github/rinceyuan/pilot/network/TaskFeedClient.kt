@@ -45,6 +45,12 @@ class TaskFeedClient(
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
+    /** Set when the feed stopped because GitHub rejected the token (HTTP 401); cleared by a new token. */
+    private val _authFailed = MutableStateFlow(false)
+    val authFailed: StateFlow<Boolean> = _authFailed.asStateFlow()
+    @Volatile
+    private var authFailedToken: String? = null
+
     @Volatile
     private var activeSocket: WebSocket? = null
     @Volatile
@@ -68,9 +74,20 @@ class TaskFeedClient(
         }
     }
 
+    /** The token was just accepted elsewhere (login, a successful REST refresh): allow the feed again. */
+    fun onTokenValidated(scope: CoroutineScope, token: String) {
+        if (authFailedToken != token) return
+        authFailedToken = null
+        _authFailed.value = false
+        start(scope, token)
+    }
+
     fun start(scope: CoroutineScope, token: String) {
         if (currentToken == token && loopJob?.isActive == true) return
+        // A rejected token stays rejected; retrying only kept the radio busy (also while the screen is off).
+        if (token == authFailedToken) return
         stop()
+        _authFailed.value = false
         currentToken = token
         loopJob = scope.launch {
             var backoffMs = 3_000L
@@ -106,6 +123,18 @@ class TaskFeedClient(
                     }
                 } catch (ce: CancellationException) {
                     throw ce
+                } catch (auth: CmcAuthException) {
+                    _isConnected.value = false
+                    if (auth.code == 401) {
+                        Log.w("TaskFeed", "Feed stopped: token rejected (HTTP 401)")
+                        authFailedToken = token
+                        _authFailed.value = true
+                        return@launch
+                    }
+                    // 403 (SSO / IP policy) may clear after a network change, which wakes this wait early.
+                    Log.w("TaskFeed", "Feed forbidden (HTTP 403); retrying in 10 min")
+                    if (sleepOrWake(10 * 60_000L)) manualReconnectRequested = false
+                    backoffMs = 3_000L
                 } catch (t: Throwable) {
                     Log.w("TaskFeed", "Feed connection error: ${t.message}")
                     _isConnected.value = false
@@ -211,6 +240,9 @@ class TaskFeedClient(
     }
 
     fun stop() {
+        // An explicit stop (logout) ends the block; a later login may reuse the same, now valid token.
+        authFailedToken = null
+        _authFailed.value = false
         backoffWake?.cancel()
         backoffWake = null
         manualReconnectRequested = false

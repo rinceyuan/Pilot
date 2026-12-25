@@ -34,9 +34,23 @@ class SessionSnapshotDiskCache internal constructor(
     private val lock = Any()
     private val json = Json { ignoreUnknownKeys = true }
 
-    internal fun save(snapshot: CachedSessionSnapshot) {
+    // Encoding and encrypting run outside [lock]; a save that started before clearAll() / evict() must not
+    // write the transcript back afterwards (logout wiped it, then the in-flight save restored it).
+    private var clearGeneration = 0L
+    private val evictGeneration = HashMap<String, Long>()
+
+    /** Capture synchronously when the save is requested; the save itself runs later on a pool thread. */
+    internal fun writeGeneration(sessionUri: String): Pair<Long, Long> = synchronized(lock) {
+        clearGeneration to (evictGeneration[sessionUri] ?: 0L)
+    }
+
+    internal fun save(
+        snapshot: CachedSessionSnapshot,
+        generation: Pair<Long, Long> = writeGeneration(snapshot.sessionUri)
+    ) {
         val activeCipher = cipher ?: return // Fail-closed: never persist plaintext transcripts
         if (snapshot.sessionUri.isBlank() || snapshot.turns.isEmpty()) return
+        val (startClearGen, startEvictGen) = generation
 
         // Agentic chats with many large tool calls overflow the file cap at full fidelity; shrink tool payloads
         // and the turn count instead of dropping the snapshot (a missing one forces a full multi-MB resubscribe).
@@ -66,6 +80,7 @@ class SessionSnapshotDiskCache internal constructor(
         if (bytes == null) return
 
         synchronized(lock) {
+            if (clearGeneration != startClearGen || (evictGeneration[snapshot.sessionUri] ?: 0L) != startEvictGen) return
             runCatching {
                 if (!cacheDir.exists()) cacheDir.mkdirs()
                 val target = fileForSession(snapshot.sessionUri)
@@ -116,6 +131,7 @@ class SessionSnapshotDiskCache internal constructor(
     fun evict(sessionUri: String?) {
         val cleanUri = sessionUri?.trim()?.takeIf { it.isNotEmpty() } ?: return
         synchronized(lock) {
+            evictGeneration[cleanUri] = (evictGeneration[cleanUri] ?: 0L) + 1
             runCatching {
                 val target = fileForSession(cleanUri)
                 if (target.exists()) target.delete()
@@ -127,6 +143,8 @@ class SessionSnapshotDiskCache internal constructor(
 
     fun clearAll() {
         synchronized(lock) {
+            clearGeneration++
+            evictGeneration.clear()
             runCatching {
                 cacheDir.listFiles()?.forEach { file ->
                     runCatching { file.delete() }
@@ -187,7 +205,9 @@ class SessionSnapshotDiskCache internal constructor(
             sessionTitle = snapshot.sessionTitle,
             workingDirectory = snapshot.workingDirectory,
             turns = trimmedTurns,
-            turnsNextCursor = snapshot.turnsNextCursor,
+            // Dropped turns cannot come back through replay, and the host cursor points before the original
+            // oldest turn; mark the history as trimmed so "load older" reloads it in full instead.
+            turnsNextCursor = if (snapshot.turns.size > maxTurns) TRIMMED_HISTORY_CURSOR else snapshot.turnsNextCursor,
             selectedModelId = snapshot.selectedModelId,
             selectedReasoningEffort = snapshot.selectedReasoningEffort,
             selectedContextTier = snapshot.selectedContextTier,
@@ -383,3 +403,6 @@ internal data class PersistedChatPartDto(
     val subagentSummary: String = "",
     val status: String = ""
 )
+
+/** turnsNextCursor of a cached snapshot whose oldest turns were trimmed; never sent to the host. */
+const val TRIMMED_HISTORY_CURSOR = "pilot:trimmed-history"

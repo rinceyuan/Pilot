@@ -96,6 +96,9 @@ class CmcApiClient(
                             403 -> "GitHub 权限不足或被企业策略拒绝 (HTTP 403)"
                             else -> "GitHub API 错误 (HTTP ${resp.code})"
                         }
+                        if (resp.code == 401 || resp.code == 403) {
+                            throw CmcAuthException(resp.code, "$prefix: ${raw.take(200)}")
+                        }
                         throw IllegalStateException("$prefix: ${raw.take(200)}")
                     }
                     if (attempt > 0 || elapsedMs >= 1000L) {
@@ -761,3 +764,6 @@ class CmcApiClient(
         }
     }
 }
+
+/** HTTP 401 / 403 from the GitHub API: retrying with the same token cannot succeed (401) or soon (403). */
+class CmcAuthException(val code: Int, message: String) : IllegalStateException(message)

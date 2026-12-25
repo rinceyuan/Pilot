@@ -1179,10 +1179,15 @@ suspend fun AhpSessionClient.forceDisposeTerminal(item: BackgroundWorkItem): Res
 /**
  * Disposes / closes the currently attached remote session on the Windows host.
  */
-suspend fun AhpSessionClient.disposeCurrentSession() {
-    val sessionUri = currentSessionUri ?: return
-    unsubscribeCurrent()
+suspend fun AhpSessionClient.disposeCurrentSession(expectedSessionUri: String? = null) {
+    // Returning quietly here made the caller report success (and hide the session) for a no-op.
+    val sessionUri = currentSessionUri ?: throw IllegalStateException("实时连接已断开，请重连后再销毁")
+    if (expectedSessionUri != null && expectedSessionUri != sessionUri) {
+        throw IllegalStateException("当前连接的会话已切换，未执行销毁")
+    }
+    // Dispose first: unsubscribing before a failed RPC left a chat that looked live but was detached.
     rpcCall("disposeSession", buildJsonObject { put("channel", sessionUri) })
+    unsubscribeCurrent()
     _state.update {
         it.copy(
             sessionUri = null,
@@ -1223,10 +1228,17 @@ suspend fun AhpSessionClient.openChangeset(uriOverride: String? = null, labelOve
     val sessionUri = currentSessionUri ?: return
     val sessionId = sessionUri.removePrefix("ahp-session:/").trim()
     val concreteDescs = _state.value.changesets.filter { !it.uriTemplate.contains("{") }
+    var requestGen = 0L
 
     suspend fun subscribeOne(targetUri: String, label: String): ChangesetViewerState {
-        val snapResp = rpcCall("subscribe", buildJsonObject { put("channel", targetUri) }, timeoutMs = 15_000).jsonObject
-        if (currentSessionUri != sessionUri) {
+        val snapResp = try {
+            rpcCall("subscribe", buildJsonObject { put("channel", targetUri) }, timeoutMs = 15_000).jsonObject
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            // The host may still complete the subscription; drop it so it does not keep streaming.
+            runCatching { rpcNotify("unsubscribe", buildJsonObject { put("channel", targetUri) }) }
+            throw ce
+        }
+        if (currentSessionUri != sessionUri || changesetRequestGen.get() != requestGen) {
             runCatching { rpcNotify("unsubscribe", buildJsonObject { put("channel", targetUri) }) }
             throw kotlinx.coroutines.CancellationException("Session switched while subscribing changeset")
         }
@@ -1257,6 +1269,7 @@ suspend fun AhpSessionClient.openChangeset(uriOverride: String? = null, labelOve
 
     val firstCandidate = candidates.first()
     closeChangeset()
+    requestGen = changesetRequestGen.incrementAndGet()
     _state.update {
         it.copy(
             changesetViewer = ChangesetViewerState(
@@ -1292,7 +1305,7 @@ suspend fun AhpSessionClient.openChangeset(uriOverride: String? = null, labelOve
             }
         }
         _state.update { s ->
-            if (s.sessionUri != sessionUri) return@update s
+            if (s.sessionUri != sessionUri || changesetRequestGen.get() != requestGen) return@update s
             val cur = s.changesetViewer
             val merged = if (cur.uri == parsed.uri && cur.files.isNotEmpty() && parsed.files.isEmpty()) {
                 parsed.copy(isLoading = false, files = cur.files, operations = cur.operations.ifEmpty { parsed.operations })
@@ -1398,6 +1411,7 @@ suspend fun AhpSessionClient.invokeChangesetOperation(
 }
 
 fun AhpSessionClient.closeChangeset() {
+    changesetRequestGen.incrementAndGet()
     currentChangesetUri?.let { uri ->
         runCatching { rpcNotify("unsubscribe", buildJsonObject { put("channel", uri) }) }
     }

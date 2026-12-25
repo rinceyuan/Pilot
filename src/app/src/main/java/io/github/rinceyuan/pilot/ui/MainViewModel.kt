@@ -497,10 +497,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // Re-read the chat snapshot on the current socket: a forced reconnect only resumes the transport
                 // or replays newer actions (the stale local state stays) and fails in-flight sends. Oversized
                 // chats keep their lightweight path instead of downloading the whole transcript.
-                val heavy = liveState.value.chatUri?.let {
-                    ahpClient.shouldUseLightweightAttach(it) || it in ahpClient.proactiveBypassChatUris
-                } == true || liveState.value.isOversizedWithoutHistory
-                openSession(session, fromAutoReconnect = true, reloadFullHistory = !heavy)
+                openSession(session, fromAutoReconnect = true, reloadFullHistory = !isCurrentChatHeavy())
             }
         }
         ahpClient.onModelCatalogMiss = { send ->
@@ -593,6 +590,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         // Observe Mission Control real-time TaskFeed WebSocket
+        viewModelScope.launch {
+            taskFeedClient.authFailed.collect { failed ->
+                if (failed) {
+                    _uiState.update { it.copy(sessionsError = "GitHub 登录凭据已失效 (HTTP 401)，请退出重新登录") }
+                }
+            }
+        }
         viewModelScope.launch {
             taskFeedClient.isConnected.collect { connected ->
                 _uiState.update { it.copy(taskFeedConnected = connected) }
@@ -1092,6 +1096,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         refreshDashboard()
+        taskFeedClient.onTokenValidated(viewModelScope, token)
         taskFeedClient.start(viewModelScope, token)
     }
 
@@ -1143,6 +1148,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         attachJob?.cancel()
         autoReconnectJob?.cancel()
         probeJob?.cancel()
+        // An in-flight prewarm would otherwise open and authenticate a host socket with the old token
+        // after disconnect() below.
+        prewarmJob?.cancel()
+        prewarmingHostId = null
         screenOffSuspendJob?.cancel()
         ahpSuspendedForScreenOff = false
         autoReconnectAttempts = 0
@@ -1379,6 +1388,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 reconcileSessionAttention(mergedInitial, envs)
+                // The REST calls just accepted this token, so a feed stopped by an earlier 401 may run again.
+                taskFeedClient.onTokenValidated(viewModelScope, token)
 
                 // Resolve any pending notification deep-link once sessions are loaded
                 val targetDeepLinkId = pendingDeepLinkSessionId
@@ -1971,7 +1982,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val targetUpdatedAt = activeSummary?.lastUpdatedAt
         viewModelScope.launch {
             try {
-                ahpClient.disposeCurrentSession()
+                ahpClient.disposeCurrentSession(activeSummary?.ahpResourceUri ?: liveState.value.sessionUri)
                 ahpClient.evictSessionSnapshot(activeSummary?.ahpResourceUri ?: liveState.value.sessionUri)
                 if (!targetId.isNullOrBlank()) {
                     tokenStore.markSessionDisposed(targetId, targetUpdatedAt)
@@ -2025,6 +2036,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadOlderTurns() {
+        if (liveState.value.turnsNextCursor == io.github.rinceyuan.pilot.data.TRIMMED_HISTORY_CURSOR) {
+            // Restored from a trimmed cache: the turns before it are only available from a full snapshot.
+            val session = _uiState.value.activeSessionSummary ?: return
+            if (isCurrentChatHeavy()) {
+                ahpClient.clearTrimmedHistoryMarker()
+                _uiState.update { it.copy(toastMessage = "该会话过大，更早的记录请在电脑端查看") }
+            } else {
+                openSession(session, fromAutoReconnect = true, reloadFullHistory = true)
+            }
+            return
+        }
         viewModelScope.launch {
             try {
                 ahpClient.loadOlderTurns()
@@ -2035,6 +2057,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+
+    /** Chats attached through the lightweight path; a full snapshot reload would download the whole transcript. */
+    private fun isCurrentChatHeavy(): Boolean =
+        liveState.value.chatUri?.let {
+            ahpClient.shouldUseLightweightAttach(it) || it in ahpClient.proactiveBypassChatUris
+        } == true || liveState.value.isOversizedWithoutHistory
 
     fun onAppBackgrounded() {
         Log.i(CONN_LOG_TAG, "app backgrounded")
@@ -2487,7 +2515,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val token = tokenStore.token
             val onlineHosts = _uiState.value.environments.filter { it.kind == "user-local" && it.status == "online" }
+            // From a chat the sheet belongs to the chat's host: connecting the main client to another host
+            // would detach the live session (and list / run that other machine's automations).
+            val chatHostId = _uiState.value.takeIf { it.screen == AppScreen.CHAT }?.activeSessionSummary?.environmentId
+            if (targetEnvId == null && chatHostId != null && onlineHosts.none { it.id == chatHostId }) {
+                toast("当前会话的宿主机不在线，无法查看自动化")
+                return@launch
+            }
             val desiredHost = targetEnvId?.let { id -> onlineHosts.firstOrNull { it.id == id } }
+                ?: chatHostId?.let { id -> onlineHosts.firstOrNull { it.id == id } }
                 ?: _uiState.value.selectedHostFilterId?.let { id -> onlineHosts.firstOrNull { it.id == id } }
                 ?: onlineHosts.firstOrNull()
             if (!token.isNullOrBlank() && desiredHost != null) {
@@ -2850,7 +2886,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Changeset Diff Viewer & Operations ---
 
     fun openChangeset(uriOverride: String? = null, labelOverride: String? = null) {
-        viewModelScope.launch {
+        changesetJob?.cancel()
+        changesetJob = viewModelScope.launch {
             ahpClient.openChangeset(uriOverride, labelOverride)
         }
     }
@@ -2871,6 +2908,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeChangeset() {
+        changesetJob?.cancel()
         ahpClient.closeChangeset()
     }
 
@@ -3367,6 +3405,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private var lastRejectionResyncAtMs = 0L
+    private var changesetJob: Job? = null
     private class FeedSessionPatch(val state: String?, val updatedAt: String?, val atMs: Long)
     private val feedSessionPatches = java.util.concurrent.ConcurrentHashMap<String, FeedSessionPatch>()
     @Volatile private var lastActiveTasksSummary: ActiveTasksSummary? = null
