@@ -338,6 +338,77 @@ sealed interface ChatInputAnswerPayload {
     data class SelectedMany(val optionIds: List<String>, val freeform: List<String> = emptyList()) : ChatInputAnswerPayload
 }
 
+/**
+ * Maps a notification quick-reply to answers for [request], or returns null when the text cannot answer it
+ * (several questions, or a choice / number the text does not match). Choices match an option label or its
+ * 1-based number; multi-select accepts a comma/、-separated list.
+ */
+fun answerInputRequestFromText(request: ChatInputRequest, text: String): Map<String, ChatInputAnswerPayload>? {
+    val reply = text.trim()
+    if (reply.isEmpty()) return null
+    if (request.questions.isEmpty()) return emptyMap()
+    val q = request.questions.singleOrNull() ?: return null
+    fun matchOption(token: String): ChatInputOption? {
+        val t = token.trim()
+        t.toIntOrNull()?.let { n -> return q.options.getOrNull(n - 1) }
+        return q.options.firstOrNull { it.label.trim().equals(t, ignoreCase = true) || it.id.equals(t, ignoreCase = true) }
+    }
+    val answer: ChatInputAnswerPayload = when (q.kind) {
+        "text" -> ChatInputAnswerPayload.Text(reply)
+        "single-select" -> {
+            val option = matchOption(reply)
+            when {
+                option != null -> ChatInputAnswerPayload.Selected(optionId = option.id)
+                q.allowFreeformInput -> ChatInputAnswerPayload.Selected(optionId = null, freeform = reply)
+                else -> return null
+            }
+        }
+        "multi-select" -> {
+            val tokens = reply.split(',', '，', '、', ';', '；').map { it.trim() }.filter { it.isNotEmpty() }
+            val matched = tokens.map { matchOption(it) }
+            if (matched.any { it == null } && !q.allowFreeformInput) return null
+            ChatInputAnswerPayload.SelectedMany(
+                optionIds = matched.filterNotNull().map { it.id }.distinct(),
+                freeform = tokens.filterIndexed { i, _ -> matched[i] == null }
+            )
+        }
+        "boolean" -> when (reply.lowercase().trimEnd('.', '。', '!', '！')) {
+            "y", "yes", "true", "ok", "1", "是", "是的", "好", "好的", "对", "可以", "同意", "确认" -> ChatInputAnswerPayload.BooleanVal(true)
+            "n", "no", "false", "0", "否", "不", "不是", "不要", "不行", "不同意", "取消" -> ChatInputAnswerPayload.BooleanVal(false)
+            else -> return null
+        }
+        "number", "integer" -> {
+            val v = reply.toDoubleOrNull() ?: return null
+            val isInt = q.kind == "integer"
+            if (isInt && v != Math.floor(v)) return null
+            if (q.min != null && v < q.min) return null
+            if (q.max != null && v > q.max) return null
+            ChatInputAnswerPayload.NumberVal(v, isInteger = isInt)
+        }
+        else -> return null
+    }
+    return mapOf(q.id to answer)
+}
+
+/** Hint for the notification reply box, or null when only the app can answer [request]. */
+fun inputRequestReplyHint(request: ChatInputRequest): String? {
+    if (request.questions.isEmpty()) return "直接回答 Copilot…"
+    val q = request.questions.singleOrNull() ?: return null
+    return when (q.kind) {
+        "text" -> "直接回答 Copilot…"
+        "single-select", "multi-select" -> if (q.options.isEmpty()) {
+            if (q.allowFreeformInput) "直接回答 Copilot…" else null
+        } else {
+            val list = q.options.take(4).mapIndexed { i, o -> "${i + 1}.${o.label}" }.joinToString(" ")
+            val more = if (q.options.size > 4) " …" else ""
+            (if (q.kind == "multi-select") "回复编号，逗号分隔：" else "回复编号或选项：") + list + more
+        }
+        "boolean" -> "回复 是 / 否"
+        "number", "integer" -> "回复数字"
+        else -> null
+    }
+}
+
 data class ChatInputRequest(
     val id: String,
     val message: String = "",

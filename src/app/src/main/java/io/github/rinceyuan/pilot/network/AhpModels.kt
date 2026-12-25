@@ -398,7 +398,10 @@ data class PendingSendAck(
     internal val chatUri: String,
     internal val msgId: String,
     internal val wasPending: Boolean,
-    internal val replacedSteering: PendingChatMessage? = null
+    internal val replacedSteering: PendingChatMessage? = null,
+    /** clientSeq of the dispatch and the socket it went out on; the host's echo of it proves delivery. */
+    internal val clientSeq: Long? = null,
+    internal val socket: Any? = null
 )
 
 data class SendUserMessageResult(

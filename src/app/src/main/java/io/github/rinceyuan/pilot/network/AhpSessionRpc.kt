@@ -330,7 +330,9 @@ fun AhpSessionClient.sendUserMessage(
         chatUri = chatUri,
         msgId = msgId,
         wasPending = shouldPending,
-        replacedSteering = replacedSteering
+        replacedSteering = replacedSteering,
+        clientSeq = seq,
+        socket = webSocket
     )
     val outcome = when {
         !shouldPending -> SendMessageOutcome.STARTED
@@ -353,7 +355,7 @@ suspend fun AhpSessionClient.awaitUserMessageAck(
     if (tracked == null) return null
     val effectiveTimeout = when {
         // Queued behind a reconnect's auth gap (placeholder ack id -1): allow the gap plus delivery time.
-        tracked.acks.any { it.first < 0 } -> maxOf(timeoutMs, AUTH_GAP_MAX_MS + 5_000L)
+        tracked.acks.any { it.first < 0 } -> maxOf(timeoutMs, AUTH_GAP_RECONNECT_MAX_MS + 5_000L)
         tracked.acks.size > 1 -> maxOf(timeoutMs, 10_000L)
         else -> timeoutMs
     }
@@ -364,13 +366,26 @@ suspend fun AhpSessionClient.awaitUserMessageAck(
             }
             true
         } == true
-        if (ok) {
+        // The relay ack can lag behind the host itself; the host echoing our clientSeq proves it got the message,
+        // and rolling back then made the user resend a prompt that was already running.
+        fun hostEchoed() = tracked.clientSeq != null && tracked.socket != null &&
+            webSocket === tracked.socket && tracked.clientSeq !in dispatchedSeqs
+        if (ok || hostEchoed()) {
             null
         } else {
             // Settle a still-queued placeholder so the gated send is dropped instead of delivered after rollback.
             tracked.acks.forEach { (id, def) -> if (id < 0) def.completeExceptionally(IllegalStateException("send timed out")) }
+            // The host handles one connection's messages in order: once it answers a ping, an accepted send has
+            // been echoed (allow a moment for the echo, which travels through the relay separately).
+            val hostAnswered = runCatchingActive {
+                rpcCall("ping", buildJsonObject { put("channel", "ahp-root://") }, timeoutMs = 3_000L)
+            }.isSuccess
+            if (hostAnswered) {
+                kotlinx.coroutines.delay(400L)
+                if (hostEchoed()) return null
+            }
             rollbackUnackedUserMessage(tracked, "消息送达确认超时（${effectiveTimeout / 1000}s），正在检测连接…")
-            if (!verifyConnectionAlive(timeoutMs = 2_000L)) {
+            if (!hostAnswered && !verifyConnectionAlive(timeoutMs = 2_000L)) {
                 closeSocketInternal(preserveAwpsResume = true)
                 _state.update { s ->
                     if (s.phase == ConnectionPhase.READ_ONLY_HISTORY) s

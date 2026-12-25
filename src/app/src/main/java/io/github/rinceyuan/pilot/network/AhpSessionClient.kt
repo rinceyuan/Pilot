@@ -89,6 +89,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** Upper bound for the reconnect-to-authenticate window; a path that never re-authenticates must not stall sends. */
 internal const val AUTH_GAP_MAX_MS = 8_000L
+internal val RESYNC_AFTER_REJECTION_TYPES =
+    setOf("chat/toolCallConfirmed", "chat/toolCallResultConfirmed", "chat/inputCompleted", "chat/turnResume")
 /** Upper bound while reconnect itself is still pending (its longest timeout is 30 s). */
 internal const val AUTH_GAP_RECONNECT_MAX_MS = 35_000L
 
@@ -133,6 +135,13 @@ class AhpSessionClient(
 
     /** Invoked (on the socket thread) when the host rejected one of [retryableSends] for unbound credentials. */
     @Volatile var onCredentialPinFailure: ((io.github.rinceyuan.pilot.data.RetryableSend) -> Unit)? = null
+
+    /**
+     * Invoked (on the socket thread) when the host rejected one of this client's optimistic actions whose local
+     * effect cannot be undone from the action alone (tool approval, input answer, turn resume, steering); the
+     * host's state is authoritative, so the chat is resynced.
+     */
+    @Volatile var onOptimisticActionRejected: (() -> Unit)? = null
 
     /** Invoked (on the socket thread) when the host's model catalog lacked the requested provider/model pair. */
     @Volatile var onModelCatalogMiss: ((io.github.rinceyuan.pilot.data.RetryableSend) -> Unit)? = null
@@ -1664,7 +1673,11 @@ class AhpSessionClient(
                         action != null &&
                         rejectionReason.isNullOrBlank() &&
                         channel != null &&
-                        channel == currentChatUri
+                        channel == currentChatUri &&
+                        // While a reconnect replay is pending, live actions must queue behind it (handleActionParams);
+                        // applied first, a batched turnComplete was undone by the replayed deltas, leaving the turn
+                        // "running" forever.
+                        channel !in replayGateChannels
                     ) {
                         updateServerSeq(params["serverSeq"]?.jsonPrimitive?.longOrNull)
                         AhpParser.releaseAcceptedClientSeq(
@@ -1969,6 +1982,17 @@ class AhpSessionClient(
                     errorMessage = friendlyReason
                 )
             }
+            val rejectedType = action["type"]?.jsonPrimitive?.contentOrNull
+            val needsResync = channel == currentChatUri && (
+                rejectedType in RESYNC_AFTER_REJECTION_TYPES ||
+                    (rejectedType == "chat/pendingMessageSet" && action["kind"]?.jsonPrimitive?.contentOrNull == "steering")
+                )
+            val resync = if (needsResync) onOptimisticActionRejected else null
+            if (resync != null && !isAuthRequiredRejection) {
+                onDiagEvent?.invoke("AhpPerf", "optimistic $rejectedType rejected ($rejectionReason) -> resync chat")
+                resync()
+                return
+            }
             if (isAuthRequiredRejection) {
                 onDiagEvent?.invoke("AhpPerf", "action rejected (auth required): $rejectionReason -> auto re-auth")
                 backfillScope.launch {
@@ -1977,6 +2001,8 @@ class AhpSessionClient(
                         _state.update { s ->
                             if (s.errorMessage == friendlyReason) s.copy(errorMessage = null) else s
                         }
+                        // Fast resume skips authenticate, so resync only once the credential is restored.
+                        resync?.invoke()
                     } else {
                         _state.update { s ->
                             if (s.errorMessage == friendlyReason) {

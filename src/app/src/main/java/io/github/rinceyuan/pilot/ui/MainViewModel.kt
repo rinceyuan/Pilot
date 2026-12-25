@@ -34,7 +34,9 @@ import io.github.rinceyuan.pilot.data.SessionAttention
 import io.github.rinceyuan.pilot.data.SessionSummary
 import io.github.rinceyuan.pilot.data.TokenStore
 import io.github.rinceyuan.pilot.data.ToolCallStatus
+import io.github.rinceyuan.pilot.data.answerInputRequestFromText
 import io.github.rinceyuan.pilot.data.applyDisposedSessionState
+import io.github.rinceyuan.pilot.data.inputRequestReplyHint
 import io.github.rinceyuan.pilot.data.computeSessionAttentionUpdates
 import io.github.rinceyuan.pilot.data.enrichSessionTitles
 import io.github.rinceyuan.pilot.data.isPlaceholderSessionTitle
@@ -55,6 +57,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -484,6 +487,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ahpClient.onCredentialPinFailure = { send ->
             viewModelScope.launch { resendAfterCredentialPinFailure(send) }
         }
+        ahpClient.onOptimisticActionRejected = {
+            viewModelScope.launch {
+                val now = System.currentTimeMillis()
+                if (now - lastRejectionResyncAtMs < 5_000L || _uiState.value.screen != AppScreen.CHAT) return@launch
+                lastRejectionResyncAtMs = now
+                diagnosticsLog.record("ChatPerf", "resync after rejected action session=${liveState.value.sessionUri}")
+                reconnectActiveSession()
+            }
+        }
         ahpClient.onModelCatalogMiss = { send ->
             viewModelScope.launch { resendAfterModelCatalogMiss(send) }
         }
@@ -522,12 +534,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         application.registerComponentCallbacks(memoryCallbacks)
         CopilotIslandService.approvalActionHandler = { turnId, toolCallId, approved ->
             viewModelScope.launch {
-                confirmToolCall(turnId, toolCallId, approved)
+                try {
+                    handleNotificationApproval(turnId, toolCallId, approved)
+                } finally {
+                    resleepAfterNotificationAction()
+                }
             }
         }
         CopilotIslandService.directReplyHandler = { replyText ->
             viewModelScope.launch {
-                handleNotificationDirectReply(replyText)
+                try {
+                    handleNotificationDirectReply(replyText)
+                } finally {
+                    resleepAfterNotificationAction()
+                }
             }
         }
         val savedToken = tokenStore.token
@@ -831,13 +851,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     pendingInputReq != null -> {
+                        val replyHint = inputRequestReplyHint(pendingInputReq)
                         CopilotIslandService.notifyAttentionNeeded(
                             context = getApplication(),
                             alertKey = "input:${pendingInputReq.id}",
                             title = "Copilot 正在等你回答 · $titleForAlert",
-                            body = pendingInputReq.message.ifBlank { "下拉可直接回复，或打开 App 查看选项" },
-                            allowDirectReply = true,
-                            replyPlaceholder = "直接回答 Copilot…"
+                            body = pendingInputReq.message.ifBlank {
+                                if (replyHint != null) "下拉可直接回复，或打开 App 查看选项" else "打开 App 回答"
+                            },
+                            allowDirectReply = replyHint != null,
+                            replyPlaceholder = replyHint ?: "直接回答 Copilot…"
                         )
                     }
                     sessionAlert != null -> {
@@ -1708,6 +1731,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(screen = AppScreen.CHAT, activeSessionSummary = null) }
         ahpClient.prepareSessionTransition(null, "新远程会话")
         attachJob?.cancel()
+        creatingRemoteSession = true
         attachJob = viewModelScope.launch {
             try {
                 // Cold-start cached snapshot omits HPKE encryptionKeys; refresh live environments if missing
@@ -1759,6 +1783,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         toastMessage = "创建新会话失败: ${e.message}"
                     )
                 }
+            } finally {
+                creatingRemoteSession = false
+                // Screen-off sleep was deferred while the session was being created.
+                if (!isScreenInteractive && !checkScreenInteractive()) onScreenTurnedOff()
             }
         }
     }
@@ -2441,7 +2469,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         selectedOptionId: String? = null,
         editedToolInput: String? = null,
         userSuggestion: String? = null
-    ) {
+    ): Boolean {
         val ok = runCatching {
             ahpClient.confirmToolCall(
                 turnId = turnId,
@@ -2455,6 +2483,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!ok) {
             _uiState.update { it.copy(toastMessage = "连接已断开，审批指令未发送") }
         }
+        return ok
     }
 
     fun loadFullToolOutput(turnId: String, toolCallId: String, resourceUri: String) {
@@ -2476,13 +2505,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         requestId: String,
         response: String,
         answers: Map<String, ChatInputAnswerPayload> = emptyMap()
-    ) {
+    ): Boolean {
         val ok = runCatching {
             ahpClient.completeInputRequest(requestId, response, answers)
         }.getOrDefault(false)
         if (!ok) {
             _uiState.update { it.copy(toastMessage = "连接已断开，回复未发送") }
         }
+        return ok
     }
 
     fun refreshSessionPlan() {
@@ -2896,37 +2926,95 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * Handles Android Notification RemoteInput direct reply from shade/lockscreen.
      * Completes a simple pending `ask_user` prompt if one matches, otherwise sends a chat reply.
      */
-    private fun handleNotificationDirectReply(replyText: String) {
+    private suspend fun handleNotificationDirectReply(replyText: String) {
         val trimmed = replyText.trim()
         if (trimmed.isBlank()) return
+        if (!awaitLiveForNotificationAction()) {
+            notifyNotificationActionUndelivered("回复未送达", "实时连接未恢复，请打开 Pilot 重新回复：$trimmed")
+            return
+        }
         val live = ahpClient.state.value
         val pendingInput = AhpParser.findPendingInputRequest(live.turns)
         if (pendingInput != null) {
-            val singleQ = pendingInput.questions.singleOrNull()
-            when {
-                pendingInput.questions.isEmpty() -> {
-                    completeInputRequest(pendingInput.id, "accept", emptyMap())
-                    return
-                }
-                singleQ != null && singleQ.kind == "text" -> {
-                    completeInputRequest(
-                        pendingInput.id,
-                        "accept",
-                        mapOf(singleQ.id to ChatInputAnswerPayload.Text(trimmed))
-                    )
-                    return
-                }
-                singleQ != null && singleQ.kind == "single-select" && singleQ.allowFreeformInput -> {
-                    completeInputRequest(
-                        pendingInput.id,
-                        "accept",
-                        mapOf(singleQ.id to ChatInputAnswerPayload.Selected(optionId = null, freeform = trimmed))
-                    )
-                    return
+            // Never fall back to a chat message here: it would be queued behind the blocked turn and sent
+            // as a new prompt after the question is answered in the app.
+            val answers = answerInputRequestFromText(pendingInput, trimmed)
+            if (answers == null || !completeInputRequest(pendingInput.id, "accept", answers)) {
+                notifyNotificationActionUndelivered(
+                    "回复未送达",
+                    if (answers == null) "无法用「$trimmed」回答这个问题，请打开 Pilot 选择" else "连接已断开，请打开 Pilot 重新回复"
+                )
+            }
+            return
+        }
+        val attachments = _uiState.value.pendingImages
+        if (attachments.isNotEmpty()) _uiState.update { it.copy(pendingImages = emptyList()) }
+        val sent = sendReply(trimmed, sendAsSteering = false)
+        if (attachments.isNotEmpty()) _uiState.update { it.copy(pendingImages = attachments) }
+        if (!sent) notifyNotificationActionUndelivered("回复未送达", "请打开 Pilot 重新发送：$trimmed")
+    }
+
+    private suspend fun handleNotificationApproval(turnId: String, toolCallId: String, approved: Boolean) {
+        if (!awaitLiveForNotificationAction()) {
+            notifyNotificationActionUndelivered("审批未送达", "实时连接未恢复，请打开 Pilot 处理该审批")
+            return
+        }
+        // The snapshot after a resume may lag the connected phase briefly; it also tells whether the call was
+        // already answered elsewhere (CLI / another device).
+        val stillPending = withTimeoutOrNull(5_000L) {
+            liveState.first { s ->
+                s.turns.any { t ->
+                    t.id == turnId && t.parts.any { p ->
+                        p is ChatPart.ToolCall && p.id == toolCallId && p.status == ToolCallStatus.PENDING_CONFIRMATION
+                    }
                 }
             }
+        } != null
+        if (!stillPending) {
+            diagnosticsLog.record("Lifecycle", "notification approval skipped: tool $toolCallId no longer pending")
+            return
         }
-        sendReply(trimmed, sendAsSteering = false)
+        if (!confirmToolCall(turnId, toolCallId, approved)) {
+            notifyNotificationActionUndelivered("审批未送达", "连接已断开，请打开 Pilot 处理该审批")
+        }
+    }
+
+    /**
+     * Notification actions fire without unlocking, so they can arrive while the stream is paused for screen-off
+     * or still reconnecting; resume and wait for the live connection instead of dropping the action.
+     */
+    private suspend fun awaitLiveForNotificationAction(): Boolean {
+        if (!ahpSuspendedForScreenOff && liveState.value.phase == ConnectionPhase.CONNECTED) return true
+        val st = _uiState.value
+        val session = st.activeSessionSummary ?: return false
+        if (st.screen != AppScreen.CHAT || !session.isLiveCapable) return false
+        if (ahpSuspendedForScreenOff || attachJob?.isActive != true) {
+            diagnosticsLog.record("Lifecycle", "notification action -> resume session (suspended=$ahpSuspendedForScreenOff)")
+            ahpSuspendedForScreenOff = false
+            autoReconnectAttempts = 0
+            autoReconnectJob?.cancel()
+            openSession(session, forceReconnect = true, fromAutoReconnect = true)
+        }
+        return withTimeoutOrNull(30_000L) {
+            liveState.first { it.phase == ConnectionPhase.CONNECTED }
+        } != null
+    }
+
+    /** A lock-screen action may have woken the paused stream; let the normal screen-off grace/sleep run again. */
+    private fun resleepAfterNotificationAction() {
+        if (!ahpSuspendedForScreenOff && !checkScreenInteractive()) {
+            isScreenInteractive = false
+            onScreenTurnedOff()
+        }
+    }
+
+    private fun notifyNotificationActionUndelivered(title: String, body: String) {
+        CopilotIslandService.notifyAttentionNeeded(
+            context = getApplication(),
+            alertKey = "undelivered:${System.currentTimeMillis()}",
+            title = title,
+            body = body
+        )
     }
 
     /**
@@ -3048,6 +3136,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     private fun enterScreenOffSleep() {
         if (ahpSuspendedForScreenOff) return
+        // Cancelling a create would strand the chat screen with no session to resume (and may orphan the new
+        // host session); sleep once it finishes instead.
+        if (creatingRemoteSession && attachJob?.isActive == true) {
+            diagnosticsLog.record("Lifecycle", "screen-off sleep deferred: creating session")
+            return
+        }
         ahpSuspendedForScreenOff = true
         autoReconnectJob?.cancel()
         probeJob?.cancel()
@@ -3144,6 +3238,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // The disk snapshots exist to survive exactly this (activity finished / ViewModel recreated).
         ahpClient.disconnect(clearDiskCache = false)
     }
+
+    private var lastRejectionResyncAtMs = 0L
+    @Volatile private var creatingRemoteSession = false
 
     companion object {
         private const val SCREEN_OFF_SUSPEND_DELAY_MS = 15_000L
