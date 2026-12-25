@@ -797,7 +797,8 @@ fun SessionListScreen(
                 }
             } else {
                 val orderedSessions = remember(state.filteredSessions, onlineHostIds, hostActiveSessionUris, state.attentionSessions, state.pinnedTaskIds, state.localPinnedSessionIds) {
-                    orderLiveSessionsFirst(state.filteredSessions, onlineHostIds, hostActiveSessionUris, state.attentionSessions, state::isPinned)
+                    // LazyColumn keys are session ids; a duplicate would crash the list.
+                    orderLiveSessionsFirst(state.filteredSessions.distinctBy { it.id }, onlineHostIds, hostActiveSessionUris, state.attentionSessions, state::isPinned)
                 }
                 val sessionRow: @Composable (SessionSummary) -> Unit = { session ->
                     val isHostOnline = state.environments.any {

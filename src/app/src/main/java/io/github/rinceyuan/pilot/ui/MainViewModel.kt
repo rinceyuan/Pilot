@@ -571,7 +571,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         screen = AppScreen.SESSIONS,
                         userLogin = tokenStore.login.orEmpty(),
                         environments = cachedSnapshot?.environments.orEmpty(),
-                        sessions = cachedSnapshot?.sessions.orEmpty(),
+                        // Older snapshots may contain the same session twice.
+                        sessions = cachedSnapshot?.sessions.orEmpty().distinctBy { it.id },
                         pinnedTaskIds = cachedSnapshot?.pinnedTaskIds.orEmpty()
                     )
                 }
@@ -1223,7 +1224,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .flatten()
             .map { applyHydratedCloudMetadata(it, hydratedCloudSessionCache[it.id]) }
             .filterNot { isSessionLocallyRemoved(it, removedKeys) }
-        if (cachedHostList.isEmpty()) return cloudSessions
+            // The same session can be listed by two online hosts (re-registered host, shared session store);
+            // duplicate ids crash the session list's LazyColumn keys.
+            .groupBy { it.id }
+            .values
+            .map { copies -> copies.maxByOrNull { it.lastUpdatedAt.orEmpty() } ?: copies.first() }
+        if (cachedHostList.isEmpty()) return cloudSessions.distinctBy { it.id }
         val existingById = cloudSessions.associateBy { it.id }
         val missingFromCloud = cachedHostList.filter { it.id !in existingById }
         val merged = missingFromCloud + cloudSessions.map { cur ->
@@ -1239,7 +1245,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             } else cur
         }
-        return enrichSessionTitles(merged, liveTitleCache)
+        return enrichSessionTitles(merged.distinctBy { it.id }, liveTitleCache)
     }
 
     private suspend fun hydrateHostSessionsFromCloud(
@@ -1588,6 +1594,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val token = tokenStore.token ?: return
         pendingDeepLinkSessionId = null
         ahpSuspendedForScreenOff = false
+        // The create dialog's model only applies to retries of that new session, not to later opens of others.
+        if (pendingNewSessionModel?.sessionUri != session.ahpResourceUri) pendingNewSessionModel = null
         CopilotIslandService.cancelCrossHostSessionAlert(getApplication(), session.id, force = true)
         if (!fromAutoReconnect) {
             autoReconnectJob?.cancel()
@@ -1797,6 +1805,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         probeJob?.cancel()
         ahpSuspendedForScreenOff = false
         autoReconnectAttempts = 0
+        pendingNewSessionModel = null
         clearTransientChatUi()
         _uiState.update { it.copy(screen = AppScreen.CHAT, activeSessionSummary = null) }
         ahpClient.prepareSessionTransition(null, "新远程会话")
@@ -2213,6 +2222,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun backToSessions() {
         pendingDeepLinkSessionId = null
+        pendingNewSessionModel = null
         ahpSuspendedForScreenOff = false
         attachJob?.cancel()
         autoReconnectJob?.cancel()
