@@ -78,6 +78,11 @@ internal object DebugRpcProbe {
             Log.i(TAG, "<< $method cancelled=${client.webSocket?.let { it.cancel(); true } ?: false}")
             return
         }
+        // An unresolved placeholder used to go out as "ahp-session:/" and made the host try to resume "".
+        if (("\$SESSION" in raw && client.currentSessionUri == null) || ("\$CHAT" in raw && client.currentChatUri == null)) {
+            Log.w(TAG, "$method needs \$SESSION/\$CHAT but no session is attached; not sent")
+            return
+        }
         val expanded = raw
             .replace("\$SESSION", client.currentSessionUri.orEmpty())
             .replace("\$CHAT", client.currentChatUri.orEmpty())

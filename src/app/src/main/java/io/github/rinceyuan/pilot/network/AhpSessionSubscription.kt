@@ -1341,6 +1341,11 @@ suspend fun AhpSessionClient.attachToSession(
                 }
             }
             Log.d("AhpClient", "listSessions returned ${listedUris.size} item(s): $listedUris")
+            // listSessions covers the whole host catalog (dormant sessions included). A session missing from it
+            // cannot be resumed (host log: "resumeSession declined: no catalog entry"); the retry only cost ~2s.
+            if (hostSessions != null && sessionUri !in listedUris) {
+                throw SessionNotFoundOnHostException("宿主机上未找到该活跃会话 ($sessionUri)")
+            }
             try {
                 rpcCall("subscribe", buildJsonObject { put("channel", sessionUri) }, timeoutMs = SESSION_SUBSCRIBE_TIMEOUT_MS, maxWhileStreamingMs = CHAT_SUBSCRIBE_MAX_STREAMING_MS).jsonObject
             } catch (ce2: kotlinx.coroutines.CancellationException) {
