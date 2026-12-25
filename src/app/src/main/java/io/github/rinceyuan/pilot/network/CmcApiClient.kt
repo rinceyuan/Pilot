@@ -464,7 +464,12 @@ class CmcApiClient(
             e is java.net.UnknownHostException ||
                 e is java.net.SocketTimeoutException ||
                 e is java.net.ConnectException ||
-                e is java.io.EOFException
+                e is java.io.EOFException ||
+                // Connection resets and broken HTTP/2 handshakes (device log: "Required SETTINGS preface not
+                // received") are transient too; certificate failures are not.
+                e is java.net.SocketException ||
+                e is okhttp3.internal.http2.StreamResetException ||
+                e.message.orEmpty().let { it.contains("SETTINGS preface") || it.contains("unexpected end of stream") }
 
         internal fun reduceAhpHistoryRecord(
             turns: List<ChatTurn>,

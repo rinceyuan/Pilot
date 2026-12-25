@@ -2594,6 +2594,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // it reappear, so such host-only entries are hidden for good.
                 if (goneOnHost && taskId == null) tokenStore.markSessionDeleted(session.id, null)
                 else tokenStore.markSessionArchived(session.id, taskId)
+                dropSessionAttention(session.id)
                 ahpClient.evictSessionSnapshot(session.ahpResourceUri)
                 fun SessionSummary.isTarget() = id == session.id || (taskId != null && this.taskId == taskId)
                 lastCloudSessions = lastCloudSessions.filterNot { it.isTarget() }
@@ -2641,6 +2642,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "已从本机列表移除（宿主机离线，电脑上的会话未改动）"
             }
             tokenStore.markSessionDeleted(session.id, null)
+            dropSessionAttention(session.id)
             ahpClient.evictSessionSnapshot(session.ahpResourceUri)
             lastCloudSessions = lastCloudSessions.filterNot { it.id == session.id }
             discoveredHostSessions.replaceAll { _, list -> list.filterNot { it.id == session.id } }
@@ -2648,6 +2650,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             tokenStore.saveDashboardSnapshot(_uiState.value.environments, updatedSessions, _uiState.value.pinnedTaskIds)
             _uiState.update { it.copy(sessions = updatedSessions, toastMessage = message) }
         }
+    }
+
+    /** A removed session's unread/to-do badge and its notification would otherwise outlive it. */
+    private fun dropSessionAttention(sessionId: String) {
+        if (sessionId !in _uiState.value.attentionSessions) return
+        _uiState.update { it.copy(attentionSessions = it.attentionSessions - sessionId) }
+        CopilotIslandService.cancelCrossHostSessionAlert(getApplication(), sessionId, force = true)
     }
 
     private fun isSessionGoneOnHost(t: Throwable): Boolean =
@@ -2664,6 +2673,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 api.deleteTask(token, taskId)
                 tokenStore.markSessionDeleted(session.id, taskId)
+                dropSessionAttention(session.id)
                 ahpClient.evictSessionSnapshot(session.ahpResourceUri)
                 lastCloudSessions = lastCloudSessions.filterNot { it.id == session.id || it.taskId == taskId }
                 discoveredHostSessions.replaceAll { _, list -> list.filterNot { it.id == session.id || it.taskId == taskId } }

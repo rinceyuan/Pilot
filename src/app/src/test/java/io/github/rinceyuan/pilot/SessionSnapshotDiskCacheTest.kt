@@ -187,6 +187,17 @@ class SessionSnapshotDiskCacheTest {
         val restored = cache.load("ahp-session:/s-agentic")!!
         assertEquals("t25", restored.turns.last().id)
         assertTrue(dir.listFiles().orEmpty().all { it.length() <= 64 * 1024 })
+        // Only tool payloads were cut, so it stays a valid incremental-replay base.
+        assertEquals(100L, restored.lastServerSeq)
+
+        // Long answers that only fit once markdown is cut too are kept as a display-only preview.
+        val wordy = (1..25).map { idx ->
+            ChatTurn(id = "w$idx", userText = "q$idx", parts = listOf(ChatPart.Markdown(id = "m$idx", content = "Z".repeat(15_000))))
+        }
+        cache.save(makeSnapshot("ahp-session:/s-wordy", wordy))
+        val preview = cache.load("ahp-session:/s-wordy")!!
+        assertEquals("w25", preview.turns.last().id)
+        assertEquals(0L, preview.lastServerSeq)
     }
 
     @Test

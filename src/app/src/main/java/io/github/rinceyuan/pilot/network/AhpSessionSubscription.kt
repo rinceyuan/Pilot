@@ -1006,7 +1006,7 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
     chatUri: String,
     historyTaskId: String?
 ) {
-    if (chatUri !in oversizedChatUris) return
+    if (chatUri !in oversizedChatUris || chatUri in historyUnavailableChatUris) return
     if (activeHistoryBackfillJob?.isActive == true && activeHistoryBackfillChatUri == chatUri) {
         _state.update { s ->
             if (s.sessionUri == sessionUri && s.chatUri == chatUri && !s.isLoadingOlderTurns) {
@@ -1032,7 +1032,11 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
     activeHistoryBackfillJob = backfillScope.launch {
         try {
             val historicalTurns = runCatchingActive { api.fetchHistoricalTaskTurns(token, taskId) }
-                .onFailure { Log.w("AhpClient", "Post-reconnect cloud history backfill failed for taskId=$taskId: ${it.message}") }
+                .onFailure {
+                    Log.w("AhpClient", "Post-reconnect cloud history backfill failed for taskId=$taskId: ${it.message}")
+                    // A local-only session (no cloud task; the session id fallback 404s) has no history to fetch.
+                    if (it.message?.contains("HTTP 404") == true) historyUnavailableChatUris.add(chatUri)
+                }
                 .getOrDefault(emptyList())
             if (historyBackfillGen.get() != gen || _state.value.sessionUri != sessionUri) return@launch
             if (historicalTurns.isNotEmpty()) {

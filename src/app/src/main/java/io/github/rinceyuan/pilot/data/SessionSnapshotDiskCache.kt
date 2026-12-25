@@ -38,17 +38,23 @@ class SessionSnapshotDiskCache internal constructor(
         val activeCipher = cipher ?: return // Fail-closed: never persist plaintext transcripts
         if (snapshot.sessionUri.isBlank() || snapshot.turns.isEmpty()) return
 
-        // Agentic chats with many large tool calls overflow the file cap at full fidelity; shrink the oldest
-        // detail instead of dropping the snapshot (a missing snapshot forces a full multi-MB resubscribe).
+        // Agentic chats with many large tool calls overflow the file cap at full fidelity; shrink tool payloads
+        // and the turn count instead of dropping the snapshot (a missing one forces a full multi-MB resubscribe).
+        // Replay applies only new actions on top of the cached turns, so the text the user reads (markdown) keeps
+        // its normal limit; the last resort also cuts it and is therefore stored as a display-only preview.
         val levels = listOf(
             Triple(maxTurnsPerSession, maxToolFieldChars, maxMarkdownChars),
-            Triple(maxTurnsPerSession, minOf(maxToolFieldChars, 1_024), minOf(maxMarkdownChars, 8_192)),
-            Triple(minOf(maxTurnsPerSession, 12), minOf(maxToolFieldChars, 256), minOf(maxMarkdownChars, 4_096)),
+            Triple(maxTurnsPerSession, minOf(maxToolFieldChars, 1_024), maxMarkdownChars),
+            Triple(minOf(maxTurnsPerSession, 12), minOf(maxToolFieldChars, 256), maxMarkdownChars),
             Triple(minOf(maxTurnsPerSession, 4), minOf(maxToolFieldChars, 128), minOf(maxMarkdownChars, 2_048))
         ).distinct()
         var bytes: ByteArray? = null
-        for ((turns, toolChars, mdChars) in levels) {
-            val plaintext = runCatching { json.encodeToString(toDiskDto(snapshot, turns, toolChars, mdChars)) }
+        for ((index, level) in levels.withIndex()) {
+            val (turns, toolChars, mdChars) = level
+            val previewOnly = index == levels.lastIndex && index > 0
+            val dto = toDiskDto(snapshot, turns, toolChars, mdChars)
+                .let { if (previewOnly) it.copy(lastServerSeq = 0L) else it }
+            val plaintext = runCatching { json.encodeToString(dto) }
                 .getOrNull() ?: return
             val encrypted = activeCipher.encrypt(plaintext) ?: return
             val candidate = encrypted.toByteArray(Charsets.UTF_8)

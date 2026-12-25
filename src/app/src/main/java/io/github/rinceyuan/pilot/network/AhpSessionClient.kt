@@ -89,6 +89,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** Upper bound for the reconnect-to-authenticate window; a path that never re-authenticates must not stall sends. */
 internal const val AUTH_GAP_MAX_MS = 8_000L
+/** Upper bound while reconnect itself is still pending (its longest timeout is 30 s). */
+internal const val AUTH_GAP_RECONNECT_MAX_MS = 35_000L
 
 /**
  * Real-time Azure Web PubSub + Agent Host Protocol v1.1.0 client.
@@ -224,17 +226,36 @@ class AhpSessionClient(
      */
     private val authGap = kotlinx.coroutines.flow.MutableStateFlow(false)
     @Volatile private var authGapOpenedAtMs = 0L
+    // The authenticate deadline starts when reconnect returns: a dormant session's reconnect alone takes 8-30 s,
+    // and expiring the gap meanwhile released queued sends into the still unauthenticated generation.
+    @Volatile private var reconnectInFlight = false
     private class GatedNotify(val send: () -> Unit, val fail: () -> Unit)
     private val gatedNotifies = mutableListOf<GatedNotify>()
 
     private val authGapGeneration = java.util.concurrent.atomic.AtomicLong(0)
 
     private fun openAuthGap() {
-        val gen = synchronized(gatedNotifies) {
+        synchronized(gatedNotifies) {
             authGapOpenedAtMs = System.currentTimeMillis()
+            reconnectInFlight = true
             authGap.value = true
             authGapGeneration.incrementAndGet()
         }
+    }
+
+    /** reconnect returned: a failed one opened no new generation; a successful one now awaits authenticate. */
+    private fun onReconnectReturned(succeeded: Boolean) {
+        if (!succeeded) {
+            reconnectInFlight = false
+            closeAuthGap(deliver = false)
+            return
+        }
+        val gen = synchronized(gatedNotifies) {
+            reconnectInFlight = false
+            authGapOpenedAtMs = System.currentTimeMillis()
+            authGapGeneration.incrementAndGet()
+        }
+        if (!authGap.value) return
         // Never rely on a later send to notice expiry: release (or fail) the queue on time.
         backfillScope.launch {
             kotlinx.coroutines.delay(AUTH_GAP_MAX_MS)
@@ -256,7 +277,10 @@ class AhpSessionClient(
         queued.forEach { if (deliver) it.send() else it.fail() }
     }
 
-    private fun authGapExpired() = System.currentTimeMillis() - authGapOpenedAtMs > AUTH_GAP_MAX_MS
+    private fun authGapExpired(): Boolean {
+        val elapsed = System.currentTimeMillis() - authGapOpenedAtMs
+        return if (reconnectInFlight) elapsed > AUTH_GAP_RECONNECT_MAX_MS else elapsed > AUTH_GAP_MAX_MS
+    }
 
     /** Queues [item] when the gap is open; returns false when it may be sent right away. */
     private fun queueIfAuthGap(item: GatedNotify): Boolean {
@@ -273,10 +297,14 @@ class AhpSessionClient(
     }
 
     private suspend fun awaitAuthGapClosed() {
-        if (!authGap.value) return
-        val remaining = AUTH_GAP_MAX_MS - (System.currentTimeMillis() - authGapOpenedAtMs)
-        if (remaining > 0) kotlinx.coroutines.withTimeoutOrNull(remaining) { authGap.first { open -> !open } }
-        if (authGap.value) closeAuthGap()
+        // The deadline moves when reconnect returns, so re-evaluate it instead of waiting once.
+        while (authGap.value) {
+            if (authGapExpired()) {
+                closeAuthGap()
+                return
+            }
+            kotlinx.coroutines.withTimeoutOrNull(250L) { authGap.first { open -> !open } }
+        }
     }
 
     /*
@@ -1454,7 +1482,7 @@ class AhpSessionClient(
             // still have reached the host (local timeout), leaves the generation unauthenticated: callers then
             // close the socket, so the queue is failed rather than delivered.
             if (method == "authenticate") closeAuthGap(deliver = succeeded)
-            else if (method == "reconnect" && !succeeded) closeAuthGap(deliver = false)
+            else if (method == "reconnect") onReconnectReturned(succeeded)
         }
     }
 
