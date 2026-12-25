@@ -340,4 +340,15 @@ class HostExtrasParsingTest {
         )
         assertEquals("auto", resolved2.modelId)
     }
+
+    @Test
+    fun diffHeaderLineFlags_onlyMarksFileHeadersNotDashedContentLines() {
+        val diff = listOf(
+            "--- a/notes.md", "+++ b/notes.md", "@@ hunk @@", " a", "----", "+++counter", " b",
+            "diff --git a/x b/x", "--- a/x", "+++ b/x", "@@ -1 +1 @@", "-old", "+new"
+        )
+        val flags = io.github.rinceyuan.pilot.ui.chat.diffHeaderLineFlags(diff)
+        val headers = diff.indices.filter { flags[it] }
+        org.junit.Assert.assertEquals(listOf(0, 1, 8, 9), headers)
+    }
 }

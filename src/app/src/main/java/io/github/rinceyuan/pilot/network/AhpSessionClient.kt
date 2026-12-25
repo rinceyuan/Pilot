@@ -166,6 +166,8 @@ class AhpSessionClient(
     /** Bumped by closeTerminal(); a createTerminal that finishes after the sheet closed must not open it. */
     @Volatile internal var terminalOpenGeneration = 0L
     @Volatile internal var automationsWanted = false
+    /** Bumped by closeAutomations(); an open that started before the sheet closed must not subscribe. */
+    @Volatile internal var automationsOpenGeneration = 0L
     internal val lastCursorReplyMs = ConcurrentHashMap<String, Long>()
 
     /** Last size the terminal view fitted (cols to rows); new client shells start with it. */
@@ -506,6 +508,7 @@ class AhpSessionClient(
         slowSnapshotChatUris.remove(chatUri)
         snapshotTimeoutCounts.remove(chatUri)
         definitiveOversizedChatUris.remove(chatUri)
+        proactiveBypassChatUris.remove(chatUri)
         if (oversizedChatUris.remove(chatUri)) {
             onOversizedChatCleared?.invoke(chatUri)
         }
@@ -513,6 +516,12 @@ class AhpSessionClient(
 
     internal fun cancelHistoryBackfill(clearBackfilled: Boolean = true) {
         historyBackfillGen.incrementAndGet()
+        // The cancelled job's finally skips clearing the spinner (its generation is stale); left on, a later
+        // re-attach through a replay path kept "loading older turns" forever and blocked loading more.
+        val cancelledChat = activeHistoryBackfillChatUri?.takeIf { activeHistoryBackfillJob?.isActive == true }
+        if (cancelledChat != null) {
+            _state.update { s -> if (s.chatUri == cancelledChat && s.isLoadingOlderTurns) s.copy(isLoadingOlderTurns = false) else s }
+        }
         activeHistoryBackfillJob?.cancel()
         activeHistoryBackfillJob = null
         activeHistoryBackfillChatUri = null

@@ -295,7 +295,9 @@ suspend fun AhpSessionClient.disposeTerminal(uri: String) {
 
 // --- Automations ---
 
-suspend fun AhpSessionClient.openAutomations() {
+/** [expectedGeneration]: automationsOpenGeneration when the caller started (it may connect a host first). */
+suspend fun AhpSessionClient.openAutomations(expectedGeneration: Long? = null) {
+    if (expectedGeneration != null && expectedGeneration != automationsOpenGeneration) return
     automationsWanted = true
     _state.update { it.copy(automations = it.automations.copy(loading = true, error = null)) }
     val buffer = mutableListOf<Pair<Long?, JsonObject>>()
@@ -343,6 +345,7 @@ suspend fun AhpSessionClient.openAutomations() {
 fun AhpSessionClient.closeAutomations() {
     val wasWanted = automationsWanted
     automationsWanted = false
+    automationsOpenGeneration++
     pendingExtraActions.remove(AUTOMATIONS_CHANNEL)
     val current = _state.value.automations
     if (current.subscribed || (wasWanted && !current.unsupported)) {

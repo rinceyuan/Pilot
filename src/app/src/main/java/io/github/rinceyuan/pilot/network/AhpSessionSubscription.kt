@@ -1086,7 +1086,9 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
     chatUri: String,
     historyTaskId: String?
 ) {
-    if (chatUri !in oversizedChatUris || chatUri in historyUnavailableChatUris) return
+    // Chats only heuristically heavy (or slow once) also attach live-only; their interrupted backfill must resume too.
+    val lightweight = chatUri in oversizedChatUris || chatUri in proactiveBypassChatUris || chatUri in slowSnapshotChatUris
+    if (!lightweight || chatUri in historyUnavailableChatUris) return
     if (activeHistoryBackfillJob?.isActive == true && activeHistoryBackfillChatUri == chatUri) {
         _state.update { s ->
             if (s.sessionUri == sessionUri && s.chatUri == chatUri && !s.isLoadingOlderTurns) {

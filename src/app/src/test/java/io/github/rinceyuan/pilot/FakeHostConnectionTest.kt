@@ -527,6 +527,45 @@ class FakeHostConnectionTest {
         fail("answer lost: phone shows response=${inputPart(client.state.value, "q1")?.request?.response}, host never received it")
     }
 
+    @Test
+    fun queuedMessage_isShownPendingThenRunsAsItsOwnTurn() {
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "busy"))
+        awaitState("turn running") { it.activeTurnId == "t2" }
+        val result = client.sendUserMessage("after that")
+        assertNull(runBlocking { client.awaitUserMessageAck(result.pendingAck, timeoutMs = 3_000) })
+        val queued = host.receivedActions("chat/pendingMessageSet").single()
+        val qid = queued["id"]!!.jsonPrimitive.content
+        awaitState("pending shown once") { st -> st.pendingMessages.count { it.id == qid } == 1 }
+        host.emit(host.chatUri, complete("t2"))
+        host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/turnStarted"); put("turnId", "t3"); put("queuedMessageId", qid)
+            putJsonObject("message") { put("text", "after that") }
+        })
+        host.emit(host.chatUri, part("t3", "t3-m", "ok"))
+        val s = awaitState("queued message running") { text(it, "t3-m") == "ok" }
+        assertTrue("pending cleared: ${s.pendingMessages}", s.pendingMessages.isEmpty())
+        assertEquals("after that", s.turns.single { it.id == "t3" }.userText)
+        assertTrue("no ghost turn for the queued id", s.turns.none { it.id == qid })
+        assertEquals("t3", s.activeTurnId)
+    }
+
+    @Test
+    fun steeringMessage_replacesPreviousAndClearsWhenConsumed() {
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "busy"))
+        awaitState("turn running") { it.activeTurnId == "t2" }
+        val first = client.sendUserMessage("focus on A", sendAsSteering = true)
+        assertNull(runBlocking { client.awaitUserMessageAck(first.pendingAck, timeoutMs = 3_000) })
+        val second = client.sendUserMessage("no, focus on B", sendAsSteering = true)
+        assertNull(runBlocking { client.awaitUserMessageAck(second.pendingAck, timeoutMs = 3_000) })
+        val ids = host.receivedActions("chat/pendingMessageSet").map { it["id"]!!.jsonPrimitive.content }
+        val s1 = awaitState("one steering entry") { st -> st.pendingMessages.count { it.kind == "steering" } == 1 }
+        assertEquals("latest steering kept", ids.last(), s1.pendingMessages.single { it.kind == "steering" }.id)
+        host.emit(host.chatUri, buildJsonObject { put("type", "chat/pendingMessageRemoved"); put("id", ids.last()); put("kind", "steering") })
+        awaitState("steering consumed") { it.pendingMessages.isEmpty() }
+    }
+
     private fun dropWhileStreamingThenCatchUp(mode: String): LiveSessionState {
         attach()
         host.emit(host.chatUri, turnStarted("t2", "go"))

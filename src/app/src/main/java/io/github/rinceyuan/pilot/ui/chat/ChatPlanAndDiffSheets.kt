@@ -166,8 +166,29 @@ internal fun PlanBottomSheet(
     onDismiss: () -> Unit
 ) {
     var editing by remember { mutableStateOf(false) }
-    var draftContent by remember(planState.content) { mutableStateOf(planState.content) }
+    var draftContent by remember { mutableStateOf(planState.content) }
+    // The user changed the draft and it is not on the host yet (still typing, or the save failed).
+    var draftDirty by remember { mutableStateOf(false) }
+    var savePending by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
+    // A fetch landing while the user types must not replace the text; a save that landed matches the draft.
+    LaunchedEffect(planState.content) {
+        if (!draftDirty || planState.content == draftContent) {
+            draftContent = planState.content
+            draftDirty = false
+        }
+    }
+    // When a save finishes: success puts the draft on the host; a failure keeps the text and reopens the editor.
+    LaunchedEffect(planState.isLoading) {
+        if (!savePending || planState.isLoading) return@LaunchedEffect
+        savePending = false
+        if (planState.errorMessage?.startsWith("保存计划失败") == true) {
+            editing = true
+        } else {
+            draftContent = planState.content
+            draftDirty = false
+        }
+    }
 
     if (confirmClear) {
         AlertDialog(
@@ -180,6 +201,7 @@ internal fun PlanBottomSheet(
                     onClick = {
                         confirmClear = false
                         editing = false
+                        draftDirty = false
                         onDeletePlan()
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = GhColors.Red)
@@ -226,7 +248,11 @@ internal fun PlanBottomSheet(
                 TextButton(
                     onClick = {
                         editing = !editing
-                        if (editing) draftContent = planState.content
+                        if (!editing) {
+                            // "取消编辑" discards the unsaved text.
+                            draftContent = planState.content
+                            draftDirty = false
+                        }
                     },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     modifier = Modifier.height(30.dp)
@@ -255,7 +281,10 @@ internal fun PlanBottomSheet(
             if (editing) {
                 OutlinedTextField(
                     value = draftContent,
-                    onValueChange = { draftContent = it },
+                    onValueChange = {
+                        draftContent = it
+                        draftDirty = it != planState.content
+                    },
                     label = { Text("编辑 plan.md 内容", fontSize = 11.5.sp) },
                     textStyle = MaterialTheme.typography.bodySmall.copy(
                         fontFamily = FontFamily.Monospace,
@@ -274,6 +303,7 @@ internal fun PlanBottomSheet(
                 Button(
                     onClick = {
                         editing = false
+                        savePending = true
                         onUpdatePlan(draftContent)
                     },
                     enabled = !planState.isLoading,
@@ -761,6 +791,7 @@ internal fun ChangesetBottomSheet(
 @Composable
 internal fun UnifiedDiffBlock(diffText: String) {
     val lines = remember(diffText) { diffText.lines().take(400) }
+    val headerLines = remember(lines) { diffHeaderLineFlags(lines) }
     Surface(
         color = GhColors.Surface,
         shape = RoundedCornerShape(8.dp),
@@ -774,11 +805,12 @@ internal fun UnifiedDiffBlock(diffText: String) {
                     .horizontalScroll(rememberScrollState())
                     .padding(vertical = 6.dp)
             ) {
-                lines.forEach { line ->
+                lines.forEachIndexed { index, line ->
                     val (bg, fg) = when {
+                        headerLines[index] -> androidx.compose.ui.graphics.Color.Transparent to GhColors.TextSecondary
                         line.startsWith("@@") -> GhColors.Primary.copy(alpha = 0.14f) to GhColors.Primary
-                        line.startsWith("+") && !line.startsWith("+++") -> GhColors.Green.copy(alpha = 0.16f) to GhColors.Green
-                        line.startsWith("-") && !line.startsWith("---") -> GhColors.Red.copy(alpha = 0.16f) to GhColors.Red
+                        line.startsWith("+") -> GhColors.Green.copy(alpha = 0.16f) to GhColors.Green
+                        line.startsWith("-") -> GhColors.Red.copy(alpha = 0.16f) to GhColors.Red
                         else -> androidx.compose.ui.graphics.Color.Transparent to GhColors.TextSecondary
                     }
                     Text(
@@ -796,4 +828,25 @@ internal fun UnifiedDiffBlock(diffText: String) {
             }
         }
     }
+}
+
+/**
+ * Marks the `--- a/x` / `+++ b/x` file header pairs. Inside a hunk body a removed line starting with `--` or an
+ * added line starting with `++` also begins with `---` / `+++` and must stay red / green.
+ */
+internal fun diffHeaderLineFlags(lines: List<String>): BooleanArray {
+    val flags = BooleanArray(lines.size)
+    var inHunk = false
+    for (i in lines.indices) {
+        val line = lines[i]
+        when {
+            line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("Index: ") -> inHunk = false
+            line.startsWith("@@") -> inHunk = true
+            !inHunk && line.startsWith("---") && lines.getOrNull(i + 1)?.startsWith("+++") == true -> {
+                flags[i] = true
+                flags[i + 1] = true
+            }
+        }
+    }
+    return flags
 }

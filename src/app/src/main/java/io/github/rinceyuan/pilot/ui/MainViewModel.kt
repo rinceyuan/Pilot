@@ -665,6 +665,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     st.copy(environments = updatedEnvs)
                 }
+                if (evt.isOnline) leaveReadOnlyIfHostBack()
                 delay(1_200L)
                 // Screen off: the status chip is already updated; unlock / resume will refresh the list.
                 if (checkScreenInteractive()) {
@@ -1404,6 +1405,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 reconcileSessionAttention(mergedInitial, envs)
                 // The REST calls just accepted this token, so a feed stopped by an earlier 401 may run again.
                 taskFeedClient.onTokenValidated(viewModelScope, token)
+                // The host of a read-only chat may be back without a host_online broadcast (e.g. missed while asleep).
+                leaveReadOnlyIfHostBack()
 
                 // Resolve any pending notification deep-link once sessions are loaded
                 val targetDeepLinkId = pendingDeepLinkSessionId
@@ -1594,6 +1597,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val token = tokenStore.token ?: return
         pendingDeepLinkSessionId = null
         ahpSuspendedForScreenOff = false
+        readOnlyAwaitingHostId = null
         // The create dialog's model only applies to retries of that new session, not to later opens of others.
         if (pendingNewSessionModel?.sessionUri != session.ahpResourceUri) pendingNewSessionModel = null
         CopilotIslandService.cancelCrossHostSessionAlert(getApplication(), session.id, force = true)
@@ -1694,6 +1698,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         taskId = session.taskId,
                         title = session.displayTitle
                     )
+                    // Read-only only because its host is offline: go live once the host is back.
+                    readOnlyAwaitingHostId = session.environmentId?.takeIf {
+                        session.isLiveCapable && (session.state == "in_progress" || session.state == "idle")
+                    }
                 } else if (fromAutoReconnect) {
                     maybeScheduleAutoReconnect(session, "宿主机暂不可达")
                 } else {
@@ -2203,6 +2211,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun backToSessions() {
         pendingDeepLinkSessionId = null
         pendingNewSessionModel = null
+        readOnlyAwaitingHostId = null
         ahpSuspendedForScreenOff = false
         attachJob?.cancel()
         autoReconnectJob?.cancel()
@@ -2566,6 +2575,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Automations (AHP ahp-automations://) ---
 
     fun openAutomations(targetEnvId: String? = null) {
+        // Closing the sheet while a host connects below must cancel this open.
+        val openGeneration = ahpClient.automationsOpenGeneration
         viewModelScope.launch {
             val token = tokenStore.token
             val onlineHosts = _uiState.value.environments.filter { it.kind == "user-local" && it.status == "online" }
@@ -2602,7 +2613,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
-            ahpClient.openAutomations()
+            ahpClient.openAutomations(expectedGeneration = openGeneration)
         }
     }
 
@@ -3500,6 +3511,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private var lastRejectionResyncAtMs = 0L
+    /** Host whose return should turn the read-only chat on screen back into a live one (it was only offline). */
+    @Volatile private var readOnlyAwaitingHostId: String? = null
+
+    private fun leaveReadOnlyIfHostBack() {
+        val hostId = readOnlyAwaitingHostId ?: return
+        val st = _uiState.value
+        val session = st.activeSessionSummary ?: return
+        if (st.screen != AppScreen.CHAT || session.environmentId != hostId ||
+            liveState.value.phase != ConnectionPhase.READ_ONLY_HISTORY
+        ) return
+        if (st.environments.none { it.id == hostId && it.status == "online" }) return
+        readOnlyAwaitingHostId = null
+        Log.i(CONN_LOG_TAG, "host $hostId is back: leaving read-only history for ${session.id}")
+        openSession(session, forceReconnect = true)
+    }
+
     private class PendingNewSessionModel(val sessionUri: String, val modelId: String?, val effort: String?, val tier: String?)
     @Volatile private var pendingNewSessionModel: PendingNewSessionModel? = null
     /** Input text the current `completions` were computed for. */
