@@ -752,12 +752,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         // every attach retry at the shortest delay forever.
                         if (liveConnectedSinceMs == 0L) liveConnectedSinceMs = System.currentTimeMillis()
                         autoReconnectJob?.cancel()
-                        // Sync "seen" back to the host so the PC / other clients stop flagging it unread
+                        // Sync "seen" back to the host so the PC / other clients stop flagging it unread. Only while that
+                        // chat is on screen: after going back to the list the socket stays subscribed to the last session,
+                        // and marking its next finished turn read made the host's read bit wipe the phone's own unread badge.
                         val lastTurn = live.turns.lastOrNull()
-                        if (isAppInForeground && isScreenInteractive && lastTurn != null && !lastTurn.isActive) {
+                        val ui = _uiState.value
+                        val viewingThisChat = ui.screen == AppScreen.CHAT &&
+                            ui.activeSessionSummary?.id == live.sessionUri?.removePrefix("ahp-session:/")
+                        if (isAppInForeground && isScreenInteractive && viewingThisChat && lastTurn != null && !lastTurn.isActive) {
                             val readKey = "${live.sessionUri}|${lastTurn.id}"
                             if (readKey != lastMarkedReadKey && runCatching { ahpClient.markCurrentSessionRead() }.getOrDefault(false)) {
                                 lastMarkedReadKey = readKey
+                                diagnosticsLog.record("Attention", "marked read on host session=${live.sessionUri} turn=${lastTurn.id}")
                             }
                         }
                     }
@@ -2325,6 +2331,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             level == SessionAttention.COMPLETED && id in readIds
         }.keys
         if (cleared.isEmpty()) return
+        diagnosticsLog.record("Attention", "unread cleared by host read bit: ${cleared.joinToString { it.take(8) }}")
         _uiState.update { st -> st.copy(attentionSessions = st.attentionSessions - cleared) }
         cleared.forEach { CopilotIslandService.cancelCrossHostSessionAlert(getApplication(), it, force = true) }
     }

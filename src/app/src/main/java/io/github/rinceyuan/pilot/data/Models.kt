@@ -236,8 +236,9 @@ fun computeSessionAttentionUpdates(
     currentAttention: Map<String, SessionAttention>
 ): Map<String, SessionAttention> {
     if (updatedSessions.isEmpty()) return currentAttention
-    val validIds = updatedSessions.mapTo(HashSet()) { it.id }
-    val next = currentAttention.filterKeys { it in validIds && it != activeChatSessionId }.toMutableMap()
+    // A session missing from one refresh keeps its badge: host-only sessions drop out whenever that host's
+    // discovery cache is cold or its heartbeat flickers, which used to erase unread marks within seconds.
+    val next = currentAttention.filterKeys { it != activeChatSessionId }.toMutableMap()
     for (s in updatedSessions) {
         if (s.id == activeChatSessionId) continue
         val prev = previousStates[s.id]?.lowercase()

@@ -311,6 +311,32 @@ class ContextTierAndSessionFilterTest {
     }
 
     @Test
+    fun unreadBadgeSurvivesSessionBrieflyMissingFromRefresh() {
+        val done = io.github.rinceyuan.pilot.data.computeSessionAttentionUpdates(
+            previousStates = mapOf("a" to "in_progress", "b" to "idle"),
+            updatedSessions = listOf(SessionSummary(id = "a", state = "idle"), SessionSummary(id = "b", state = "idle")),
+            activeChatSessionId = null,
+            currentAttention = emptyMap()
+        )
+        assertEquals(mapOf("a" to SessionAttention.COMPLETED), done)
+        // "a" (a host-only session) is absent from the next refresh, e.g. its host's discovery cache was cold.
+        val afterGap = io.github.rinceyuan.pilot.data.computeSessionAttentionUpdates(
+            previousStates = mapOf("a" to "idle", "b" to "idle"),
+            updatedSessions = listOf(SessionSummary(id = "b", state = "idle")),
+            activeChatSessionId = null,
+            currentAttention = done
+        )
+        assertEquals(SessionAttention.COMPLETED, afterGap["a"])
+        val opened = io.github.rinceyuan.pilot.data.computeSessionAttentionUpdates(
+            previousStates = mapOf("a" to "idle", "b" to "idle"),
+            updatedSessions = listOf(SessionSummary(id = "a", state = "idle")),
+            activeChatSessionId = "a",
+            currentAttention = afterGap
+        )
+        assertEquals(null, opened["a"])
+    }
+
+    @Test
     fun offlineSessionsSortAfterLiveOnes() {
         fun s(id: String, env: String, state: String = "idle") = SessionSummary(
             id = id, state = state, environmentId = env, ahpResourceUri = "ahp-session:/$id"
