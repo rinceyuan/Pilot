@@ -11,6 +11,7 @@ import io.github.rinceyuan.pilot.network.ensureConnected
 import io.github.rinceyuan.pilot.network.awaitUserMessageAck
 import io.github.rinceyuan.pilot.network.completeInputRequest
 import io.github.rinceyuan.pilot.network.confirmToolCall
+import io.github.rinceyuan.pilot.network.openChangeset
 import io.github.rinceyuan.pilot.network.sendUserMessage
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -564,6 +565,32 @@ class FakeHostConnectionTest {
         assertEquals("latest steering kept", ids.last(), s1.pendingMessages.single { it.kind == "steering" }.id)
         host.emit(host.chatUri, buildJsonObject { put("type", "chat/pendingMessageRemoved"); put("id", ids.last()); put("kind", "steering") })
         awaitState("steering consumed") { it.pendingMessages.isEmpty() }
+    }
+
+    @Test
+    fun changesetUpdatesRightAfterSubscribeReply_areNotLost() {
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
+        host.afterAnswer = { method, params ->
+            val ch = params["channel"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            if (method == "subscribe" && ch.startsWith("ahp-changeset:")) {
+                // The host finishes computing right after the "computing" snapshot, in one batch.
+                host.emitBatch(ch, listOf(
+                    buildJsonObject {
+                        put("type", "changeset/contentChanged")
+                        put("files", kotlinx.serialization.json.buildJsonArray {
+                            add(buildJsonObject { put("id", "f1"); put("path", "src/a.txt") })
+                        })
+                    },
+                    buildJsonObject { put("type", "changeset/statusChanged"); put("status", "ready") }
+                ))
+            }
+        }
+        runBlocking { withTimeout(10_000) { client.openChangeset() } }
+        val s = awaitState("changeset ready with its file") { st ->
+            st.changesetViewer.status == "ready" && st.changesetViewer.files.any { it.id == "f1" }
+        }
+        assertTrue("not stuck computing", !s.changesetViewer.isLoading)
     }
 
     private fun dropWhileStreamingThenCatchUp(mode: String): LiveSessionState {

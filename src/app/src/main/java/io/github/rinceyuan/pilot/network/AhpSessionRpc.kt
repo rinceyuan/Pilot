@@ -1384,20 +1384,36 @@ suspend fun AhpSessionClient.openChangeset(uriOverride: String? = null, labelOve
     val sessionId = sessionUri.removePrefix("ahp-session:/").trim()
     val concreteDescs = _state.value.changesets.filter { !it.uriTemplate.contains("{") }
     var requestGen = 0L
+    // Changeset actions that arrive between the subscribe reply (socket thread) and the snapshot landing in the
+    // state were dropped (channel not current yet) or overwritten by it; they are held and replayed instead.
+    val buffers = HashMap<String, MutableList<Pair<Long?, JsonObject>>>()
+    val fromSeqs = HashMap<String, Long?>()
+    fun dropBuffer(uri: String) {
+        buffers.remove(uri)?.let { pendingExtraActions.remove(uri, it) }
+    }
 
     suspend fun subscribeOne(targetUri: String, label: String): ChangesetViewerState {
+        val buffer = mutableListOf<Pair<Long?, JsonObject>>()
+        buffers[targetUri] = buffer
+        pendingExtraActions[targetUri] = buffer
         val snapResp = try {
             rpcCall("subscribe", buildJsonObject { put("channel", targetUri) }, timeoutMs = 15_000).jsonObject
         } catch (ce: kotlinx.coroutines.CancellationException) {
+            dropBuffer(targetUri)
             // The host may still complete the subscription; drop it so it does not keep streaming.
             runCatching { rpcNotify("unsubscribe", buildJsonObject { put("channel", targetUri) }) }
             throw ce
+        } catch (t: Throwable) {
+            dropBuffer(targetUri)
+            throw t
         }
         if (currentSessionUri != sessionUri || changesetRequestGen.get() != requestGen) {
+            dropBuffer(targetUri)
             runCatching { rpcNotify("unsubscribe", buildJsonObject { put("channel", targetUri) }) }
             throw kotlinx.coroutines.CancellationException("Session switched while subscribing changeset")
         }
         val snapObj = snapResp["snapshot"] as? JsonObject
+        fromSeqs[targetUri] = snapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull
         updateServerSeq(snapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull)
         val stateObj = snapObj?.get("state") as? JsonObject ?: buildJsonObject {}
         currentChangesetUri = targetUri
@@ -1446,11 +1462,13 @@ suspend fun AhpSessionClient.openChangeset(uriOverride: String? = null, labelOve
                     val altParsed = subscribeOne(alt.first, alt.second)
                     if (altParsed.files.isNotEmpty() || altParsed.status == "computing") {
                         if (!prevUri.isNullOrBlank() && prevUri != alt.first) {
+                            dropBuffer(prevUri)
                             runCatching { rpcNotify("unsubscribe", buildJsonObject { put("channel", prevUri) }) }
                         }
                         parsed = altParsed
                         true
                     } else {
+                        dropBuffer(alt.first)
                         runCatching { rpcNotify("unsubscribe", buildJsonObject { put("channel", alt.first) }) }
                         currentChangesetUri = prevUri
                         false
@@ -1469,9 +1487,21 @@ suspend fun AhpSessionClient.openChangeset(uriOverride: String? = null, labelOve
             }
             s.copy(changesetViewer = merged)
         }
+        val shownUri = parsed.uri
+        buffers[shownUri]?.let { buffer ->
+            flushBufferedActions(shownUri, buffer, fromSeqs[shownUri]) { action ->
+                _state.update { s ->
+                    if (s.changesetViewer.uri != shownUri || currentChangesetUri != shownUri) s
+                    else s.copy(changesetViewer = AhpParser.reduceChangesetAction(s.changesetViewer, action))
+                }
+            }
+        }
+        buffers.keys.toList().forEach(::dropBuffer)
     } catch (ce: kotlinx.coroutines.CancellationException) {
+        buffers.keys.toList().forEach(::dropBuffer)
         throw ce
     } catch (t: Throwable) {
+        buffers.keys.toList().forEach(::dropBuffer)
         if (currentSessionUri != sessionUri) return
         val rawMsg = t.message.orEmpty()
         val friendlyMsg = if (rawMsg.contains("-32008") || rawMsg.contains("not found", ignoreCase = true)) {

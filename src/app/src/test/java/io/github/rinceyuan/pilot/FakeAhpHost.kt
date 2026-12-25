@@ -85,6 +85,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     /** Every action the host delivered (dispatchAction params), for `reconnect` replay. */
     val actionLog = CopyOnWriteArrayList<JsonObject>()
     private val sentFrames = CopyOnWriteArrayList<String>()
+    /** Runs right after the host answered a request (same thread, so anything it sends follows the answer). */
+    @Volatile var afterAnswer: ((method: String, params: JsonObject) -> Unit)? = null
     /** Delay (ms) before answering a request, or null to answer at once. */
     @Volatile var answerDelay: ((method: String, params: JsonObject) -> Long?)? = null
     @Volatile var rejectionReason = "rejected by fake host"
@@ -327,6 +329,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         val delay = answerDelay?.invoke(method, params)
         if (delay == null) {
             sendRpc(conn, answer)
+            afterAnswer?.invoke(method, params)
         } else {
             Thread {
                 Thread.sleep(delay)
@@ -345,6 +348,15 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                     putJsonObject("state") {
                         put("title", bySession.title)
                         putJsonArray("chats") { add(buildJsonObject { put("resource", bySession.chatUri) }) }
+                    }
+                }
+            }
+            channel?.startsWith("ahp-changeset:") == true -> buildJsonObject {
+                putJsonObject("snapshot") {
+                    put("fromSeq", serverSeq)
+                    putJsonObject("state") {
+                        put("status", "computing")
+                        putJsonArray("files") {}
                     }
                 }
             }

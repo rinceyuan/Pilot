@@ -2528,6 +2528,10 @@ class AhpSessionClient(
                     }
                 }
             }
+        } else if (channel.startsWith("ahp-changeset:") && actionType.startsWith("changeset/") &&
+            bufferWhileSubscribing(channel, params["serverSeq"]?.jsonPrimitive?.longOrNull, action)
+        ) {
+            // Held until openChangeset applies the snapshot this subscribe returns.
         } else if (channel == currentChangesetUri && actionType.startsWith("changeset/")) {
             _state.update { s ->
                 s.copy(changesetViewer = AhpParser.reduceChangesetAction(s.changesetViewer, action))

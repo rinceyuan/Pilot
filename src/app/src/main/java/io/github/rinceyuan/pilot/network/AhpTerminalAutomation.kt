@@ -88,7 +88,7 @@ private fun AhpSessionClient.applyTerminalAction(channel: String, action: JsonOb
  * `subscribe` completes on the socket thread, which keeps delivering frames before the caller applies the
  * snapshot. Actions for a channel whose snapshot is in flight are held here and replayed on top of it.
  */
-private fun AhpSessionClient.bufferWhileSubscribing(channel: String, serverSeq: Long?, action: JsonObject): Boolean {
+internal fun AhpSessionClient.bufferWhileSubscribing(channel: String, serverSeq: Long?, action: JsonObject): Boolean {
     val buffer = pendingExtraActions[channel] ?: return false
     synchronized(buffer) {
         if (pendingExtraActions[channel] !== buffer) return false
@@ -101,7 +101,7 @@ private fun AhpSessionClient.bufferWhileSubscribing(channel: String, serverSeq: 
  * Stops buffering [channel] and replays, in arrival order, the actions newer than the snapshot's [fromSeq].
  * [buffer] is the one this subscribe installed; it doubles as the call's ownership token.
  */
-private fun AhpSessionClient.flushBufferedActions(
+internal fun AhpSessionClient.flushBufferedActions(
     channel: String,
     buffer: MutableList<Pair<Long?, JsonObject>>,
     fromSeq: Long?,
