@@ -20,6 +20,9 @@ import kotlinx.serialization.json.jsonObject
  *
  * `--es method pilot/dropSocket` cancels the WebSocket locally to simulate a network drop.
  *
+ * `--es method pilot/hostRpc --es params '{"envId":"<host env id>","method":"listSessions","params":{...}}'` runs
+ * one RPC on a throwaway connection to any online host (not just the attached one).
+ *
  * `--es out name.json` also writes the full result to `<external files>/probe/name.json` (logcat splits
  * and interleaves large results).
  *
@@ -65,6 +68,11 @@ internal object DebugRpcProbe {
         timeoutMs: Long,
         outFile: java.io.File?
     ) {
+        if (method == "pilot/hostRpc") {
+            runCatching { hostRpc(client, raw, timeoutMs, outFile) }
+                .onFailure { Log.w(TAG, "<< hostRpc failed: ${it.javaClass.simpleName}: ${it.message}") }
+            return
+        }
         if (method == "pilot/dropSocket") {
             // Simulates a network drop (socket failure) to exercise the reconnect paths.
             Log.i(TAG, "<< $method cancelled=${client.webSocket?.let { it.cancel(); true } ?: false}")
@@ -93,6 +101,26 @@ internal object DebugRpcProbe {
             logChunked("<< $method OK ", body)
         }
             .onFailure { Log.w(TAG, "<< $method ERROR ${it.javaClass.simpleName}: ${it.message}") }
+    }
+
+    private suspend fun hostRpc(main: AhpSessionClient, raw: String, timeoutMs: Long, outFile: java.io.File?) {
+        val req = json.parseToJsonElement(raw).jsonObject
+        val envId = req["envId"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } ?: error("envId missing")
+        val rpcMethod = req["method"]?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } ?: "listSessions"
+        val rpcParams = (req["params"] as? kotlinx.serialization.json.JsonObject)
+            ?: kotlinx.serialization.json.buildJsonObject { put("channel", kotlinx.serialization.json.JsonPrimitive("ahp-root://")) }
+        val token = main.lastAuthToken ?: error("not signed in to a host yet")
+        val env = main.api.listEnvironments(token).firstOrNull { it.id == envId } ?: error("host $envId not found")
+        val probe = AhpSessionClient(main.wsHttp, main.api, main.json)
+        try {
+            probe.ensureConnected(token, env, subscribeRoot = false)
+            Log.i(TAG, ">> hostRpc ${env.shortHostName} $rpcMethod $rpcParams")
+            val body = probe.rpcCall(rpcMethod, rpcParams, timeoutMs = timeoutMs).toString()
+            outFile?.let { f -> runCatching { f.parentFile?.mkdirs(); f.writeText(body) } }
+            logChunked("<< hostRpc $rpcMethod OK ", body)
+        } finally {
+            runCatching { probe.disconnect() }
+        }
     }
 
     private fun logChunked(prefix: String, body: String) {
