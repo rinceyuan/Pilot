@@ -418,32 +418,50 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
 
         when (resultType) {
             "replay" -> {
-                val actions = result["actions"] as? JsonArray
-                releaseReplayGate(gateToken, actions?.mapNotNull { it as? JsonObject }.orEmpty())
+                val actions = (result["actions"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
                 val missing = (result["missing"] as? JsonArray)
                     ?.mapNotNull { it.jsonPrimitive.contentOrNull }
                     .orEmpty()
                 if (chatUri in missing && shouldUseLightweightAttach(chatUri)) {
+                    discardReplayGate(gateToken)
                     runCatching { ws.close(1000, "heavy/oversized chat missing in fast reconnect") }
                     closeSocketInternal()
                     return@withLock false
                 }
-                if (sessionUri in missing) {
-                    val snapResp = rpcCall("subscribe", buildJsonObject { put("channel", sessionUri) }, timeoutMs = SESSION_SUBSCRIBE_TIMEOUT_MS, maxWhileStreamingMs = CHAT_SUBSCRIBE_MAX_STREAMING_MS).jsonObject
-                    val snapObj = snapResp["snapshot"] as? JsonObject
-                    updateServerSeq(snapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull)
-                    (snapObj?.get("state") as? JsonObject)?.let { applySessionSnapshot(sessionUri, it, fallbackTitle) }
-                }
-                if (chatUri in missing) {
-                    val snapResp = rpcCall(
-                        "subscribe",
-                        buildChatSubscribeParams(chatUri, maxTurns = FAST_RECONNECT_CHAT_MAX_TURNS),
-                        timeoutMs = CHAT_SUBSCRIBE_TIMEOUT_MS,
-                        maxWhileStreamingMs = CHAT_SUBSCRIBE_MAX_STREAMING_MS
-                    ).jsonObject
-                    val snapObj = snapResp["snapshot"] as? JsonObject
-                    updateServerSeq(snapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull)
-                    (snapObj?.get("state") as? JsonObject)?.let { applyChatSnapshot(chatUri, it) }
+                if (sessionUri !in missing && chatUri !in missing) {
+                    releaseReplayGate(gateToken, actions)
+                } else {
+                    // Keep live actions held until the missing channels' snapshots are applied: released earlier
+                    // they were applied to the old turns and then overwritten by the snapshot (seq already recorded).
+                    actions.forEach { handleActionParams(it, bypassReplayGate = true) }
+                    val snapshotFromSeq = HashMap<String, Long>()
+                    if (sessionUri in missing) {
+                        val snapResp = rpcCall("subscribe", buildJsonObject { put("channel", sessionUri) }, timeoutMs = SESSION_SUBSCRIBE_TIMEOUT_MS, maxWhileStreamingMs = CHAT_SUBSCRIBE_MAX_STREAMING_MS).jsonObject
+                        val snapObj = snapResp["snapshot"] as? JsonObject
+                        val fromSeq = snapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull
+                        updateServerSeq(fromSeq)
+                        if (fromSeq != null) snapshotFromSeq[sessionUri] = fromSeq
+                        (snapObj?.get("state") as? JsonObject)?.let { applySessionSnapshot(sessionUri, it, fallbackTitle) }
+                    }
+                    if (chatUri in missing) {
+                        val snapResp = rpcCall(
+                            "subscribe",
+                            buildChatSubscribeParams(chatUri, maxTurns = FAST_RECONNECT_CHAT_MAX_TURNS),
+                            timeoutMs = CHAT_SUBSCRIBE_TIMEOUT_MS,
+                            maxWhileStreamingMs = CHAT_SUBSCRIBE_MAX_STREAMING_MS
+                        ).jsonObject
+                        val snapObj = snapResp["snapshot"] as? JsonObject
+                        val fromSeq = snapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull
+                        updateServerSeq(fromSeq)
+                        if (fromSeq != null) snapshotFromSeq[chatUri] = fromSeq
+                        (snapObj?.get("state") as? JsonObject)?.let { applyChatSnapshot(chatUri, it) }
+                    }
+                    releaseReplayGate(gateToken) { held ->
+                        val channel = held["channel"]?.jsonPrimitive?.contentOrNull
+                        val floor = snapshotFromSeq[channel] ?: return@releaseReplayGate true
+                        val seq = held["serverSeq"]?.jsonPrimitive?.longOrNull ?: return@releaseReplayGate true
+                        seq > floor
+                    }
                 }
             }
             "snapshot" -> {
@@ -540,10 +558,16 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
     cancelHistoryBackfill()
     val taskId = historyTaskId?.takeIf { it.isNotBlank() }
         ?: sessionUri.removePrefix("ahp-session:/").trim()
+    // Only a real answer (empty, or HTTP 404) means the chat has no cloud history; a network / 5xx / auth
+    // failure must not mark it unavailable for the whole process or clear its oversized marks.
+    val historyFetchFailed = java.util.concurrent.atomic.AtomicBoolean(false)
     val historyDeferred = backfillScope.async {
         if (taskId.isNotBlank()) {
             runCatchingActive { api.fetchHistoricalTaskTurns(token, taskId) }
-                .onFailure { Log.w("AhpClient", "Cloud history backfill failed for taskId=$taskId: ${it.message}") }
+                .onFailure {
+                    Log.w("AhpClient", "Cloud history backfill failed for taskId=$taskId: ${it.message}")
+                    if (it.message?.contains("HTTP 404") != true) historyFetchFailed.set(true)
+                }
                 .getOrDefault(emptyList())
         } else {
             emptyList()
@@ -649,7 +673,16 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         // turnsNextCursor (and replies via chat/turnsLoaded), which this path never receives.
         // Turns already in state (snapshot-cache preview or an earlier attach) are all pre-reconnect turns
         // that mergeDeltaBypassTurns drops, so they do not count as history here.
-        if (quickHistory != null && initialHistory.isEmpty()) {
+        val historyFailed = quickHistory != null && initialHistory.isEmpty() && historyFetchFailed.get()
+        if (historyFailed) {
+            if (!isConfirmedOversized && !acceptEmptyHistory) {
+                // Only heuristically heavy: a normal chat/subscribe still works, and a transient failure must
+                // not mark the history unavailable or clear the oversized marks.
+                Log.w("AhpClient", "Lightweight attach for $chatUri: cloud history fetch failed; falling back to chat/subscribe")
+                return false
+            }
+            Log.w("AhpClient", "Lightweight attach for $chatUri continues live-only; cloud history fetch failed")
+        } else if (quickHistory != null && initialHistory.isEmpty()) {
             historyUnavailableChatUris.add(chatUri)
             if (!isConfirmedOversized && !acceptEmptyHistory) {
                 Log.w(
@@ -666,7 +699,8 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         }
         lastSubscription = expectedSub
         _state.update { s ->
-            val mergedTurns = if (quickHistory == null && s.chatUri == chatUri && s.turns.isNotEmpty()) {
+            // A failed fetch must not merge against an empty history (that dropped every cached turn).
+            val mergedTurns = if ((quickHistory == null || historyFailed) && s.chatUri == chatUri && s.turns.isNotEmpty()) {
                 s.turns
             } else {
                 AhpParser.mergeDeltaBypassTurns(
@@ -1411,7 +1445,8 @@ suspend fun AhpSessionClient.attachToSession(
                 passiveWarning = passiveWarning,
                 historyTaskId = historyTaskId,
                 reuseExistingConnection = true,
-                isConfirmedOversized = false
+                // A persisted oversized mark must survive an empty / failed history answer on this path.
+                isConfirmedOversized = chatUri in oversizedChatUris
             )
             if (bypassed) {
                 proactiveBypassChatUris += chatUri

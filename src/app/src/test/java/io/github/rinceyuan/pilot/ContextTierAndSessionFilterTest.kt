@@ -219,6 +219,34 @@ class ContextTierAndSessionFilterTest {
     }
 
     @Test
+    fun historyMergeKeepsOlderCachedTurnsFirstAndFinishedLiveContent() {
+        fun turn(id: String, at: String, text: String = "", active: Boolean = false) = ChatTurn(
+            id = id,
+            startedAt = at,
+            userText = "q-$id",
+            isActive = active,
+            parts = if (text.isEmpty()) emptyList() else listOf(ChatPart.Markdown(id = "$id-md", content = text))
+        )
+        // Cache holds t1..t3; the cloud window has moved on to t2..t4 and its t3 copy predates the final answer.
+        val cached = listOf(
+            turn("t1", "2026-12-25T01:00:00Z", "one"),
+            turn("t2", "2026-12-25T02:00:00Z", "two"),
+            turn("t3", "2026-12-25T03:00:00Z", "three, complete answer")
+        )
+        val history = listOf(
+            turn("t2", "2026-12-25T02:00:00Z", "two"),
+            turn("t3", "2026-12-25T03:00:00Z", "three"),
+            turn("t4", "2026-12-25T04:00:00Z", "four")
+        )
+        val merged = AhpParser.mergeDeltaBypassTurns(history, cached, preReconnectTurnIds = emptySet())
+        assertEquals(listOf("t1", "t2", "t3", "t4"), merged.map { it.id })
+        assertEquals(
+            "three, complete answer",
+            (merged[2].parts.single() as ChatPart.Markdown).content
+        )
+    }
+
+    @Test
     fun toolCallCompleteReadsNestedResultAndResultConfirmation() {
         fun act(raw: String) = Json.parseToJsonElement(raw).jsonObject
         val started = AhpParser.reduceAction(

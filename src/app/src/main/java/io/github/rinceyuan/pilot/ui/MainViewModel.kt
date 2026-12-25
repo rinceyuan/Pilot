@@ -1558,13 +1558,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun clearTransientChatUi() {
+    private fun clearTransientChatUi(keepComposer: Boolean = false) {
         draftSyncJob?.cancel()
         completionJob?.cancel()
         directoryJob?.cancel()
         _uiState.update {
             it.copy(
-                pendingImages = emptyList(),
+                // Reconnecting the same session (manual reconnect after a failed send) keeps the attached images.
+                pendingImages = if (keepComposer) it.pendingImages else emptyList(),
                 completions = emptyList()
             )
         }
@@ -1583,7 +1584,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!fromAutoReconnect) {
             autoReconnectJob?.cancel()
             autoReconnectAttempts = 0
-            clearTransientChatUi()
+            clearTransientChatUi(keepComposer = _uiState.value.activeSessionSummary?.id == session.id)
         }
         probeJob?.cancel()
         // Keep an in-flight pre-warm running when it targets the same host so attachToSession's
@@ -1973,6 +1974,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disposeCurrentSession() {
+        // Only an attached session can be disposed; checking first keeps a running (re)connect alive instead of
+        // cancelling it and then failing, which left the chat stuck with no reconnect pending.
+        if (ahpClient.currentSessionUri == null) {
+            _uiState.update { it.copy(toastMessage = "实时连接尚未就绪，请连接成功后再销毁会话") }
+            return
+        }
         attachJob?.cancel()
         autoReconnectJob?.cancel()
         probeJob?.cancel()
@@ -2059,10 +2066,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Chats attached through the lightweight path; a full snapshot reload would download the whole transcript. */
-    private fun isCurrentChatHeavy(): Boolean =
-        liveState.value.chatUri?.let {
-            ahpClient.shouldUseLightweightAttach(it) || it in ahpClient.proactiveBypassChatUris
-        } == true || liveState.value.isOversizedWithoutHistory
+    private fun isCurrentChatHeavy(): Boolean {
+        val live = liveState.value
+        if (live.chatUri?.let { ahpClient.shouldUseLightweightAttach(it) || it in ahpClient.proactiveBypassChatUris } == true) return true
+        if (live.isOversizedWithoutHistory) return true
+        // The marks above are in memory only; after a restart the incremental replay path never sets them, so
+        // also apply the attach-time heuristic to what the live state knows (context tokens, checkpoints).
+        // Same history id the attach uses: a session without a cloud task never takes the lightweight path.
+        val historyId = _uiState.value.activeSessionSummary?.taskId
+        return io.github.rinceyuan.pilot.network.isProactivelyHeavySession(live.usageInfo, live.checkpoints.size, historyId)
+    }
 
     fun onAppBackgrounded() {
         Log.i(CONN_LOG_TAG, "app backgrounded")
@@ -2301,7 +2314,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         fun restoreDraft(message: String) {
             _uiState.update { st ->
                 val drafts = if (st.draftFor(draftKey).isBlank()) st.draftMessages + (draftKey to send.text) else st.draftMessages
-                st.copy(draftMessages = drafts, toastMessage = message)
+                // The composer was emptied on the first send; put its images back with the text.
+                val sameSession = st.screen == AppScreen.CHAT && st.activeSessionSummary?.id == draftKey
+                val images = if (sameSession && st.pendingImages.isEmpty()) send.attachments else st.pendingImages
+                st.copy(draftMessages = drafts, pendingImages = images, toastMessage = message)
             }
         }
         if (send.isRetry) {
@@ -2318,7 +2334,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "自动重发未成功"
         } else {
             runCatchingActive {
-                val result = ahpClient.sendUserMessage(send.text, attachments = send.attachments, autoRetry = true)
+                val result = ahpClient.sendUserMessage(send.text, attachments = send.attachments, autoRetry = true, modelOverride = send.sentModel)
                 ahpClient.awaitUserMessageAck(result.pendingAck, timeoutMs = 5_000L)
             }.getOrElse { it.message ?: "自动重发未成功" }
         }
@@ -2336,7 +2352,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         fun restoreDraft(message: String) {
             _uiState.update { st ->
                 val drafts = if (st.draftFor(draftKey).isBlank()) st.draftMessages + (draftKey to send.text) else st.draftMessages
-                st.copy(draftMessages = drafts, toastMessage = message)
+                // The composer was emptied on the first send; put its images back with the text.
+                val sameSession = st.screen == AppScreen.CHAT && st.activeSessionSummary?.id == draftKey
+                val images = if (sameSession && st.pendingImages.isEmpty()) send.attachments else st.pendingImages
+                st.copy(draftMessages = drafts, pendingImages = images, toastMessage = message)
             }
         }
         if (send.isRetry) {
@@ -2352,7 +2371,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "自动重发未成功"
         } else {
             runCatchingActive {
-                val result = ahpClient.sendUserMessage(send.text, attachments = send.attachments, autoRetry = true, omitProviderId = true)
+                val result = ahpClient.sendUserMessage(
+                    send.text,
+                    attachments = send.attachments,
+                    autoRetry = true,
+                    omitProviderId = true,
+                    modelOverride = send.sentModel
+                )
                 ahpClient.awaitUserMessageAck(result.pendingAck, timeoutMs = 5_000L)
             }.getOrElse { it.message ?: "自动重发未成功" }
         }
@@ -3052,8 +3077,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         completionJob = viewModelScope.launch {
             delay(200L)
             val items = ahpClient.fetchCompletions(text = text, offset = text.length)
+            completionsInput = text
             _uiState.update { it.copy(completions = items.take(12)) }
         }
+    }
+
+    /**
+     * Completion ranges refer to the text they were computed for. While newer results are pending the user may
+     * have typed more of the same token; then the token now ends at the end of the input. Otherwise the stale
+     * item is ignored instead of splicing at old offsets.
+     */
+    fun applyCompletion(draftKey: String, item: ChatCompletionItem) {
+        val current = _uiState.value.draftFor(draftKey)
+        val basis = completionsInput
+        val rangeEnd = when {
+            basis == null || current == basis -> item.rangeEnd
+            current.startsWith(basis) && current.substring(basis.length).none { it.isWhitespace() } -> current.length
+            else -> {
+                clearCompletions()
+                return
+            }
+        }
+        val next = applyCompletionInsert(
+            input = current,
+            insertText = item.insertText,
+            rangeStart = item.rangeStart,
+            rangeEnd = rangeEnd
+        )
+        updateDraft(draftKey, next)
+        clearCompletions()
     }
 
     fun clearCompletions() {
@@ -3405,6 +3457,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private var lastRejectionResyncAtMs = 0L
+    /** Input text the current `completions` were computed for. */
+    private var completionsInput: String? = null
     private var changesetJob: Job? = null
     private class FeedSessionPatch(val state: String?, val updatedAt: String?, val atMs: Long)
     private val feedSessionPatches = java.util.concurrent.ConcurrentHashMap<String, FeedSessionPatch>()

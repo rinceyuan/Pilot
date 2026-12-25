@@ -401,7 +401,9 @@ data class PendingSendAck(
     internal val replacedSteering: PendingChatMessage? = null,
     /** clientSeq of the dispatch and the socket it went out on; the host's echo of it proves delivery. */
     internal val clientSeq: Long? = null,
-    internal val socket: Any? = null
+    internal val socket: Any? = null,
+    /** The send carried the user's pinned model; a rollback pins it again for the manual resend. */
+    internal val carriedPinnedModel: Boolean = false
 )
 
 data class SendUserMessageResult(

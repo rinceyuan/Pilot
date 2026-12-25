@@ -22,6 +22,15 @@ data class PremiumQuota(
 )
 
 /** A turn this client started directly; kept briefly so a credential-binding failure can be resent once. */
+/** The model a message was explicitly sent with (the user's pick on this phone). */
+data class SentModelChoice(
+    val modelId: String,
+    val reasoningEffort: String? = null,
+    val contextTier: String? = null,
+    val providerId: String? = null,
+    val autoTier: String? = null
+)
+
 data class RetryableSend(
     val sessionUri: String,
     val turnId: String,
@@ -29,7 +38,9 @@ data class RetryableSend(
     val attachments: List<PendingImageAttachment>,
     val sentAtMs: Long,
     /** This turn already is the automatic resend; another failure is surfaced instead of retried. */
-    val isRetry: Boolean = false
+    val isRetry: Boolean = false,
+    /** Resends must keep it: the pin is cleared once the first send went out. */
+    val sentModel: SentModelChoice? = null
 )
 
 data class AutoTierOption(

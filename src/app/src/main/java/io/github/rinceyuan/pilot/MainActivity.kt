@@ -219,16 +219,7 @@ class MainActivity : ComponentActivity() {
                             onDismissRemoteDraft = vm::dismissRemoteDraft,
                             onDismissAutoTierFailure = vm::dismissAutoTierFailure,
                             onRejectPlanWithFeedback = vm::rejectPlanWithFeedback,
-                            onApplyCompletion = { item ->
-                                val next = io.github.rinceyuan.pilot.ui.applyCompletionInsert(
-                                    input = uiState.draftFor(draftKey),
-                                    insertText = item.insertText,
-                                    rangeStart = item.rangeStart,
-                                    rangeEnd = item.rangeEnd
-                                )
-                                vm.updateDraft(draftKey, next)
-                                vm.clearCompletions()
-                            },
+                            onApplyCompletion = { item -> vm.applyCompletion(draftKey, item) },
                             onBack = vm::backToSessions,
                             onReconnect = vm::reconnectActiveSession,
                             onSendReply = { msg, steer ->

@@ -753,6 +753,29 @@ fun AhpParser.applyMcpServerStateChanged(
 }
 
 
+private fun parseTurnInstant(raw: String): java.time.Instant? =
+    runCatching { java.time.Instant.parse(raw) }.getOrNull()
+        ?: runCatching { java.time.OffsetDateTime.parse(raw).toInstant() }.getOrNull()
+
+/** Live part by default; the cloud copy only where it carries more text (the live one is a shrunk cache preview). */
+private fun richerPart(live: ChatPart, hist: ChatPart): ChatPart = when {
+    live is ChatPart.Markdown && hist is ChatPart.Markdown ->
+        if (hist.content.length > live.content.length) hist else live
+    live is ChatPart.Reasoning && hist is ChatPart.Reasoning ->
+        if (hist.content.length > live.content.length) hist else live
+    live is ChatPart.ToolCall && hist is ChatPart.ToolCall -> live.copy(
+        intention = longer(live.intention, hist.intention),
+        input = longer(live.input, hist.input),
+        output = longer(live.output, hist.output),
+        inlineDiff = longer(live.inlineDiff, hist.inlineDiff),
+        subagentSummary = longer(live.subagentSummary, hist.subagentSummary)
+    )
+    else -> live
+}
+
+/** Cache previews only ever shorten text, so the longer copy of a field is the complete one. */
+private fun longer(live: String, hist: String): String = if (hist.length > live.length) hist else live
+
 fun AhpParser.mergeDeltaBypassTurns(
     historicalTurns: List<ChatTurn>,
     currentStateTurns: List<ChatTurn>,
@@ -761,22 +784,36 @@ fun AhpParser.mergeDeltaBypassTurns(
     // Cloud history also contains the in-flight turn, but never as active. Keep it running (or activeTurnId
     // drops to null and the next send becomes a rejected turnStarted) and keep both its earlier cloud parts
     // and the newer live parts: a live-only attach only holds parts streamed since the reconnect.
-    val activeLiveById = currentStateTurns.filter { it.isActive }.associateBy { it.id }
+    // The same holds for live turns that already finished: a background history fetch can predate their last
+    // parts. Per part the richer copy wins (cached turns may be shrunk previews, cloud copies may be stale).
+    val liveById = currentStateTurns.associateBy { it.id }
     @Suppress("NAME_SHADOWING")
-    val historicalTurns = if (activeLiveById.isEmpty()) historicalTurns
-    else historicalTurns.map { hist ->
-        val live = activeLiveById[hist.id] ?: return@map hist
+    val historicalTurns = historicalTurns.map { hist ->
+        val live = liveById[hist.id] ?: return@map hist
         val livePartsById = live.parts.associateBy { it.id }
         val histPartIds = hist.parts.mapTo(HashSet()) { it.id }
         live.copy(
-            userText = live.userText.ifBlank { hist.userText },
-            parts = hist.parts.map { livePartsById[it.id] ?: it } + live.parts.filter { it.id !in histPartIds }
+            userText = longer(live.userText, hist.userText),
+            parts = hist.parts.map { h -> livePartsById[h.id]?.let { richerPart(it, h) } ?: h } +
+                live.parts.filter { it.id !in histPartIds }
         )
     }
     val historicalIds = historicalTurns.mapTo(HashSet()) { it.id }
-    val liveNewTurns = currentStateTurns.filter { it.id !in preReconnectTurnIds && it.id !in historicalIds }
+    // Both the cloud history and the turn cache keep a sliding window of recent turns, so cached turns can be
+    // older than the history's first turn; those belong before it, not after the newest one.
+    val historyStart = historicalTurns.firstOrNull()?.startedAt?.let(::parseTurnInstant)
+    val firstSharedIdx = currentStateTurns.indexOfFirst { it.id in historicalIds }
+    val olderLive = ArrayList<ChatTurn>()
+    val liveNewTurns = ArrayList<ChatTurn>()
+    currentStateTurns.forEachIndexed { idx, turn ->
+        if (turn.id in preReconnectTurnIds || turn.id in historicalIds) return@forEachIndexed
+        val started = turn.startedAt?.let(::parseTurnInstant)
+        val isOlder = if (started != null && historyStart != null) started.isBefore(historyStart)
+        else firstSharedIdx >= 0 && idx < firstSharedIdx
+        if (isOlder) olderLive += turn else liveNewTurns += turn
+    }
     if (liveNewTurns.isEmpty() || historicalTurns.isEmpty()) {
-        return historicalTurns + liveNewTurns
+        return olderLive + historicalTurns + liveNewTurns
     }
     val firstLive = liveNewTurns.first()
     val lastHist = historicalTurns.last()
@@ -784,7 +821,7 @@ fun AhpParser.mergeDeltaBypassTurns(
         lastHist.userText.isNotBlank() &&
         lastHist.parts.none { it is ChatPart.ToolCall && isTaskCompleteTool(it) }
     if (!canFoldIntoLastHist) {
-        return historicalTurns + liveNewTurns
+        return olderLive + historicalTurns + liveNewTurns
     }
     val existingPartIds = lastHist.parts.mapTo(HashSet()) { it.id }
     val mergedParts = lastHist.parts + firstLive.parts.filter { it.id !in existingPartIds }
@@ -799,7 +836,7 @@ fun AhpParser.mergeDeltaBypassTurns(
         modelContextTier = firstLive.modelContextTier ?: lastHist.modelContextTier,
         modelProviderId = firstLive.modelProviderId ?: lastHist.modelProviderId
     )
-    return historicalTurns.dropLast(1) + folded + liveNewTurns.drop(1)
+    return olderLive + historicalTurns.dropLast(1) + folded + liveNewTurns.drop(1)
 }
 
 

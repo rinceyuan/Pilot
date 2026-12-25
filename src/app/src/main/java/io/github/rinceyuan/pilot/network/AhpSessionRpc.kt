@@ -145,7 +145,9 @@ fun AhpSessionClient.sendUserMessage(
     // Marks the automatic resend after a credential-binding failure; a second failure is not retried.
     autoRetry: Boolean = false,
     // Sends the model without an exact providerId so the host resolves the provider itself.
-    omitProviderId: Boolean = false
+    omitProviderId: Boolean = false,
+    // Model of the original message, for automatic resends (the pin was cleared after the first send).
+    modelOverride: io.github.rinceyuan.pilot.data.SentModelChoice? = null
 ): SendUserMessageResult {
     val subscription = lastSubscription
         ?: throw IllegalStateException("尚未连接到实时会话")
@@ -170,15 +172,25 @@ fun AhpSessionClient.sendUserMessage(
     // session.model.switchTo while it opens a dormant session's runtime, before that runtime has registered
     // every provider (BYOK models from providers.json fail as "not registered", CAPI pairs as "unavailable
     // from the requested provider"); without it the session simply keeps its current model.
-    val modelJson = modelId?.takeIf { snapshotState.modelSelectionPinnedByUser }?.let { id ->
+    val sentModel = modelOverride ?: modelId?.takeIf { snapshotState.modelSelectionPinnedByUser }?.let { id ->
+        io.github.rinceyuan.pilot.data.SentModelChoice(
+            modelId = id,
+            reasoningEffort = reasoningEffort,
+            contextTier = contextTier,
+            providerId = snapshotState.selectedProviderId?.takeIf { it.isNotBlank() },
+            autoTier = autoTier
+        )
+    }
+    val modelJson = sentModel?.let { choice ->
+        val pid = choice.providerId?.takeIf { !omitProviderId }
         buildJsonObject {
-            put("id", id)
-            if (reasoningEffort != null || contextTier != null || providerId != null || autoTier != null) {
+            put("id", choice.modelId)
+            if (choice.reasoningEffort != null || choice.contextTier != null || pid != null || choice.autoTier != null) {
                 putJsonObject("config") {
-                    if (reasoningEffort != null) put("reasoningEffort", reasoningEffort)
-                    if (contextTier != null) put("contextTier", contextTier)
-                    if (providerId != null) put("providerId", providerId)
-                    if (autoTier != null) put("autoTier", autoTier)
+                    choice.reasoningEffort?.let { put("reasoningEffort", it) }
+                    choice.contextTier?.let { put("contextTier", it) }
+                    if (pid != null) put("providerId", pid)
+                    choice.autoTier?.let { put("autoTier", it) }
                 }
             }
         }
@@ -316,7 +328,8 @@ fun AhpSessionClient.sendUserMessage(
             text = trimmed,
             attachments = attachments,
             sentAtMs = System.currentTimeMillis(),
-            isRetry = autoRetry
+            isRetry = autoRetry,
+            sentModel = sentModel
         )
         // Keep only the latest few: each entry may hold image payloads.
         while (retryableSends.size > 3) {
@@ -332,7 +345,8 @@ fun AhpSessionClient.sendUserMessage(
         wasPending = shouldPending,
         replacedSteering = replacedSteering,
         clientSeq = seq,
-        socket = webSocket
+        socket = webSocket,
+        carriedPinnedModel = sentModel != null && modelOverride == null
     )
     val outcome = when {
         !shouldPending -> SendMessageOutcome.STARTED
@@ -428,6 +442,8 @@ internal fun AhpSessionClient.rollbackUnackedUserMessage(tracked: PendingSendAck
         s.copy(
             turns = if (tracked.wasPending) s.turns else s.turns.filterNot { it.id == tracked.msgId },
             pendingMessages = rolledBackPending,
+            // The message did not go out, so neither did the picked model; keep it for the manual resend.
+            modelSelectionPinnedByUser = s.modelSelectionPinnedByUser || tracked.carriedPinnedModel,
             errorMessage = errorBanner
         )
     }
