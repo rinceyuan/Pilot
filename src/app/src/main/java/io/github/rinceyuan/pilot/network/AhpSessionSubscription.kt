@@ -343,6 +343,31 @@ suspend fun AhpSessionClient.ensureConnected(
 }
 
 /**
+ * Records the host's serverSeq from a `reconnect` answer. A value below the seq we resumed from means the host
+ * process restarted and counts from scratch: its replay buffer cannot hold what we missed (an empty "replay"
+ * left a turn stuck half-streamed), and our seq must follow the new counter. Returns true in that case.
+ */
+internal fun AhpSessionClient.adoptHostSeqAfterReconnect(result: JsonObject, resumedFromSeq: Long, envId: String): Boolean {
+    val hostSeq = result["serverSeq"]?.jsonPrimitive?.longOrNull ?: return false
+    if (hostSeq < resumedFromSeq) {
+        Log.w("AhpClient", "Host serverSeq went back ($resumedFromSeq -> $hostSeq): host restarted, reloading snapshots")
+        onDiagEvent?.invoke("AhpPerf", "host restart detected seq $resumedFromSeq -> $hostSeq")
+        lastSeenServerSeq.set(hostSeq)
+        // Cached snapshots of this host carry the old process's seq; a later resume taking their max would jump
+        // back to it and skip what the new process sent in between. Keep their turns, drop the seq (seq 0 =
+        // no incremental replay from them).
+        synchronized(sessionSnapshotCacheLock) {
+            for (entry in sessionSnapshotCache.entries) {
+                if (entry.value.envId == envId) entry.setValue(entry.value.copy(lastServerSeq = 0L))
+            }
+        }
+        return true
+    }
+    updateServerSeq(hostSeq)
+    return false
+}
+
+/**
  * Attempts AWPS fast reconnect (`/environments/{id}/reconnect?client_id=...`) + AHP `reconnect` RPC
  * with `lastSeenServerSeq` to replay missed deltas or apply fresh snapshots without a full HPKE round-trip.
  * Returns `true` if fast reconnect succeeded, or `false` to trigger standard full connect + subscribe.
@@ -388,7 +413,7 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
             })
         }
         val result = rpcCall("reconnect", reconnectParams, timeoutMs = 15_000).jsonObject
-        updateServerSeq(result["serverSeq"]?.jsonPrimitive?.longOrNull)
+        val hostRestarted = adoptHostSeqAfterReconnect(result, prevSeq, env.id)
         connectedEnvId = env.id
         lastReconnectEnvId = env.id
         lastReconnectClientId = conn.clientId
@@ -435,9 +460,11 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
         when (resultType) {
             "replay" -> {
                 val actions = (result["actions"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
-                val missing = (result["missing"] as? JsonArray)
+                val reportedMissing = (result["missing"] as? JsonArray)
                     ?.mapNotNull { it.jsonPrimitive.contentOrNull }
                     .orEmpty()
+                // After a host restart nothing since our seq can be replayed: reload both channels' snapshots.
+                val missing = if (hostRestarted) (reportedMissing + sessionUri + chatUri).distinct() else reportedMissing
                 if (chatUri in missing && shouldUseLightweightAttach(chatUri)) {
                     discardReplayGate(gateToken)
                     runCatching { ws.close(1000, "heavy/oversized chat missing in fast reconnect") }
@@ -626,7 +653,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
             .orEmpty()
         Log.d("AhpClient", "Delta-replay bypass result: type=$resultType, missing=$missing, resumeSeq=$resumeSeq, reused=$reuseExistingConnection")
 
-        if (resultType != "replay" || chatUri in missing) {
+        if (resultType != "replay" || chatUri in missing || adoptHostSeqAfterReconnect(result, resumeSeq, env.id)) {
             connectMutex.withLock { closeSocketInternal() }
             return false
         }
@@ -2084,7 +2111,8 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
             closeAuthGap()
         }
 
-        if (resultType != "replay" || cached.sessionUri in missing || chatUri in missing) {
+        val hostRestarted = adoptHostSeqAfterReconnect(result, cached.lastServerSeq, env.id)
+        if (resultType != "replay" || cached.sessionUri in missing || chatUri in missing || hostRestarted) {
             // The caller reloads full snapshots on this still-open socket; held live actions predate them.
             discardReplayGate(gateToken)
             onDiagEvent?.invoke(
@@ -2094,7 +2122,6 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
             return false
         }
 
-        updateServerSeq(result["serverSeq"]?.jsonPrimitive?.longOrNull)
         connectedEnvId = env.id
         lastReconnectEnvId = env.id
         lastReconnectClientId = activeClientId

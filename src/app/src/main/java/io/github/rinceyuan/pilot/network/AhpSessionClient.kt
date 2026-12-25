@@ -126,6 +126,8 @@ class AhpSessionClient(
      */
     internal val awaitingSendIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     internal val hostConfirmedSendIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** Awaited sends the host rejected, with the reason shown to the user. */
+    internal val hostRejectedSends = ConcurrentHashMap<String, String>()
 
     internal fun noteHostSeenIds(ids: Iterable<String>) {
         if (awaitingSendIds.isEmpty()) return
@@ -1956,7 +1958,11 @@ class AhpSessionClient(
             }.flatten())
         }
         if (retryableSends.isNotEmpty()) actions.forEach(::detectCredentialPinFailure)
+        val channel = batch.first().first["channel"]?.jsonPrimitive?.contentOrNull
         _state.update { s ->
+            // Callers check currentChatUri on the socket thread; a session switch can restore another chat's turns
+            // before this update runs, and the action then landed in that chat. The state's own chat decides.
+            if (channel != null && s.chatUri != null && s.chatUri != channel) return@update s
             var nextTurns = reduceTurnsInOrder(s.turns, actions)
             var nextPending = s.pendingMessages
             var shouldClearStaleError = false
@@ -2137,6 +2143,14 @@ class AhpSessionClient(
                     "宿主机认证已过期，正在自动重新认证，完成后请重发…"
                 else ->
                     "宿主机拒绝了该操作: $rejectionReason"
+            }
+            if (awaitingSendIds.isNotEmpty()) {
+                val rejectedId = when (action["type"]?.jsonPrimitive?.contentOrNull) {
+                    "chat/turnStarted" -> action["turnId"]?.jsonPrimitive?.contentOrNull
+                    "chat/pendingMessageSet" -> action["id"]?.jsonPrimitive?.contentOrNull
+                    else -> null
+                }
+                if (rejectedId != null && rejectedId in awaitingSendIds) hostRejectedSends[rejectedId] = friendlyReason
             }
             _state.update { s ->
                 s.copy(

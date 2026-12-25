@@ -246,10 +246,30 @@ class FakeHostConnectionTest {
         awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
         host.rejectActionTypes += "chat/turnStarted"
         val result = client.sendUserMessage("please run")
-        runBlocking { client.awaitUserMessageAck(result.pendingAck, timeoutMs = 2_000) }
+        val ackResult = runBlocking { client.awaitUserMessageAck(result.pendingAck, timeoutMs = 2_000) }
         val turnId = host.receivedActions("chat/turnStarted").single()["turnId"]!!.jsonPrimitive.content
         val s = awaitState("rolled back") { st -> st.turns.none { it.id == turnId } }
         assertTrue("error shown: ${s.errorMessage}", s.errorMessage.orEmpty().contains("拒绝"))
+        // The caller restores the composer only for a non-null result; otherwise the typed text is lost.
+        assertTrue("rejection must be reported to the sender: $ackResult", ackResult.orEmpty().contains("rejected by fake host"))
+    }
+
+    @Test
+    fun sendRejectedForExpiredAuth_reauthenticatesAndReturnsTextForResend() {
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
+        val authsBefore = host.receivedMethods().count { it == "authenticate" }
+        host.rejectActionTypes += "chat/turnStarted"
+        host.rejectionReason = "client is not authorized; authenticate with a valid credential"
+        val result = client.sendUserMessage("please run")
+        val ackResult = runBlocking { client.awaitUserMessageAck(result.pendingAck, timeoutMs = 2_000) }
+        assertTrue("sender told to resend: $ackResult", ackResult != null)
+        val deadline = System.currentTimeMillis() + 5_000
+        while (host.receivedMethods().count { it == "authenticate" } <= authsBefore && System.currentTimeMillis() < deadline) Thread.sleep(50)
+        assertTrue("re-authenticated", host.receivedMethods().count { it == "authenticate" } > authsBefore)
+        host.rejectActionTypes.clear()
+        val again = client.sendUserMessage("please run")
+        assertNull(runBlocking { client.awaitUserMessageAck(again.pendingAck, timeoutMs = 2_000) })
     }
 
     @Test
@@ -331,6 +351,40 @@ class FakeHostConnectionTest {
         assertEquals("ab", text(back, "t2-m"))
         assertTrue("session 2 turns stay out", back.turns.none { it.id == "s2" || it.id == "s3" })
         assertEquals(1, host.connectCount.get())
+    }
+
+    @Test
+    fun sessionSwitchStress_actionsOfTheOtherSessionNeverLeakIn() {
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        host.emit(host.chatUri, turnStarted("x1", "one"))
+        attach(sessionUri = second.sessionUri)
+        host.emit(second.chatUri, turnStarted("y1", "two"))
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val pump = Thread {
+            var i = 0
+            while (running.get()) {
+                host.emit(host.chatUri, delta("x1", "x1-m", "${i}"))
+                host.emit(second.chatUri, delta("y1", "y1-m", "${i}"))
+                i++
+                Thread.sleep(1)
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            repeat(25) { round ->
+                val target = if (round % 2 == 0) host.sessionUri else second.sessionUri
+                attach(sessionUri = target)
+                val foreign = if (target == host.sessionUri) setOf("y1", "s2") else setOf("x1", "t1")
+                Thread.sleep(40)
+                val st = client.state.value
+                assertEquals("round $round shows the wrong session", target, st.sessionUri)
+                val leaked = st.turns.filter { it.id in foreign }.map { it.id }
+                assertTrue("round $round: other session's turns leaked in: $leaked", leaked.isEmpty())
+            }
+        } finally {
+            running.set(false)
+            pump.join(2_000)
+        }
     }
 
     private fun dropWhileStreamingThenCatchUp(mode: String): LiveSessionState {
@@ -530,6 +584,84 @@ class FakeHostConnectionTest {
         val s = awaitState("back on A") { st -> st.phase == ConnectionPhase.CONNECTED && st.sessionUri == host.sessionUri && text(st, "t2-m") != null }
         assertEquals("done while away", text(s, "t2-m"))
         assertTrue(s.turns.none { it.id == "b1" })
+    }
+
+    @Test
+    fun hostRestart_reconnectDoesNotTrustStaleSequenceNumbers() {
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, part("t2", "t2-m", "a"))
+        awaitState("streaming") { text(it, "t2-m") == "a" }
+        host.restart()
+        awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+        // The restarted host finishes the turn (its counter starts again at 1).
+        host.emit(host.chatUri, delta("t2", "t2-m", "b"))
+        host.emit(host.chatUri, complete("t2"))
+        host.snapshotTurns.clear()
+        host.snapshotTurns += host.turn("t1", "hello", "t1-m" to "hi there")
+        host.snapshotTurns += host.turn("t2", "go", "t2-m" to "ab")
+        attach()
+        val s = awaitState("caught up after host restart") { st ->
+            st.phase == ConnectionPhase.CONNECTED && st.turns.any { it.id == "t2" && !it.isActive }
+        }
+        assertEquals("ab", text(s, "t2-m"))
+        host.emit(host.chatUri, turnStarted("t3", "next"))
+        host.emit(host.chatUri, part("t3", "t3-m", "z"))
+        awaitState("live after restart") { text(it, "t3-m") == "z" }
+    }
+
+    @Test
+    fun hostRestart_laterDropDoesNotResumeFromTheOldProcessSeq() {
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, part("t2", "t2-m", "a"))
+        awaitState("streaming") { text(it, "t2-m") == "a" }
+        client.suspendForScreenOff() // caches the session with the old process's seq (~102)
+        host.restart()
+        host.emit(host.chatUri, complete("t2"))
+        host.snapshotTurns.clear()
+        host.snapshotTurns += host.turn("t1", "hello", "t1-m" to "hi there")
+        host.snapshotTurns += host.turn("t2", "go", "t2-m" to "a")
+        attach()
+        awaitState("recovered after restart") { st -> st.phase == ConnectionPhase.CONNECTED && st.turns.any { it.id == "t2" && !it.isActive } }
+        // The new process is still below the old seq when the network drops, and passes it while the phone is
+        // offline: resuming from the old cached seq would skip everything in between.
+        host.emit(host.chatUri, turnStarted("t3", "long"))
+        host.emit(host.chatUri, part("t3", "t3-m", "0"))
+        val expected = StringBuilder("0")
+        repeat(10) { i -> host.emit(host.chatUri, delta("t3", "t3-m", "-$i")); expected.append("-$i") }
+        awaitState("streamed") { text(it, "t3-m") == expected.toString() }
+        host.dropConnection()
+        host.forgetRelayConnections()
+        awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+        repeat(120) { i -> host.emit(host.chatUri, delta("t3", "t3-m", "+$i")); expected.append("+$i") }
+        host.emit(host.chatUri, complete("t3"))
+        attach()
+        val s = awaitState("caught up") { st -> st.phase == ConnectionPhase.CONNECTED && st.turns.any { it.id == "t3" && !it.isActive } }
+        assertEquals(expected.toString(), text(s, "t3-m"))
+    }
+
+    @Test
+    fun hostRestart_switchingBackToCachedSessionReloadsIt() {
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, part("t2", "t2-m", "a"))
+        awaitState("streaming") { text(it, "t2-m") == "a" }
+        attach(sessionUri = second.sessionUri)
+        awaitState("on session 2") { it.phase == ConnectionPhase.CONNECTED && text(it, "s2-m") == "second" }
+        host.restart()
+        awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+        host.emit(host.chatUri, delta("t2", "t2-m", "b"))
+        host.emit(host.chatUri, complete("t2"))
+        host.snapshotTurns.clear()
+        host.snapshotTurns += host.turn("t1", "hello", "t1-m" to "hi there")
+        host.snapshotTurns += host.turn("t2", "go", "t2-m" to "ab")
+        attach()
+        val s = awaitState("session 1 after host restart") { st ->
+            st.phase == ConnectionPhase.CONNECTED && st.sessionUri == host.sessionUri && st.turns.any { it.id == "t2" && !it.isActive }
+        }
+        assertEquals("ab", text(s, "t2-m"))
     }
 
     private suspend fun AhpSessionClient.ensureConnectedForTest() = ensureConnected("gh-token", host.env)

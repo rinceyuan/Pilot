@@ -87,6 +87,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     private val sentFrames = CopyOnWriteArrayList<String>()
     /** Delay (ms) before answering a request, or null to answer at once. */
     @Volatile var answerDelay: ((method: String, params: JsonObject) -> Long?)? = null
+    @Volatile var rejectionReason = "rejected by fake host"
     /** Rejects client dispatchActions of these action types instead of echoing them. */
     val rejectActionTypes = ConcurrentHashMap.newKeySet<String>()
 
@@ -250,6 +251,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
             handleClientAction(params)
             return
         }
+        // The client sends unsubscribe as a notification (no id).
+        if (method == "unsubscribe") params["channel"]?.jsonPrimitive?.contentOrNull?.let { conn.subscribed -= it }
         if (id == null) return
         val result: JsonElement = when (method) {
             "initialize" -> buildJsonObject {
@@ -371,7 +374,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                 put("serverSeq", ++serverSeq)
                 put("action", action)
                 put("origin", origin)
-                put("rejectionReason", "rejected by fake host")
+                put("rejectionReason", rejectionReason)
             })
             return
         }
@@ -449,6 +452,19 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     /** Sends the last [count] delivered frames again with their original sequence ids (relay redelivery). */
     fun resendRecent(count: Int) = synchronized(lock) {
         sentFrames.takeLast(count).forEach { current?.socket?.send(it) }
+    }
+
+    /**
+     * The host process restarted: sockets die, the relay forgets them, and the new process counts serverSeq from
+     * scratch with an empty replay buffer (sessions and their transcripts survive on disk).
+     */
+    fun restart() {
+        dropConnection()
+        forgetRelayConnections()
+        synchronized(lock) {
+            serverSeq = 0L
+            actionLog.clear()
+        }
     }
 
     /** The relay lost the client's connections (e.g. it restarted): AWPS resume is refused from now on. */

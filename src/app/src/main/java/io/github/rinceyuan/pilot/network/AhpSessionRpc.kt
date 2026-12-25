@@ -394,7 +394,9 @@ suspend fun AhpSessionClient.awaitUserMessageAck(
                 webSocket === tracked.socket && tracked.clientSeq !in dispatchedSeqs
             )
         if (ok || hostEchoed()) {
-            null
+            // The relay forwarded it; the host can still refuse it (a turn already running, expired credentials).
+            // Its rollback alone left the typed text lost, since the caller restores the composer only on error.
+            awaitHostVerdict(tracked)
         } else {
             // Settle a still-queued placeholder so the gated send is dropped instead of delivered after rollback.
             tracked.acks.forEach { (id, def) -> if (id < 0) def.completeExceptionally(IllegalStateException("send timed out")) }
@@ -405,7 +407,7 @@ suspend fun AhpSessionClient.awaitUserMessageAck(
             }.isSuccess
             if (hostAnswered) {
                 kotlinx.coroutines.delay(400L)
-                if (hostEchoed()) return null
+                if (hostEchoed()) return awaitHostVerdict(tracked)
             }
             rollbackUnackedUserMessage(tracked, "消息送达确认超时（${effectiveTimeout / 1000}s），正在检测连接…")
             if (!hostAnswered && !verifyConnectionAlive(timeoutMs = 2_000L)) {
@@ -433,6 +435,8 @@ suspend fun AhpSessionClient.awaitUserMessageAck(
         // restored it into the composer while the reconnect then showed the turn running, inviting a duplicate.
         // Wait for the reconnect to show (echo or snapshot) whether the host got it.
         if (awaitHostConfirmationAfterDrop(tracked)) return null
+        // Rejected after the reconnect: its rollback already ran; report the host's reason instead of "unsure".
+        if (hostRejectedSends.containsKey(tracked.msgId)) return awaitHostVerdict(tracked)
         // The pending list now comes from the host's post-reconnect state; a replaced steering message missing
         // from it was consumed meanwhile, and restoring it would show a steering entry the host never runs.
         rollbackUnackedUserMessage(tracked, "连接中断，未能确认消息是否送达", restoreReplacedSteering = false)
@@ -443,8 +447,30 @@ suspend fun AhpSessionClient.awaitUserMessageAck(
         }
         awaitingSendIds.remove(tracked.msgId)
         hostConfirmedSendIds.remove(tracked.msgId)
+        hostRejectedSends.remove(tracked.msgId)
     }
 }
+
+/**
+ * After the relay ack: null once the host echoes [tracked] (or nothing is heard within [HOST_VERDICT_WAIT_MS]),
+ * an error message when the host rejected it (its optimistic turn / pending entry is already rolled back).
+ */
+private suspend fun AhpSessionClient.awaitHostVerdict(tracked: PendingSendAck): String? {
+    val deadline = System.currentTimeMillis() + HOST_VERDICT_WAIT_MS
+    while (true) {
+        hostRejectedSends[tracked.msgId]?.let { reason ->
+            return if (reason.contains("重新认证")) {
+                "宿主机认证已过期并已自动重新认证，消息未执行，已放回输入框，请重发"
+            } else {
+                "$reason，消息已放回输入框"
+            }
+        }
+        if (tracked.msgId in hostConfirmedSendIds || System.currentTimeMillis() >= deadline) return null
+        kotlinx.coroutines.delay(100L)
+    }
+}
+
+internal const val HOST_VERDICT_WAIT_MS = 3_000L
 
 /** Waits for a reconnect to show the host's copy of [tracked]; false when it never appears or the chat changed. */
 private suspend fun AhpSessionClient.awaitHostConfirmationAfterDrop(tracked: PendingSendAck): Boolean {
@@ -452,6 +478,7 @@ private suspend fun AhpSessionClient.awaitHostConfirmationAfterDrop(tracked: Pen
     var connectedSinceMs = 0L
     while (System.currentTimeMillis() < deadline) {
         if (tracked.msgId in hostConfirmedSendIds) return true
+        if (hostRejectedSends.containsKey(tracked.msgId)) return false
         val s = _state.value
         if (s.chatUri != null && s.chatUri != tracked.chatUri) return false
         if (s.phase == ConnectionPhase.CONNECTED && s.chatUri == tracked.chatUri) {
