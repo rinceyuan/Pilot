@@ -8,10 +8,12 @@ import io.github.rinceyuan.pilot.network.LiveSessionState
 import io.github.rinceyuan.pilot.network.attachToSession
 import io.github.rinceyuan.pilot.network.createAndAttachSession
 import io.github.rinceyuan.pilot.network.ensureConnected
+import io.github.rinceyuan.pilot.network.loadOlderTurns
 import io.github.rinceyuan.pilot.network.awaitUserMessageAck
 import io.github.rinceyuan.pilot.network.completeInputRequest
 import io.github.rinceyuan.pilot.network.confirmToolCall
 import io.github.rinceyuan.pilot.network.openChangeset
+import io.github.rinceyuan.pilot.network.updateSessionConfig
 import io.github.rinceyuan.pilot.network.sendUserMessage
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -591,6 +593,44 @@ class FakeHostConnectionTest {
             st.changesetViewer.status == "ready" && st.changesetViewer.files.any { it.id == "f1" }
         }
         assertTrue("not stuck computing", !s.changesetViewer.isLoading)
+    }
+
+    @Test
+    fun loadOlderTurns_insertsPageInOrderAndAppliesFollowingActions() {
+        val session = host.sessions[host.sessionUri]!!
+        session.olderTurns += host.turn("t-2", "oldest", "o2" to "a")
+        session.olderTurns += host.turn("t-1", "older", "o1" to "b", state = "in_progress")
+        attach()
+        val before = awaitState("snapshot with cursor") { it.phase == ConnectionPhase.CONNECTED && it.turnsNextCursor != null }
+        assertEquals(listOf("t1"), before.turns.map { it.id })
+        runBlocking { withTimeout(10_000) { client.loadOlderTurns() } }
+        val s = awaitState("older page merged") { st -> st.turns.size == 3 }
+        assertEquals(listOf("t-2", "t-1", "t1"), s.turns.map { it.id })
+        assertEquals("action after turnsLoaded hit the loaded turn", "cancelled", s.turns.first { it.id == "t-2" }.state)
+        assertNull("no more pages", s.turnsNextCursor)
+        assertTrue(!s.isLoadingOlderTurns)
+    }
+
+    @Test
+    fun sessionConfigChange_isSentAsConfigObject_andRolledBackWhenRejected() {
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
+        assertTrue(client.updateSessionConfig("approvalMode", "allow-all"))
+        val deadline = System.currentTimeMillis() + 3_000
+        while (host.receivedActions("session/configChanged").isEmpty() && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        val sent = host.receivedActions("session/configChanged").single()
+        assertEquals("allow-all", (sent["config"] as JsonObject)["approvalMode"]!!.jsonPrimitive.content)
+        awaitState("applied") { it.approvalMode == "allow-all" }
+
+        host.rejectActionTypes += "session/configChanged"
+        val original = client.state.value.sessionMode
+        assertTrue(client.updateSessionConfig("mode", "plan"))
+        awaitState("rejected change rolled back") { it.sessionMode == original && it.approvalMode == "allow-all" }
+        // Two changes in flight, both rejected: the UI must end on the original value, not the first rejected one.
+        assertTrue(client.updateSessionConfig("mode", "plan"))
+        assertTrue(client.updateSessionConfig("mode", "autopilot"))
+        Thread.sleep(500)
+        awaitState("both rolled back") { it.sessionMode == original }
     }
 
     private fun dropWhileStreamingThenCatchUp(mode: String): LiveSessionState {

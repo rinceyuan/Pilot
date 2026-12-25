@@ -126,6 +126,35 @@ class AhpSessionClient(
      */
     internal val awaitingSendIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     internal val hostConfirmedSendIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** An optimistic session/configChanged (by clientSeq) and the value it replaced, to undo a rejection. */
+    internal class ConfigRollback(val key: String, val value: String, val previous: String, val previousEffective: String)
+    internal val configRollbacks = LinkedHashMap<Long, ConfigRollback>()
+    /** Rejected config values (key to value to the value it had replaced), to skip them when undoing a later one. */
+    private val rejectedConfigValues = HashMap<String, LinkedHashMap<String, String>>()
+
+    private fun undoRejectedConfig(rb: ConfigRollback) {
+        val target = synchronized(configRollbacks) {
+            val rejected = rejectedConfigValues.getOrPut(rb.key) { LinkedHashMap() }
+            rejected[rb.value] = rb.previous
+            while (rejected.size > 16) rejected.remove(rejected.keys.first())
+            // m0 -> m1 -> m2 with both rejected: undoing m2 must not land on the rejected m1.
+            var prev = rb.previous
+            val seen = HashSet<String>()
+            while (prev in rejected && seen.add(prev)) prev = rejected.getValue(prev)
+            prev
+        }
+        _state.update { s ->
+            when (rb.key) {
+                // Only while this request's value is still shown: a later change (ours or another client's) stays.
+                "mode" -> if (s.sessionMode == rb.value) s.copy(sessionMode = target) else s
+                "approvalMode" -> if (s.approvalMode == rb.value) {
+                    s.copy(approvalMode = target, effectiveApprovalMode = if (target == rb.previous) rb.previousEffective else target)
+                } else s
+                else -> s
+            }
+        }
+    }
+
     /** Interactions (see trackUnconfirmedInteraction) still waiting for the host's echo, by interactionKey. */
     internal val unconfirmedInteractions = ConcurrentHashMap<String, UnconfirmedInteraction>()
 
@@ -2200,6 +2229,12 @@ class AhpSessionClient(
             }
             // The host saw it and refused: resending would only be refused again.
             interactionKey(action)?.let { unconfirmedInteractions.remove(it) }
+            if (action["type"]?.jsonPrimitive?.contentOrNull == "session/configChanged") {
+                val origin = params["origin"] as? JsonObject
+                val seq = (origin?.get("clientSeq") ?: params["clientSeq"])?.jsonPrimitive?.longOrNull
+                val rollback = seq?.let { synchronized(configRollbacks) { configRollbacks.remove(it) } }
+                if (rollback != null) undoRejectedConfig(rollback)
+            }
             if (awaitingSendIds.isNotEmpty()) {
                 val rejectedId = when (action["type"]?.jsonPrimitive?.contentOrNull) {
                     "chat/turnStarted" -> action["turnId"]?.jsonPrimitive?.contentOrNull

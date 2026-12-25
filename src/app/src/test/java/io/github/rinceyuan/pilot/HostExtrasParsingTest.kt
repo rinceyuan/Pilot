@@ -351,4 +351,16 @@ class HostExtrasParsingTest {
         val headers = diff.indices.filter { flags[it] }
         org.junit.Assert.assertEquals(listOf(0, 1, 8, 9), headers)
     }
+
+    @Test
+    fun toolConfirmationOption_kindDecidesDenyAndFallbackKnowsSkip() {
+        val opt = { id: String, label: String, kind: String -> io.github.rinceyuan.pilot.data.ToolConfirmationOption(id, label, kind) }
+        org.junit.Assert.assertTrue(opt("skip", "Skip", "deny").isDeny)
+        org.junit.Assert.assertTrue(opt("not-now", "Not Now", "").isDeny)
+        org.junit.Assert.assertTrue(opt("x", "跳过", "").isDeny)
+        org.junit.Assert.assertFalse(opt("approve-once", "Allow once", "approve").isDeny)
+        // An explicit kind wins over a misleading id.
+        org.junit.Assert.assertFalse(opt("cancel-and-retry", "Retry", "approve").isDeny)
+        org.junit.Assert.assertFalse(opt("approve-for-session", "Allow for session", "").isDeny)
+    }
 }

@@ -306,7 +306,19 @@ data class ToolConfirmationOption(
     val label: String,
     val kind: String = "",
     val group: Long? = null
-)
+) {
+    /**
+     * The protocol's `kind` ("approve" | "deny") decides. Guessing from id/label treated the host's "skip" /
+     * "not-now" deny options as approvals, so tapping "Skip" let the tool run.
+     */
+    val isDeny: Boolean
+        get() = when (kind.lowercase()) {
+            "deny" -> true
+            "approve" -> false
+            else -> listOf("deny", "reject", "cancel", "skip", "not-now", "not_now").any { id.contains(it, ignoreCase = true) } ||
+                listOf("拒绝", "跳过", "暂不", "Deny", "Skip", "Not now").any { label.contains(it, ignoreCase = true) }
+        }
+}
 
 data class ChatInputOption(
     val id: String,

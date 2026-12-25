@@ -45,6 +45,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     /** A host session and its chat; [turns] is the chat snapshot (AHP wire shape). */
     class Session(val sessionUri: String, val chatUri: String, val title: String) {
         val turns = CopyOnWriteArrayList<JsonObject>()
+        /** Turns older than the snapshot window, served by `fetchTurns` (delivered as `chat/turnsLoaded`). */
+        val olderTurns = CopyOnWriteArrayList<JsonObject>()
     }
 
     val sessions = ConcurrentHashMap<String, Session>()
@@ -85,6 +87,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     /** Every action the host delivered (dispatchAction params), for `reconnect` replay. */
     val actionLog = CopyOnWriteArrayList<JsonObject>()
     private val sentFrames = CopyOnWriteArrayList<String>()
+    private var afterAnswerOnce: (() -> Unit)? = null
+
     /** Runs right after the host answered a request (same thread, so anything it sends follows the answer). */
     @Volatile var afterAnswer: ((method: String, params: JsonObject) -> Unit)? = null
     /** Delay (ms) before answering a request, or null to answer at once. */
@@ -316,6 +320,25 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                 params["channel"]?.jsonPrimitive?.contentOrNull?.let { conn.subscribed -= it }
                 buildJsonObject {}
             }
+            "fetchTurns" -> {
+                // Like the CLI: answer empty and deliver the page as a chat/turnsLoaded action, followed by an
+                // action that refers to one of the loaded turns.
+                val chat = params["channel"]?.jsonPrimitive?.contentOrNull
+                val session = sessions.values.firstOrNull { it.chatUri == chat }
+                if (session != null && chat != null) {
+                    val older = session.olderTurns.toList()
+                    afterAnswerOnce = {
+                        emitBatch(chat, listOf(
+                            buildJsonObject { put("type", "chat/turnsLoaded"); put("turns", JsonArray(older)) },
+                            buildJsonObject {
+                                put("type", "chat/turnCancelled")
+                                put("turnId", older.first()["id"]!!.jsonPrimitive.content)
+                            }
+                        ))
+                    }
+                }
+                buildJsonObject {}
+            }
             "listSessions" -> buildJsonObject {
                 putJsonArray("items") { add(buildJsonObject { put("resource", sessionUri) }) }
             }
@@ -330,6 +353,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         if (delay == null) {
             sendRpc(conn, answer)
             afterAnswer?.invoke(method, params)
+            afterAnswerOnce?.let { afterAnswerOnce = null; it() }
         } else {
             Thread {
                 Thread.sleep(delay)
@@ -365,6 +389,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                     put("fromSeq", serverSeq - chatFromSeqLag)
                     putJsonObject("state") {
                         put("turns", JsonArray(byChat.turns.toList()))
+                        if (byChat.olderTurns.isNotEmpty()) put("turnsNextCursor", "older-1")
                     }
                 }
             }

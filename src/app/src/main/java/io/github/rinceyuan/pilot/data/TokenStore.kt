@@ -20,6 +20,7 @@ class TokenStore internal constructor(
 
     var token: String?
         get() {
+            memoryOnlyToken?.let { return it }
             val encrypted = prefs.getString(KEY_OAUTH_TOKEN_ENC, null)
             if (!encrypted.isNullOrBlank()) {
                 val decrypted = cipher?.decrypt(encrypted)
@@ -74,17 +75,23 @@ class TokenStore internal constructor(
 
     private fun writeTokenLocked(editor: SharedPreferences.Editor, value: String?) {
         if (value.isNullOrBlank()) {
+            memoryOnlyToken = null
             editor.remove(KEY_OAUTH_TOKEN_ENC)
             editor.remove(KEY_OAUTH_TOKEN_LEGACY)
             return
         }
         val encrypted = cipher?.encrypt(value)
         if (!encrypted.isNullOrBlank()) {
+            memoryOnlyToken = null
             editor.putString(KEY_OAUTH_TOKEN_ENC, encrypted)
             editor.remove(KEY_OAUTH_TOKEN_LEGACY)
         } else {
+            // Without a working Keystore the token used to be written in plaintext, silently and for good.
+            // Keep it for this session only (the next start asks to log in again, or decrypts once Keystore works),
+            // and drop the stored one so a previous account does not come back on the next start.
+            memoryOnlyToken = value
             editor.remove(KEY_OAUTH_TOKEN_ENC)
-            editor.putString(KEY_OAUTH_TOKEN_LEGACY, value)
+            editor.remove(KEY_OAUTH_TOKEN_LEGACY)
         }
     }
 
@@ -372,11 +379,18 @@ class TokenStore internal constructor(
     }
 
     fun clear() {
+        memoryOnlyToken = null
         lastDashboardSnapshotFingerprint = null
         prefs.edit { clear() }
     }
 
     companion object {
+        /**
+         * A token that could not be encrypted (Keystore unavailable) lives for this process only, never in plaintext.
+         * Process-wide: a TokenStore belongs to one ViewModel, and a recreated activity must not ask to log in again.
+         */
+        @Volatile internal var memoryOnlyToken: String? = null
+
         internal const val KEY_OAUTH_TOKEN_ENC = "oauth_token_enc"
         internal const val KEY_OAUTH_TOKEN_LEGACY = "oauth_token"
         internal const val KEY_DASHBOARD_SNAPSHOT = "dashboard_snapshot_v1"

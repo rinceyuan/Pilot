@@ -39,7 +39,8 @@ class TinkAeadTokenCipher(
         private const val TAG = "TokenCipher"
         private const val KEYSET_NAME = "pilot_aead_keyset"
         private const val KEYSET_PREF_FILE = "pilot_keystore_prefs"
-        private const val MASTER_KEY_URI = "android-keystore://pilot_master_key"
+        private const val MASTER_KEY_ALIAS = "pilot_master_key"
+        private const val MASTER_KEY_URI = "android-keystore://$MASTER_KEY_ALIAS"
         internal val DEFAULT_AAD: ByteArray =
             "io.github.rinceyuan.pilot:oauth_token:v1".toByteArray(Charsets.UTF_8)
 
@@ -73,6 +74,25 @@ class TinkAeadTokenCipher(
             return handle.getPrimitive(RegistryConfiguration.get(), Aead::class.java)
         }
 
+        /**
+         * Failures that no retry can fix: the master key was permanently invalidated, is gone while its keyset is still
+         * stored, or no longer opens the keyset. UnrecoverableKeyException is not one of them: on Android 12+ every
+         * other Keystore error code (including transient SYSTEM_ERROR) surfaces as it, and Tink's "exists but is
+         * unusable" only wraps such a cause.
+         */
+        internal fun isPermanentKeystoreFailure(error: Throwable): Boolean {
+            var cause: Throwable? = error
+            var depth = 0
+            while (cause != null && depth++ < 10) {
+                if (cause.javaClass.name.endsWith("KeyPermanentlyInvalidatedException") ||
+                    cause is javax.crypto.AEADBadTagException ||
+                    (cause is java.security.InvalidKeyException && cause.message?.contains("cannot load the key", ignoreCase = true) == true)
+                ) return true
+                cause = cause.cause?.takeIf { it !== cause }
+            }
+            return false
+        }
+
         @SuppressLint("ApplySharedPref")
         fun createAndroidKeystoreCipher(
             context: Context,
@@ -89,9 +109,18 @@ class TinkAeadTokenCipher(
                             buildAndroidAead(appContext)
                         }
                         .recoverCatching { secondError ->
-                            // Recover from invalidated Keystore master key (e.g. OS security reset);
-                            // commit synchronously before AndroidKeysetManager re-reads this pref file.
-                            Log.w(TAG, "Keystore keyset load failed twice, recreating keyset: ${secondError.message}")
+                            // Only a master key that can never work again (OS security reset, lock screen removed)
+                            // justifies dropping the keyset; wiping on a longer transient error lost a token that
+                            // would have decrypted on the next start.
+                            if (!isPermanentKeystoreFailure(secondError)) throw secondError
+                            Log.w(TAG, "Keystore master key unusable, recreating it with a new keyset: ${secondError.message}")
+                            // The unusable alias must go too: Tink reuses an existing alias instead of generating a
+                            // new key, so clearing only the keyset failed again on every start.
+                            runCatching {
+                                java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                                    .deleteEntry(MASTER_KEY_ALIAS)
+                            }
+                            // Commit synchronously before AndroidKeysetManager re-reads this pref file.
                             appContext.getSharedPreferences(KEYSET_PREF_FILE, Context.MODE_PRIVATE)
                                 .edit(commit = true) { clear() }
                             buildAndroidAead(appContext)

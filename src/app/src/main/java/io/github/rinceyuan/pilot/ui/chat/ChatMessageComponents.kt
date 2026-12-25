@@ -729,12 +729,7 @@ private fun ToolCallCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         part.confirmationOptions.forEach { opt ->
-                            val isDeny = opt.id.contains("deny", ignoreCase = true) ||
-                                opt.id.contains("reject", ignoreCase = true) ||
-                                opt.id.contains("cancel", ignoreCase = true) ||
-                                opt.label.contains("拒绝") ||
-                                opt.label.contains("Deny", ignoreCase = true)
-                            if (isDeny) {
+                            if (opt.isDeny) {
                                 OutlinedButton(
                                     onClick = { onConfirmToolCall(false, opt.id, null, suggestionPayload) },
                                     enabled = isLiveConnected,

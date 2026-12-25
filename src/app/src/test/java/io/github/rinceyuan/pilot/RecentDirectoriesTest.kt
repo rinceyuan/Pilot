@@ -11,6 +11,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RecentDirectoriesTest {
@@ -166,6 +167,20 @@ class RecentDirectoriesTest {
         assertEquals("…/workspace/api", formatCompactDirectoryLabel("/home/user/workspace/api"))
         assertEquals("C:\\Pilot", formatCompactDirectoryLabel("C:\\Pilot"))
         assertEquals("/", formatCompactDirectoryLabel("/"))
+    }
+
+    @Test
+    fun tokenWithoutWorkingKeystore_isKeptInMemoryNeverWrittenInPlaintext() {
+        val prefs = InMemorySharedPreferences()
+        val store = TokenStore(prefs = prefs, cipher = null)
+        store.token = "gho_secret"
+        assertEquals("gho_secret", store.token)
+        assertTrue("nothing persisted: ${prefs.all}", prefs.all.values.none { it == "gho_secret" })
+        // A recreated activity (new TokenStore, same process) still has it.
+        assertEquals("gho_secret", TokenStore(prefs = prefs, cipher = null).token)
+        store.clear()
+        assertNull(store.token)
+        assertNull(TokenStore(prefs = prefs, cipher = null).token)
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

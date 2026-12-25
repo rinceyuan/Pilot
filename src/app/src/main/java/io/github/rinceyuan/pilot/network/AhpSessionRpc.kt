@@ -1257,13 +1257,26 @@ fun AhpSessionClient.updateSessionConfig(key: String, value: String): Boolean {
         put("channel", sessionUri)
         put("clientSeq", seq)
         putJsonObject("action") {
+            // SessionConfigChangedAction carries `config` (merged into the session's values); a key/value pair was
+            // ignored by the host while the UI showed the new mode as applied.
             put("type", "session/configChanged")
-            put("key", key)
-            put("value", value)
+            putJsonObject("config") { put(key, value) }
         }
+    }
+    // Recorded before sending: a fast rejection must find it.
+    val before = _state.value
+    synchronized(configRollbacks) {
+        configRollbacks[seq] = AhpSessionClient.ConfigRollback(
+            key = key,
+            value = value,
+            previous = if (key == "mode") before.sessionMode else before.approvalMode,
+            previousEffective = before.effectiveApprovalMode
+        )
+        while (configRollbacks.size > 8) configRollbacks.remove(configRollbacks.keys.first())
     }
     if (!rpcNotify("dispatchAction", params)) {
         dispatchedSeqs.remove(seq)
+        synchronized(configRollbacks) { configRollbacks.remove(seq) }
         return false
     }
     _state.update { s ->

@@ -1011,16 +1011,8 @@ internal fun PendingApprovalStickyBar(
     onDeny: (String?) -> Unit
 ) {
     val horizontalCutout = WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)
-    val firstApproveOption = tool.confirmationOptions.firstOrNull { opt ->
-        !opt.id.contains("deny", ignoreCase = true) &&
-            !opt.id.contains("reject", ignoreCase = true) &&
-            !opt.id.contains("cancel", ignoreCase = true)
-    }
-    val firstDenyOption = tool.confirmationOptions.firstOrNull { opt ->
-        opt.id.contains("deny", ignoreCase = true) ||
-            opt.id.contains("reject", ignoreCase = true) ||
-            opt.id.contains("cancel", ignoreCase = true)
-    }
+    val firstApproveOption = tool.confirmationOptions.firstOrNull { !it.isDeny }
+    val firstDenyOption = tool.confirmationOptions.firstOrNull { it.isDeny }
     Surface(
         color = GhColors.Yellow.copy(alpha = 0.15f),
         modifier = Modifier.fillMaxWidth()
