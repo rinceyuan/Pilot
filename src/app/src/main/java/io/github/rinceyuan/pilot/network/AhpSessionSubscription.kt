@@ -699,8 +699,8 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         }
         lastSubscription = expectedSub
         _state.update { s ->
-            // A failed fetch must not merge against an empty history (that dropped every cached turn).
-            val mergedTurns = if ((quickHistory == null || historyFailed) && s.chatUri == chatUri && s.turns.isNotEmpty()) {
+            // An empty or failed history must not be merged in: that dropped every cached turn and left the chat empty.
+            val mergedTurns = if ((quickHistory == null || initialHistory.isEmpty()) && s.chatUri == chatUri && s.turns.isNotEmpty()) {
                 s.turns
             } else {
                 AhpParser.mergeDeltaBypassTurns(
@@ -1445,8 +1445,9 @@ suspend fun AhpSessionClient.attachToSession(
                 passiveWarning = passiveWarning,
                 historyTaskId = historyTaskId,
                 reuseExistingConnection = true,
-                // A persisted oversized mark must survive an empty / failed history answer on this path.
-                isConfirmedOversized = chatUri in oversizedChatUris
+                // Transient history failures no longer clear the marks (historyFetchFailed); a genuinely empty or
+                // 404 answer still clears them so a chat promoted only by slow subscribes can recover.
+                isConfirmedOversized = false
             )
             if (bypassed) {
                 proactiveBypassChatUris += chatUri

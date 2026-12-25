@@ -39,6 +39,7 @@ import io.github.rinceyuan.pilot.data.SessionUsageInfo
 import io.github.rinceyuan.pilot.data.ToolCallStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -684,6 +685,15 @@ class AhpSessionClient(
                     errorMessage = null
                 )
             }
+            // AWPS redelivers unacknowledged messages right after the handshake, on the socket thread, before this
+            // coroutine resumes. With these still null those frames were acked, advanced serverSeq and were then
+            // dropped as "not the current chat", i.e. lost for good.
+            toHostGroup = hostGroup
+            currentClientId = lastReconnectClientId
+            connectedEnvId = env.id
+            currentSessionUri = sessionUri
+            currentChatUri = chatUri
+            isPassiveConnection = wasPassive
             val sep = if (baseUrl.contains("?")) "&" else "?"
             val resumeUrl = "$baseUrl${sep}awps_connection_id=${URLEncoder.encode(connId, "UTF-8")}" +
                 "&awps_reconnection_token=${URLEncoder.encode(reconnToken, "UTF-8")}"
@@ -770,7 +780,7 @@ class AhpSessionClient(
             lastSubscription = Subscription(env.id, sessionUri, chatUri)
 
             // Verify end-to-end host liveness with a quick AHP `ping` RPC
-            rpcCall("ping", buildJsonObject { put("channel", "ahp-root://") }, timeoutMs = 4_000)
+            pingWhileReceiving()
             startAhpKeepAliveTimer(lastKeepAliveTimeoutMs)
             val passiveWarning = if (wasPassive) {
                 "当前连接为只读模式（passive），无法发送回复。请退出后粘贴电脑端 gh auth token 登录。"
@@ -1039,6 +1049,29 @@ class AhpSessionClient(
         return false
     }
 
+    /**
+     * Liveness ping that only fails when nothing at all arrives for [quietTimeoutMs]: after a resume the service
+     * first redelivers its backlog, which can delay the pong far beyond 4 s on a healthy connection.
+     */
+    internal suspend fun pingWhileReceiving(quietTimeoutMs: Long = 4_000L, maxMs: Long = 30_000L) {
+        kotlinx.coroutines.coroutineScope {
+            val started = System.currentTimeMillis()
+            val ping = async {
+                rpcCall("ping", buildJsonObject { put("channel", "ahp-root://") }, timeoutMs = maxMs)
+            }
+            while (ping.isActive) {
+                kotlinx.coroutines.delay(250L)
+                if (!ping.isActive) break
+                val lastActivity = maxOf(started, lastInboundFrameAtMs)
+                if (System.currentTimeMillis() - lastActivity > quietTimeoutMs) {
+                    ping.cancel()
+                    throw IllegalStateException("ping timed out (no traffic for ${quietTimeoutMs / 1000}s)")
+                }
+            }
+            ping.await()
+        }
+    }
+
     internal fun closeSocketInternal(preserveAwpsResume: Boolean = false) {
         discardReplayGate()
         stopAhpKeepAliveTimer()
@@ -1059,7 +1092,9 @@ class AhpSessionClient(
             awpsReconnectionToken = null
         }
         dispatchedSeqs.clear()
-        reassembler.clear()
+        // Chunks already acknowledged are not redelivered after a reliable resume; dropping them here made the
+        // rest of a chunked message impossible to reassemble.
+        if (!preserveAwpsResume) reassembler.clear()
         failAllPending(IllegalStateException("连接已重置"))
         if (preserveAwpsResume) {
             // Cancel local socket without sending WebSocket close(1000), which would instruct
@@ -1231,9 +1266,7 @@ class AhpSessionClient(
         lastSubscription = null
         val startedAt = System.currentTimeMillis()
         val alive = try {
-            runCatchingActive {
-                rpcCall("ping", buildJsonObject { put("channel", "ahp-root://") }, timeoutMs = 4_000)
-            }.isSuccess
+            runCatchingActive { pingWhileReceiving() }.isSuccess
         } catch (ce: kotlinx.coroutines.CancellationException) {
             // Never leave an unverified socket current without its keepalive.
             closeSocketInternal()

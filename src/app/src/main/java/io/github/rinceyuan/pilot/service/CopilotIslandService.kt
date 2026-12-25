@@ -175,7 +175,8 @@ class CopilotIslandService : Service() {
                 ?.trim()
                 .orEmpty()
             if (replyText.isNotBlank()) {
-                runCatching { directReplyHandler?.invoke(replyText) }
+                val requestId = intent.getStringExtra(EXTRA_INPUT_REQUEST_ID)
+                runCatching { directReplyHandler?.invoke(replyText, requestId) }
             }
             cancelAttentionAlert(this, force = true)
         }
@@ -273,13 +274,15 @@ class CopilotIslandService : Service() {
         private const val KEY_DIRECT_REPLY = "key_direct_reply"
         private const val EXTRA_TURN_ID = "extra_turn_id"
         private const val EXTRA_TOOL_CALL_ID = "extra_tool_call_id"
+        private const val EXTRA_INPUT_REQUEST_ID = "extra_input_request_id"
         const val EXTRA_TARGET_SESSION_ID = "extra_target_session_id"
 
         @Volatile
         var approvalActionHandler: ((turnId: String, toolCallId: String, approved: Boolean) -> Unit)? = null
 
         @Volatile
-        var directReplyHandler: ((text: String) -> Unit)? = null
+        /** requestId: the ask_user request the alert was posted for (null for a plain quick reply). */
+        var directReplyHandler: ((text: String, requestId: String?) -> Unit)? = null
 
         @Volatile
         private var isRunning = false
@@ -419,7 +422,8 @@ class CopilotIslandService : Service() {
             approvalTurnId: String? = null,
             approvalToolCallId: String? = null,
             allowDirectReply: Boolean = false,
-            replyPlaceholder: String = "快捷回复 Copilot…"
+            replyPlaceholder: String = "快捷回复 Copilot…",
+            replyRequestId: String? = null
         ) {
             if (alertKey == lastAttentionAlertKey && hasPostedAttentionAlert) return
             lastAttentionAlertKey = alertKey
@@ -489,6 +493,8 @@ class CopilotIslandService : Service() {
             if (allowDirectReply) {
                 val replyIntent = Intent(appCtx, CopilotIslandService::class.java).apply {
                     action = ACTION_DIRECT_REPLY
+                    // Without it a reply to an already-answered question was sent as a new prompt.
+                    if (!replyRequestId.isNullOrBlank()) putExtra(EXTRA_INPUT_REQUEST_ID, replyRequestId)
                 }
                 val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE

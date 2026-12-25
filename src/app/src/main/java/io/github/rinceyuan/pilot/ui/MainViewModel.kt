@@ -545,10 +545,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        CopilotIslandService.directReplyHandler = { replyText ->
+        CopilotIslandService.directReplyHandler = { replyText, requestId ->
             viewModelScope.launch {
                 try {
-                    handleNotificationDirectReply(replyText)
+                    handleNotificationDirectReply(replyText, requestId)
                 } finally {
                     resleepAfterNotificationAction()
                 }
@@ -884,7 +884,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 if (replyHint != null) "下拉可直接回复，或打开 App 查看选项" else "打开 App 回答"
                             },
                             allowDirectReply = replyHint != null,
-                            replyPlaceholder = replyHint ?: "直接回答 Copilot…"
+                            replyPlaceholder = replyHint ?: "直接回答 Copilot…",
+                            replyRequestId = pendingInputReq.id
                         )
                     }
                     sessionAlert != null -> {
@@ -1976,7 +1977,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun disposeCurrentSession() {
         // Only an attached session can be disposed; checking first keeps a running (re)connect alive instead of
         // cancelling it and then failing, which left the chat stuck with no reconnect pending.
-        if (ahpClient.currentSessionUri == null) {
+        // currentSessionUri alone is set early by an AWPS resume; require a connected, attached session.
+        if (ahpClient.currentSessionUri == null || ahpClient.webSocket == null ||
+            liveState.value.phase != ConnectionPhase.CONNECTED
+        ) {
             _uiState.update { it.copy(toastMessage = "实时连接尚未就绪，请连接成功后再销毁会话") }
             return
         }
@@ -3138,12 +3142,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * Handles Android Notification RemoteInput direct reply from shade/lockscreen.
      * Completes a simple pending `ask_user` prompt if one matches, otherwise sends a chat reply.
      */
-    private suspend fun handleNotificationDirectReply(replyText: String) {
+    private suspend fun handleNotificationDirectReply(replyText: String, requestId: String? = null) {
         val trimmed = replyText.trim()
         if (trimmed.isBlank()) return
         if (!awaitLiveForNotificationAction()) {
             notifyNotificationActionUndelivered("回复未送达", "实时连接未恢复，回复已放进输入框，请打开 Pilot 重发：$trimmed", trimmed)
             return
+        }
+        if (requestId != null) {
+            // The alert was for this question; after a resume the snapshot may lag the connected phase.
+            val stillPending = withTimeoutOrNull(5_000L) {
+                liveState.first { s -> AhpParser.findPendingInputRequest(s.turns)?.id == requestId }
+            } != null
+            if (!stillPending) {
+                notifyNotificationActionUndelivered(
+                    "回复未送达",
+                    "这个问题已在其他地方回答，回复没有发出（已放进输入框）：$trimmed",
+                    trimmed
+                )
+                return
+            }
         }
         val live = ahpClient.state.value
         val pendingInput = AhpParser.findPendingInputRequest(live.turns)

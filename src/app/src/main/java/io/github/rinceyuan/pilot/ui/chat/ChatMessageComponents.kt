@@ -609,9 +609,12 @@ private fun ToolCallCard(
                             }
                         }
                         if (part.output.isNotBlank()) {
+                            // "加载完整输出" builds a head + tail view (the error stack is at the end); cutting it
+                            // to the first 8000 chars again hid exactly that part.
+                            val shownOutput = remember(part.output) { toolOutputForDisplay(part.output) }
                             SelectionContainer {
                                 Text(
-                                    text = part.output.take(8000),
+                                    text = shownOutput,
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 11.sp,
                                     color = GhColors.TextPrimary,
@@ -1479,3 +1482,8 @@ internal fun formatK(n: Long): String = when {
     else -> n.toString()
 }
 
+private const val TOOL_OUTPUT_DISPLAY_MAX = 25_000
+
+internal fun toolOutputForDisplay(output: String): String =
+    if (output.length <= TOOL_OUTPUT_DISPLAY_MAX) output
+    else output.take(8_000) + "\n… [中间省略 ${output.length - 24_000} 字] …\n" + output.takeLast(16_000)
