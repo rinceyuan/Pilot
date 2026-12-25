@@ -184,6 +184,10 @@ data class LiveSessionState(
     val connectionProgress: ConnectionProgress = ConnectionProgress(),
     val turnsNextCursor: String? = null,
     val isLoadingOlderTurns: Boolean = false,
+    /** Decoded bytes of cloud history received by the running backfill (shown while no turn is visible yet). */
+    val historyBackfillBytes: Long = 0L,
+    /** A live-only (lightweight) chat whose cloud history download failed or was interrupted; can be retried. */
+    val historyBackfillMissing: Boolean = false,
     val isOversizedWithoutHistory: Boolean = false,
     val projectionStoppedReason: String? = null,
     val modelCallFailure: String? = null,

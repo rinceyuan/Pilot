@@ -96,6 +96,9 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     @Volatile var rejectionReason = "rejected by fake host"
     /** Rejects client dispatchActions of these action types instead of echoing them. */
     val rejectActionTypes = ConcurrentHashMap.newKeySet<String>()
+    /** Answers the legacy cloud history request (`tasks/{id}/events`) by attempt number (1-based); null = 404. */
+    @Volatile var historyEvents: ((attempt: Int) -> MockResponse)? = null
+    val historyRequests = AtomicInteger(0)
 
     inner class Conn(val connectionId: String) {
         @Volatile var socket: WebSocket? = null
@@ -164,6 +167,13 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                             Conn("conn-${connCounter.incrementAndGet()}").also { conns[it.connectionId] = it }
                         }
                         MockResponse().withWebSocketUpgrade(relayListener(conn, resumed = resumeId != null))
+                    }
+                    path.endsWith("/events") && historyEvents != null -> {
+                        if (request.getHeader("Accept")?.contains("ahp") == true) {
+                            MockResponse().setResponseCode(200).setBody("{\"events\":[]}")
+                        } else {
+                            historyEvents!!.invoke(historyRequests.incrementAndGet())
+                        }
                     }
                     else -> MockResponse().setResponseCode(404).setBody("{}")
                 }

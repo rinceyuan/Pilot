@@ -549,7 +549,9 @@ class AhpSessionClient(
         // re-attach through a replay path kept "loading older turns" forever and blocked loading more.
         val cancelledChat = activeHistoryBackfillChatUri?.takeIf { activeHistoryBackfillJob?.isActive == true }
         if (cancelledChat != null) {
-            _state.update { s -> if (s.chatUri == cancelledChat && s.isLoadingOlderTurns) s.copy(isLoadingOlderTurns = false) else s }
+            _state.update { s ->
+                if (s.chatUri == cancelledChat && s.isLoadingOlderTurns) s.copy(isLoadingOlderTurns = false, historyBackfillMissing = true) else s
+            }
         }
         activeHistoryBackfillJob?.cancel()
         activeHistoryBackfillJob = null
@@ -943,7 +945,10 @@ class AhpSessionClient(
         // lastSeenServerSeq is per socket, and the socket may already belong to another host (session-list
         // prewarm, a re-attach in progress). Only trust it while this exact session is the live subscription.
         val sub = lastSubscription
+        // A live-only chat whose history is still downloading (or failed to) shows a partial transcript; with a
+        // trusted seq the next start would replay onto it and never fetch the history again.
         val seqTrusted = s.phase == ConnectionPhase.CONNECTED && !s.isOversizedWithoutHistory &&
+            !s.isLoadingOlderTurns && !s.historyBackfillMissing &&
             sub != null && sub.sessionUri == uri && sub.envId == connectedEnvId
         val existing = synchronized(sessionSnapshotCacheLock) { sessionSnapshotCache[uri] }
         // Never replace a replayable (turns, seq) pair with an untrusted one; that forces a full snapshot.
@@ -1106,7 +1111,8 @@ class AhpSessionClient(
         closeAllParkedConnections("screen off")
         cacheCurrentSessionSnapshot()
         stopAhpKeepAliveTimer()
-        cancelHistoryBackfill(clearBackfilled = false)
+        // The cloud history download is a one-shot REST request, not part of the live stream: cancelling it here
+        // threw away a long chat's 10+ MB transfer at every screen lock and left the chat without its history.
         val ws = webSocket
         webSocket = null
         connectedEnvId = null

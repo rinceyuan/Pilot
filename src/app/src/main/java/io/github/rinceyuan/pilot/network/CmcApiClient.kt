@@ -352,12 +352,18 @@ class CmcApiClient(
      * Prefers the official native AHP replay format (`Accept: application/vnd.github.ahp+json`),
      * which preserves reasoning, tool inputs/outputs, errors, and structured parts via `AhpParser.reduceAction`.
      * Automatically falls back to the legacy raw JSONL event stream when AHP events are empty or unavailable.
+     * [onProgress] receives the decoded bytes read so far (a long session's history runs to 10+ MB).
      */
-    suspend fun fetchHistoricalTaskTurns(token: String, taskId: String): List<ChatTurn> = withContext(Dispatchers.IO) {
+    suspend fun fetchHistoricalTaskTurns(
+        token: String,
+        taskId: String,
+        onProgress: ((bytesRead: Long) -> Unit)? = null
+    ): List<ChatTurn> = withContext(Dispatchers.IO) {
         val encodedId = Uri.encode(taskId)
         val streamHttp = http.newBuilder()
             .readTimeout(90, TimeUnit.SECONDS)
             .build()
+        val job = coroutineContext[kotlinx.coroutines.Job]
 
         val ahpTurns = runCatchingActive {
             val ahpReq = Request.Builder()
@@ -367,7 +373,8 @@ class CmcApiClient(
                 .build()
             streamHttp.newCall(ahpReq).execute().use { resp ->
                 if (!resp.isSuccessful) return@use emptyList<ChatTurn>()
-                val reader = JsonReader(BufferedReader(InputStreamReader(resp.body.byteStream(), Charsets.UTF_8), 64 * 1024))
+                val body = HistoryProgressInputStream(resp.body.byteStream(), job, onProgress)
+                val reader = JsonReader(BufferedReader(InputStreamReader(body, Charsets.UTF_8), 64 * 1024))
                 reader.use { jr -> parseAhpHistoryEvents(jr, maxTurns = 80) }
             }
         }.getOrDefault(emptyList())
@@ -387,7 +394,8 @@ class CmcApiClient(
                 val err = resp.body.string().take(200)
                 throw IllegalStateException("加载历史会话失败 (HTTP ${resp.code}): $err")
             }
-            val reader = JsonReader(BufferedReader(InputStreamReader(resp.body.byteStream(), Charsets.UTF_8), 64 * 1024))
+            val body = HistoryProgressInputStream(resp.body.byteStream(), job, onProgress)
+            val reader = JsonReader(BufferedReader(InputStreamReader(body, Charsets.UTF_8), 64 * 1024))
             reader.use { jr ->
                 parseHistoricalTaskEvents(jr, maxTurns = 80)
             }
@@ -767,3 +775,34 @@ class CmcApiClient(
 
 /** HTTP 401 / 403 from the GitHub API: retrying with the same token cannot succeed (401) or soon (403). */
 class CmcAuthException(val code: Int, message: String) : IllegalStateException(message)
+
+/**
+ * Counts bytes for [onProgress] (at most every 256 KiB) and stops a download whose coroutine was cancelled: the
+ * blocking OkHttp read ignores cancellation, so a backfill for a chat the user already left kept pulling 10+ MB.
+ */
+internal class HistoryProgressInputStream(
+    source: java.io.InputStream,
+    private val job: kotlinx.coroutines.Job?,
+    private val onProgress: ((Long) -> Unit)?
+) : java.io.FilterInputStream(source) {
+    private var total = 0L
+    private var reported = 0L
+
+    private fun advance(n: Int) {
+        if (job?.isActive == false) throw java.io.InterruptedIOException("history download cancelled")
+        if (n <= 0) return
+        total += n
+        if (onProgress != null && total - reported >= PROGRESS_STEP_BYTES) {
+            reported = total
+            onProgress.invoke(total)
+        }
+    }
+
+    override fun read(): Int = super.read().also { if (it >= 0) advance(1) else advance(0) }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also { advance(it) }
+
+    private companion object {
+        const val PROGRESS_STEP_BYTES = 256L * 1024
+    }
+}

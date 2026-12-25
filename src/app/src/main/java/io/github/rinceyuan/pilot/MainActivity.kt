@@ -282,7 +282,8 @@ class MainActivity : ComponentActivity() {
                             },
                             onDisposeSession = vm::disposeCurrentSession,
                             onCreateNewSessionOnSameHost = vm::createNewSessionOnActiveHost,
-                            onLoadOlderTurns = vm::loadOlderTurns
+                            onLoadOlderTurns = vm::loadOlderTurns,
+                            onLoadCloudHistory = vm::loadCloudHistory
                         )
                     }
                 }

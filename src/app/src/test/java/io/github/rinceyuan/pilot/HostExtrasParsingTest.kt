@@ -363,4 +363,20 @@ class HostExtrasParsingTest {
         org.junit.Assert.assertFalse(opt("cancel-and-retry", "Retry", "approve").isDeny)
         org.junit.Assert.assertFalse(opt("approve-for-session", "Allow for session", "").isDeny)
     }
+
+    @Test
+    fun historyProgressStream_reportsBytesAndStopsOnceCancelled() {
+        val reported = mutableListOf<Long>()
+        val job = kotlinx.coroutines.Job()
+        val stream = io.github.rinceyuan.pilot.network.HistoryProgressInputStream(
+            java.io.ByteArrayInputStream(ByteArray(600 * 1024)), job
+        ) { reported += it }
+        val buf = ByteArray(64 * 1024)
+        repeat(5) { stream.read(buf, 0, buf.size) }
+        assertEquals(listOf(256L * 1024), reported)
+
+        job.cancel()
+        val stopped = runCatching { stream.read(buf, 0, buf.size) }.exceptionOrNull()
+        assertTrue(stopped is java.io.InterruptedIOException)
+    }
 }

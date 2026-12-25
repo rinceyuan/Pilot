@@ -15,6 +15,7 @@ import io.github.rinceyuan.pilot.network.confirmToolCall
 import io.github.rinceyuan.pilot.network.openChangeset
 import io.github.rinceyuan.pilot.network.updateSessionConfig
 import io.github.rinceyuan.pilot.network.sendUserMessage
+import io.github.rinceyuan.pilot.network.retryCloudHistoryBackfill
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -908,6 +909,36 @@ class FakeHostConnectionTest {
             st.phase == ConnectionPhase.CONNECTED && st.sessionUri == host.sessionUri && st.turns.any { it.id == "t2" && !it.isActive }
         }
         assertEquals("ab", text(s, "t2-m"))
+    }
+
+    private fun historyOk() = okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("{\"events\":[]}")
+
+    @Test
+    fun liveOnlyChat_retriesAFailedCloudHistoryDownloadAndOffersAManualRetry() {
+        client.seedOversizedChatUris(listOf(host.chatUri), definitive = listOf(host.chatUri))
+        var failing = true
+        host.historyEvents = { if (failing) okhttp3.mockwebserver.MockResponse().setResponseCode(500).setBody("boom") else historyOk() }
+        attach()
+        val failed = awaitState("history given up", timeoutMs = 20_000) { it.historyBackfillMissing && !it.isLoadingOlderTurns }
+        assertEquals(ConnectionPhase.CONNECTED, failed.phase)
+        assertEquals("first try plus two retries", 3, host.historyRequests.get())
+
+        failing = false
+        client.retryCloudHistoryBackfill("gh-token", null)
+        awaitState("manual retry done") { !it.historyBackfillMissing && !it.isLoadingOlderTurns }
+        assertEquals(4, host.historyRequests.get())
+    }
+
+    @Test
+    fun screenOff_doesNotAbortTheCloudHistoryDownload() {
+        client.seedOversizedChatUris(listOf(host.chatUri), definitive = listOf(host.chatUri))
+        host.historyEvents = { historyOk().setHeadersDelay(2_500, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        attach()
+        awaitState("backfill running") { it.isLoadingOlderTurns }
+        client.suspendForScreenOff()
+        val s = awaitState("backfill finished", timeoutMs = 10_000) { !it.isLoadingOlderTurns }
+        assertTrue("the download ran to the end instead of being cancelled", !s.historyBackfillMissing)
+        assertEquals(1, host.historyRequests.get())
     }
 
     private suspend fun AhpSessionClient.ensureConnectedForTest() = ensureConnected("gh-token", host.env)

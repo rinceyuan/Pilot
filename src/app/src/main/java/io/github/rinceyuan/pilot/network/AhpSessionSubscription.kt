@@ -604,9 +604,15 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
     // Only a real answer (empty, or HTTP 404) means the chat has no cloud history; a network / 5xx / auth
     // failure must not mark it unavailable for the whole process or clear its oversized marks.
     val historyFetchFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+    // A chat only estimated heavy falls back to chat/subscribe when the first try fails inside the quick-history
+    // window, so retries wait until that window is over.
+    val historyRetryAllowed = java.util.concurrent.atomic.AtomicBoolean(isConfirmedOversized || acceptEmptyHistory)
+    _state.update { s -> if (s.sessionUri == sessionUri && s.historyBackfillBytes != 0L) s.copy(historyBackfillBytes = 0L) else s }
     val historyDeferred = backfillScope.async {
         if (taskId.isNotBlank()) {
-            runCatchingActive { api.fetchHistoricalTaskTurns(token, taskId) }
+            runCatchingActive {
+                fetchCloudHistoryWithRetry(token, taskId, sessionUri, chatUri) { historyRetryAllowed.get() }
+            }
                 .onFailure {
                     Log.w("AhpClient", "Cloud history backfill failed for taskId=$taskId: ${it.message}")
                     if (it.message?.contains("HTTP 404") != true) historyFetchFailed.set(true)
@@ -704,6 +710,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         // streaming and remote control are never blocked by multi-second cloud event downloads.
         advanceStep("同步对话记录", "实时通道已挂接，补齐云端历史...")
         val quickHistory = withTimeoutOrNull(1_500L) { historyDeferred.await() }
+        historyRetryAllowed.set(true)
 
         if (currentSessionUri != sessionUri || currentChatUri != chatUri) {
             throw kotlinx.coroutines.CancellationException("会话已切换")
@@ -772,6 +779,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                 turnsNextCursor = null,
                 isLoadingOlderTurns = (quickHistory == null),
                 isOversizedWithoutHistory = (quickHistory != null && mergedTurns.isEmpty()),
+                historyBackfillMissing = historyFailed,
                 pendingMessages = emptyList(),
                 selectedModelId = resolved.modelId,
                 selectedReasoningEffort = resolved.reasoningEffort,
@@ -868,7 +876,8 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                             selectedContextTier = resolved.contextTier,
                             selectedProviderId = resolved.providerId,
                             isLoadingOlderTurns = false,
-                            isOversizedWithoutHistory = merged.isEmpty()
+                            isOversizedWithoutHistory = merged.isEmpty(),
+                            historyBackfillMissing = historicalTurns.isEmpty() && historyFetchFailed.get()
                         )
                     }
                     Log.i("AhpClient", "Background cloud history backfill completed: merged ${historicalTurns.size} turns")
@@ -1063,6 +1072,7 @@ internal fun AhpSessionClient.applyChatSnapshot(chatUri: String, chatState: Json
             turns = turns,
             turnsNextCursor = turnsNextCursor,
             isLoadingOlderTurns = false,
+            historyBackfillMissing = false,
             pendingMessages = pendingMessages,
             selectedModelId = resolved.modelId,
             selectedReasoningEffort = resolved.reasoningEffort,
@@ -1072,6 +1082,50 @@ internal fun AhpSessionClient.applyChatSnapshot(chatUri: String, chatState: Json
             activityStatus = chatActivityLabel.ifBlank { s.activityStatus },
             changesets = if (mergedChangesets.isNotEmpty()) mergedChangesets else s.changesets
         )
+    }
+}
+
+/** A 10+ MB history download over mobile data fails now and then; retry it before giving up. 404 is final. */
+private suspend fun AhpSessionClient.fetchCloudHistoryWithRetry(
+    token: String,
+    taskId: String,
+    sessionUri: String,
+    chatUri: String,
+    retryAllowed: () -> Boolean = { true }
+): List<io.github.rinceyuan.pilot.data.ChatTurn> {
+    var attempt = 0
+    while (true) {
+        try {
+            return api.fetchHistoricalTaskTurns(token, taskId, historyProgressReporter(sessionUri, chatUri))
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val msg = t.message.orEmpty()
+            val final = msg.contains("HTTP 404") || msg.contains("HTTP 401") || msg.contains("HTTP 403")
+            if (!retryAllowed() || final || attempt >= HISTORY_FETCH_RETRY_DELAYS_MS.size) throw t
+            Log.w("AhpClient", "Cloud history download failed (attempt ${attempt + 1}), retrying: ${t.message}")
+            kotlinx.coroutines.delay(HISTORY_FETCH_RETRY_DELAYS_MS[attempt++])
+        }
+    }
+}
+
+internal val HISTORY_FETCH_RETRY_DELAYS_MS = listOf(2_000L, 6_000L)
+
+/** Re-runs the cloud history backfill of the live chat after it failed or was interrupted. */
+fun AhpSessionClient.retryCloudHistoryBackfill(token: String, historyTaskId: String?) {
+    val s = _state.value
+    if (!s.historyBackfillMissing) return
+    val sessionUri = s.sessionUri ?: return
+    val chatUri = s.chatUri ?: return
+    // The failed job may still be finishing; ensureOversizedHistoryBackfill would just wait on it.
+    cancelHistoryBackfill(clearBackfilled = false)
+    ensureOversizedHistoryBackfill(token, sessionUri, chatUri, historyTaskId)
+}
+
+private fun AhpSessionClient.historyProgressReporter(sessionUri: String, chatUri: String): (Long) -> Unit = { bytes ->
+    _state.update { s ->
+        // chatUri is still null while the bypass attach that started this download runs.
+        if (s.sessionUri == sessionUri && (s.chatUri == null || s.chatUri == chatUri)) s.copy(historyBackfillBytes = bytes) else s
     }
 }
 
@@ -1108,16 +1162,17 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
     activeHistoryBackfillChatUri = chatUri
     _state.update { s ->
         if (s.sessionUri == sessionUri && s.chatUri == chatUri) {
-            s.copy(isLoadingOlderTurns = true)
+            s.copy(isLoadingOlderTurns = true, historyBackfillBytes = 0L, historyBackfillMissing = false)
         } else s
     }
     activeHistoryBackfillJob = backfillScope.launch {
         try {
-            val historicalTurns = runCatchingActive { api.fetchHistoricalTaskTurns(token, taskId) }
+            var fetchFailed = false
+            val historicalTurns = runCatchingActive { fetchCloudHistoryWithRetry(token, taskId, sessionUri, chatUri) }
                 .onFailure {
                     Log.w("AhpClient", "Post-reconnect cloud history backfill failed for taskId=$taskId: ${it.message}")
                     // A local-only session (no cloud task; the session id fallback 404s) has no history to fetch.
-                    if (it.message?.contains("HTTP 404") == true) historyUnavailableChatUris.add(chatUri)
+                    if (it.message?.contains("HTTP 404") == true) historyUnavailableChatUris.add(chatUri) else fetchFailed = true
                 }
                 .getOrDefault(emptyList())
             if (historyBackfillGen.get() != gen || _state.value.sessionUri != sessionUri) return@launch
@@ -1153,7 +1208,8 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
                     selectedContextTier = resolved.contextTier,
                     selectedProviderId = resolved.providerId,
                     isLoadingOlderTurns = false,
-                    isOversizedWithoutHistory = merged.isEmpty()
+                    isOversizedWithoutHistory = merged.isEmpty(),
+                    historyBackfillMissing = historicalTurns.isEmpty() && fetchFailed
                 )
             }
             Log.i("AhpClient", "Post-reconnect cloud history backfill completed: merged ${historicalTurns.size} turns")
@@ -1647,6 +1703,7 @@ suspend fun AhpSessionClient.attachToSession(
                 turns = turns,
                 turnsNextCursor = turnsNextCursor,
                 isLoadingOlderTurns = false,
+                historyBackfillMissing = false,
                 pendingMessages = pendingMessages,
                 selectedModelId = resolved.modelId,
                 selectedReasoningEffort = resolved.reasoningEffort,

@@ -232,7 +232,8 @@ fun ChatScreen(
     onSelectAutoTier: (String?) -> Unit = {},
     onDisposeSession: () -> Unit,
     onCreateNewSessionOnSameHost: () -> Unit = {},
-    onLoadOlderTurns: () -> Unit = {}
+    onLoadOlderTurns: () -> Unit = {},
+    onLoadCloudHistory: () -> Unit = {}
 ) {
     // Session-scoped sheets / dialogs close when another session is opened (e.g. from a notification) while the
     // chat screen stays composed; a still-open "destroy session" dialog would otherwise target the new session.
@@ -291,7 +292,9 @@ fun ChatScreen(
     val totalTurns = displayTurns.size
     val hiddenCount = (totalTurns - visibleCount).coerceAtLeast(0)
     val hasRemoteOlder = !liveState.turnsNextCursor.isNullOrBlank()
-    val hasOlderHeader = hiddenCount > 0 || hasRemoteOlder
+    // A live-only chat whose cloud history is still downloading, or failed to: say so above the live turns.
+    val cloudHistoryPending = !hasRemoteOlder && (liveState.historyBackfillMissing || liveState.isLoadingOlderTurns)
+    val hasOlderHeader = hiddenCount > 0 || hasRemoteOlder || cloudHistoryPending
     val visibleTurns = remember(displayTurns, visibleCount) {
         if (totalTurns <= visibleCount) displayTurns
         else displayTurns.subList(totalTurns - visibleCount, totalTurns)
@@ -306,6 +309,8 @@ fun ChatScreen(
         } else if (hasRemoteOlder && !liveState.isLoadingOlderTurns) {
             visibleCount += 20
             onLoadOlderTurns()
+        } else if (liveState.historyBackfillMissing && !liveState.isLoadingOlderTurns) {
+            onLoadCloudHistory()
         }
     }
 
@@ -1807,6 +1812,15 @@ fun ChatScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = GhColors.TextPrimary
                             )
+                            if (liveState.historyBackfillBytes > 0L) {
+                                Text(
+                                    text = "已接收云端历史 %.1f MB（长会话首次打开需下载完整记录）".format(
+                                        liveState.historyBackfillBytes / (1024.0 * 1024.0)
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = GhColors.TextSecondary
+                                )
+                            }
                             Text(
                                 text = "历史加载中仍可直接发送指令",
                                 style = MaterialTheme.typography.bodySmall,
@@ -1898,7 +1912,13 @@ fun ChatScreen(
                                             )
                                             Spacer(Modifier.width(8.dp))
                                             Text(
-                                                text = "正在从宿主机加载更早对话...",
+                                                text = when {
+                                                    hasRemoteOlder -> "正在从宿主机加载更早对话..."
+                                                    liveState.historyBackfillBytes > 0L -> "正在下载云端历史 %.1f MB...".format(
+                                                        liveState.historyBackfillBytes / (1024.0 * 1024.0)
+                                                    )
+                                                    else -> "正在下载云端历史..."
+                                                },
                                                 style = MaterialTheme.typography.labelMedium,
                                                 color = GhColors.Primary
                                             )
@@ -1906,8 +1926,10 @@ fun ChatScreen(
                                             Text(
                                                 text = if (hiddenCount > 0) {
                                                     "↑ 还有 $hiddenCount 轮已缓存历史，上滑或点此展开"
-                                                } else {
+                                                } else if (hasRemoteOlder) {
                                                     "↑ 点此从宿主机加载更早对话"
+                                                } else {
+                                                    "↑ 历史记录未同步完成，点此重新下载"
                                                 },
                                                 style = MaterialTheme.typography.labelMedium,
                                                 color = GhColors.Primary

@@ -2075,6 +2075,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun loadCloudHistory() {
+        val token = tokenStore.token ?: return
+        ahpClient.retryCloudHistoryBackfill(token, _uiState.value.activeSessionSummary?.taskId)
+    }
+
     fun loadOlderTurns() {
         if (liveState.value.turnsNextCursor == io.github.rinceyuan.pilot.data.TRIMMED_HISTORY_CURSOR) {
             // Restored from a trimmed cache: the turns before it are only available from a full snapshot.
@@ -2115,6 +2120,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         diagnosticsLog.record("Lifecycle", "app backgrounded phase=${liveState.value.phase}")
         isAppInForeground = false
         lastBackgroundedAtMs = System.currentTimeMillis()
+        // The snapshot reached disk only on leaving the chat or screen-off. An app update or a background kill
+        // right after switching apps lost it, and a long chat then reopened empty behind a 10+ MB history download.
+        // Not while a history backfill runs: the visible turns are then a stale preview that must not be paired
+        // with the current seq.
+        val live = liveState.value
+        if (_uiState.value.screen == AppScreen.CHAT && live.turns.isNotEmpty() && !live.isLoadingOlderTurns) {
+            ahpClient.cacheCurrentSessionSnapshot()
+        }
         if (!checkScreenInteractive() && !ahpSuspendedForScreenOff && screenOffSuspendJob?.isActive != true) {
             onScreenTurnedOff()
         }
