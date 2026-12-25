@@ -2234,6 +2234,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         clearTransientChatUi()
         CopilotIslandService.stop(getApplication())
         ahpClient.unsubscribeCurrent()
+        ahpClient.cancelCloudHistoryDownload()
         _uiState.update { it.copy(screen = AppScreen.SESSIONS) }
         refreshDashboard()
     }

@@ -1816,7 +1816,7 @@ fun ChatScreen(
                                 Text(
                                     text = "已接收云端历史 %.1f MB（长会话首次打开需下载完整记录）".format(
                                         liveState.historyBackfillBytes / (1024.0 * 1024.0)
-                                    ),
+                                    ) + historyRetryNote(liveState.historyBackfillRetry),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = GhColors.TextSecondary
                                 )
@@ -1916,7 +1916,7 @@ fun ChatScreen(
                                                     hasRemoteOlder -> "正在从宿主机加载更早对话..."
                                                     liveState.historyBackfillBytes > 0L -> "正在下载云端历史 %.1f MB...".format(
                                                         liveState.historyBackfillBytes / (1024.0 * 1024.0)
-                                                    )
+                                                    ) + historyRetryNote(liveState.historyBackfillRetry)
                                                     else -> "正在下载云端历史..."
                                                 },
                                                 style = MaterialTheme.typography.labelMedium,
@@ -2028,3 +2028,5 @@ fun ChatScreen(
         }
     }
 }
+
+private fun historyRetryNote(retry: Int): String = if (retry > 0) "（网络中断，第 $retry 次重新下载）" else ""

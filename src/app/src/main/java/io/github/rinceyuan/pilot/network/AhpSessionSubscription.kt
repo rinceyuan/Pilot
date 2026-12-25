@@ -601,28 +601,17 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
     cancelHistoryBackfill()
     val taskId = historyTaskId?.takeIf { it.isNotBlank() }
         ?: sessionUri.removePrefix("ahp-session:/").trim()
+    // Joins the download still running for this chat: an attach restarted before handing the history off (a
+    // reconnect, a re-open) cancelled it and started over from 0 MB. A chat only estimated heavy falls back to
+    // chat/subscribe when the first try fails inside the quick-history window, so its retries wait until then.
+    val download = if (taskId.isNotBlank()) {
+        obtainCloudHistoryDownload(token, taskId, sessionUri, chatUri, retryAllowed = isConfirmedOversized || acceptEmptyHistory)
+    } else null
+    val historyDeferred: kotlinx.coroutines.Deferred<List<io.github.rinceyuan.pilot.data.ChatTurn>> =
+        download?.result ?: kotlinx.coroutines.CompletableDeferred(emptyList())
     // Only a real answer (empty, or HTTP 404) means the chat has no cloud history; a network / 5xx / auth
     // failure must not mark it unavailable for the whole process or clear its oversized marks.
-    val historyFetchFailed = java.util.concurrent.atomic.AtomicBoolean(false)
-    // A chat only estimated heavy falls back to chat/subscribe when the first try fails inside the quick-history
-    // window, so retries wait until that window is over.
-    val historyRetryAllowed = java.util.concurrent.atomic.AtomicBoolean(isConfirmedOversized || acceptEmptyHistory)
-    _state.update { s -> if (s.sessionUri == sessionUri && s.historyBackfillBytes != 0L) s.copy(historyBackfillBytes = 0L) else s }
-    val historyDeferred = backfillScope.async {
-        if (taskId.isNotBlank()) {
-            runCatchingActive {
-                fetchCloudHistoryWithRetry(token, taskId, sessionUri, chatUri) { historyRetryAllowed.get() }
-            }
-                .onFailure {
-                    Log.w("AhpClient", "Cloud history backfill failed for taskId=$taskId: ${it.message}")
-                    if (it.message?.contains("HTTP 404") != true) historyFetchFailed.set(true)
-                }
-                .getOrDefault(emptyList())
-        } else {
-            emptyList()
-        }
-    }
-    var handedOffHistory = false
+    fun historyFetchFailed() = download?.failedOrCancelled == true
     var gateToken: Long? = null
 
     return try {
@@ -709,8 +698,8 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         // Wait briefly for cloud history if it finishes fast; otherwise enter CONNECTED immediately so live
         // streaming and remote control are never blocked by multi-second cloud event downloads.
         advanceStep("同步对话记录", "实时通道已挂接，补齐云端历史...")
-        val quickHistory = withTimeoutOrNull(1_500L) { historyDeferred.await() }
-        historyRetryAllowed.set(true)
+        val quickHistory = withTimeoutOrNull(1_500L) { historyDeferred.awaitHistory() }
+        download?.retryAllowed?.set(true)
 
         if (currentSessionUri != sessionUri || currentChatUri != chatUri) {
             throw kotlinx.coroutines.CancellationException("会话已切换")
@@ -723,7 +712,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         // turnsNextCursor (and replies via chat/turnsLoaded), which this path never receives.
         // Turns already in state (snapshot-cache preview or an earlier attach) are all pre-reconnect turns
         // that mergeDeltaBypassTurns drops, so they do not count as history here.
-        val historyFailed = quickHistory != null && initialHistory.isEmpty() && historyFetchFailed.get()
+        val historyFailed = quickHistory != null && initialHistory.isEmpty() && historyFetchFailed()
         if (historyFailed) {
             if (!isConfirmedOversized && !acceptEmptyHistory) {
                 // Only heuristically heavy: a normal chat/subscribe still works, and a transient failure must
@@ -837,12 +826,11 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         announceActiveClient(sessionUri)
 
         if (quickHistory == null) {
-            handedOffHistory = true
             val gen = historyBackfillGen.incrementAndGet()
             activeHistoryBackfillChatUri = chatUri
             activeHistoryBackfillJob = backfillScope.launch {
                 try {
-                    val historicalTurns = historyDeferred.await()
+                    val historicalTurns = historyDeferred.awaitHistory()
                     if (historyBackfillGen.get() != gen || _state.value.sessionUri != sessionUri) return@launch
                     if (historicalTurns.isNotEmpty()) {
                         backfilledHistoryChatUri = chatUri
@@ -877,12 +865,11 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                             selectedProviderId = resolved.providerId,
                             isLoadingOlderTurns = false,
                             isOversizedWithoutHistory = merged.isEmpty(),
-                            historyBackfillMissing = historicalTurns.isEmpty() && historyFetchFailed.get()
+                            historyBackfillMissing = historicalTurns.isEmpty() && historyFetchFailed()
                         )
                     }
                     Log.i("AhpClient", "Background cloud history backfill completed: merged ${historicalTurns.size} turns")
                 } finally {
-                    historyDeferred.cancel()
                     if (historyBackfillGen.get() == gen) {
                         activeHistoryBackfillJob = null
                         activeHistoryBackfillChatUri = null
@@ -900,10 +887,8 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         }
         true
     } catch (ce: kotlinx.coroutines.CancellationException) {
-        if (!handedOffHistory) historyDeferred.cancel()
         throw ce
     } catch (t: Throwable) {
-        if (!handedOffHistory) historyDeferred.cancel()
         Log.w("AhpClient", "Delta-replay bypass failed (reused=$reuseExistingConnection): ${t.message}")
         connectMutex.withLock { closeSocketInternal() }
         if (reuseExistingConnection) {
@@ -928,7 +913,6 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         return false
     } finally {
         gateToken?.let { discardReplayGate(it) }
-        if (!handedOffHistory) historyDeferred.cancel()
     }
 }
 
@@ -1105,11 +1089,73 @@ private suspend fun AhpSessionClient.fetchCloudHistoryWithRetry(
             if (!retryAllowed() || final || attempt >= HISTORY_FETCH_RETRY_DELAYS_MS.size) throw t
             Log.w("AhpClient", "Cloud history download failed (attempt ${attempt + 1}), retrying: ${t.message}")
             kotlinx.coroutines.delay(HISTORY_FETCH_RETRY_DELAYS_MS[attempt++])
+            val retry = attempt
+            _state.update { s ->
+                if (s.sessionUri == sessionUri) s.copy(historyBackfillBytes = 0L, historyBackfillRetry = retry) else s
+            }
         }
     }
 }
 
 internal val HISTORY_FETCH_RETRY_DELAYS_MS = listOf(2_000L, 6_000L)
+
+internal class CloudHistoryDownload(
+    val taskId: String,
+    val sessionUri: String,
+    val chatUri: String,
+    val retryAllowed: java.util.concurrent.atomic.AtomicBoolean
+) {
+    /** Failed with something other than 404: the chat may well have history, it just did not arrive. */
+    val failed = java.util.concurrent.atomic.AtomicBoolean(false)
+    val notFound = java.util.concurrent.atomic.AtomicBoolean(false)
+    lateinit var result: kotlinx.coroutines.Deferred<List<io.github.rinceyuan.pilot.data.ChatTurn>>
+
+    val failedOrCancelled: Boolean get() = failed.get() || result.isCancelled
+}
+
+/**
+ * The still running cloud history download of [chatUri], or a new one. It runs in backfillScope on its own:
+ * cancelling an attach no longer cancels it; leaving the chat or loading its full snapshot does. A finished one
+ * is never reused: the bypass merge drops on-screen turns missing from the history, so it must be fresh.
+ */
+internal fun AhpSessionClient.obtainCloudHistoryDownload(
+    token: String,
+    taskId: String,
+    sessionUri: String,
+    chatUri: String,
+    retryAllowed: Boolean
+): CloudHistoryDownload = synchronized(cloudHistoryLock) {
+    cloudHistoryDownload?.let { cur ->
+        if (cur.taskId == taskId && cur.chatUri == chatUri && cur.result.isActive) {
+            if (retryAllowed) cur.retryAllowed.set(true)
+            return@synchronized cur
+        }
+        cur.result.cancel()
+    }
+    val download = CloudHistoryDownload(taskId, sessionUri, chatUri, java.util.concurrent.atomic.AtomicBoolean(retryAllowed))
+    _state.update { s ->
+        if (s.sessionUri == sessionUri) s.copy(historyBackfillBytes = 0L, historyBackfillRetry = 0) else s
+    }
+    download.result = backfillScope.async {
+        runCatchingActive { fetchCloudHistoryWithRetry(token, taskId, sessionUri, chatUri) { download.retryAllowed.get() } }
+            .onFailure {
+                Log.w("AhpClient", "Cloud history download failed for taskId=$taskId: ${it.message}")
+                if (it.message?.contains("HTTP 404") == true) download.notFound.set(true) else download.failed.set(true)
+            }
+            .getOrDefault(emptyList())
+    }
+    cloudHistoryDownload = download
+    download
+}
+
+/** Awaits a shared download; one cancelled by someone else (the user left the chat) yields no turns. */
+private suspend fun kotlinx.coroutines.Deferred<List<io.github.rinceyuan.pilot.data.ChatTurn>>.awaitHistory():
+    List<io.github.rinceyuan.pilot.data.ChatTurn> = try {
+    await()
+} catch (ce: kotlinx.coroutines.CancellationException) {
+    kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.let { if (!it.isActive) throw ce }
+    if (isCancelled) emptyList() else throw ce
+}
 
 /** Re-runs the cloud history backfill of the live chat after it failed or was interrupted. */
 fun AhpSessionClient.retryCloudHistoryBackfill(token: String, historyTaskId: String?) {
@@ -1162,19 +1208,16 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
     activeHistoryBackfillChatUri = chatUri
     _state.update { s ->
         if (s.sessionUri == sessionUri && s.chatUri == chatUri) {
-            s.copy(isLoadingOlderTurns = true, historyBackfillBytes = 0L, historyBackfillMissing = false)
+            s.copy(isLoadingOlderTurns = true, historyBackfillMissing = false)
         } else s
     }
+    val download = obtainCloudHistoryDownload(token, taskId, sessionUri, chatUri, retryAllowed = true)
     activeHistoryBackfillJob = backfillScope.launch {
         try {
-            var fetchFailed = false
-            val historicalTurns = runCatchingActive { fetchCloudHistoryWithRetry(token, taskId, sessionUri, chatUri) }
-                .onFailure {
-                    Log.w("AhpClient", "Post-reconnect cloud history backfill failed for taskId=$taskId: ${it.message}")
-                    // A local-only session (no cloud task; the session id fallback 404s) has no history to fetch.
-                    if (it.message?.contains("HTTP 404") == true) historyUnavailableChatUris.add(chatUri) else fetchFailed = true
-                }
-                .getOrDefault(emptyList())
+            val historicalTurns = download.result.awaitHistory()
+            // A local-only session (no cloud task; the session id fallback 404s) has no history to fetch.
+            if (download.notFound.get()) historyUnavailableChatUris.add(chatUri)
+            val fetchFailed = download.failedOrCancelled
             if (historyBackfillGen.get() != gen || _state.value.sessionUri != sessionUri) return@launch
             if (historicalTurns.isNotEmpty()) {
                 backfilledHistoryChatUri = chatUri
@@ -1240,6 +1283,7 @@ fun AhpSessionClient.prepareSessionTransition(
     if (!isSameSession) {
         cacheCurrentSessionSnapshot()
         cancelHistoryBackfill()
+        cancelCloudHistoryDownload()
     }
     val cached = if (!isSameSession) getCachedSessionSnapshot(sessionUri) else null
     _state.update { prev ->
@@ -1300,6 +1344,7 @@ suspend fun AhpSessionClient.attachToSession(
     reloadFullHistory: Boolean = false
 ) {
     val attachStartMs = System.currentTimeMillis()
+    if (cloudHistoryDownload?.let { it.sessionUri != sessionUri } == true) cancelCloudHistoryDownload()
     val previous = lastSubscription
     val cachedBeforeUnsub = loadCachedSessionSnapshot(sessionUri)
     onDiagEvent?.invoke(
@@ -1650,6 +1695,9 @@ suspend fun AhpSessionClient.attachToSession(
         updateServerSeq(chatSnapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull)
         val chatState = chatSnapObj?.get("state") as? JsonObject
             ?: throw IllegalStateException("订阅聊天未返回快照")
+        // A bypass that gave up may have started a cloud history download; the full transcript makes it moot
+        // (the merge job that awaited it was already invalidated by unsubscribeCurrent).
+        cancelCloudHistoryDownload()
         val turnsNextCursor = chatState["turnsNextCursor"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
         Log.d("AhpClient", "chatSnap keys=${chatState.keys} turnsNextCursor=${turnsNextCursor != null} activity=${chatState["activity"]}")
 

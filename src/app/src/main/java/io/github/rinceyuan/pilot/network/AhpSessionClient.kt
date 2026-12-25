@@ -459,6 +459,17 @@ class AhpSessionClient(
 
     internal val historyBackfillGen = AtomicLong(0L)
 
+    /** The cloud history download of the chat in view, shared by every attach of that chat. */
+    @Volatile
+    internal var cloudHistoryDownload: CloudHistoryDownload? = null
+    internal val cloudHistoryLock = Any()
+
+    /** Stops the shared cloud history download: the user left the chat (another session, the list, logout). */
+    fun cancelCloudHistoryDownload() {
+        val running = synchronized(cloudHistoryLock) { cloudHistoryDownload.also { cloudHistoryDownload = null } }
+        running?.result?.cancel()
+    }
+
     @Volatile
     var onOversizedChatDetected: ((chatUri: String, definitive: Boolean) -> Unit)? = null
 
@@ -1086,6 +1097,7 @@ class AhpSessionClient(
     fun disconnect(clearDiskCache: Boolean = true) {
         closeAllParkedConnections("disconnect")
         unsubscribeCurrent()
+        cancelCloudHistoryDownload()
         clearSessionSnapshotCache(clearDisk = clearDiskCache)
         closeSocketInternal()
         lastReconnectEnvId = null

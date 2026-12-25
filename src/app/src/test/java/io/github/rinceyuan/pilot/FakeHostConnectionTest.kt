@@ -941,6 +941,27 @@ class FakeHostConnectionTest {
         assertEquals(1, host.historyRequests.get())
     }
 
+    @Test
+    fun historyDownload_isSharedByAnAttachRestartedBeforeItsHandoff() {
+        client.seedOversizedChatUris(listOf(host.chatUri), definitive = listOf(host.chatUri))
+        host.historyEvents = { historyOk().setHeadersDelay(4_000, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        // Holds the first attach after it showed the history as loading but before it handed the download off.
+        host.answerDelay = { method, _ -> if (method == "extensions/readPendingMessages") 3_000L else null }
+        runBlocking {
+            val first = launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { client.attachToSession("gh-token", host.env, host.sessionUri, "Fake session") }
+            }
+            awaitState("history shown as loading") { it.isLoadingOlderTurns }
+            first.cancel()
+            first.join()
+            host.answerDelay = null
+            withTimeout(25_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Fake session", forceReconnect = true) }
+        }
+        val s = awaitState("backfill finished", timeoutMs = 15_000) { it.phase == ConnectionPhase.CONNECTED && !it.isLoadingOlderTurns }
+        assertTrue(!s.historyBackfillMissing)
+        assertEquals("the re-attach joined the running download instead of starting over", 1, host.historyRequests.get())
+    }
+
     private suspend fun AhpSessionClient.ensureConnectedForTest() = ensureConnected("gh-token", host.env)
 
     @Suppress("unused")

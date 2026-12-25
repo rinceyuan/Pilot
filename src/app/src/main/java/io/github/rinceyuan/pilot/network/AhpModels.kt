@@ -186,6 +186,8 @@ data class LiveSessionState(
     val isLoadingOlderTurns: Boolean = false,
     /** Decoded bytes of cloud history received by the running backfill (shown while no turn is visible yet). */
     val historyBackfillBytes: Long = 0L,
+    /** Retry number of the running cloud history download (0 = first try); a retry starts again from 0 bytes. */
+    val historyBackfillRetry: Int = 0,
     /** A live-only (lightweight) chat whose cloud history download failed or was interrupted; can be retried. */
     val historyBackfillMissing: Boolean = false,
     val isOversizedWithoutHistory: Boolean = false,
