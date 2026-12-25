@@ -283,8 +283,10 @@ class TokenStore internal constructor(
             .mapNotNull { parseRemovedSessionEntry(it) }
             .filter { isRemovedEntryActive(it, nowMs) && it.key !in keys }
         val fresh = keys.map { RemovedSessionEntry(kind = kind, atMs = nowMs, key = it) }
-        val next = (fresh + existing.sortedByDescending { it.atMs })
-            .take(MAX_DELETED_SESSION_KEYS)
+        // Separate caps: a burst of archives must not evict "permanent" delete tombstones.
+        val (deletes, archives) = (fresh + existing).sortedByDescending { it.atMs }
+            .partition { it.kind == REMOVED_KIND_DELETE }
+        val next = (deletes.take(MAX_DELETE_TOMBSTONES) + archives.take(MAX_DELETED_SESSION_KEYS))
             .map { formatRemovedSessionEntry(it) }
             .toSet()
         prefs.edit { putStringSet(KEY_REMOVED_SESSION_ENTRIES, next) }
@@ -376,6 +378,7 @@ class TokenStore internal constructor(
         internal const val KEY_REMOVED_SESSION_ENTRIES = "removed_session_entries_v2"
         internal const val KEY_RECENT_DIRECTORIES = "recent_working_directories_v1"
         private const val MAX_DELETED_SESSION_KEYS = 200
+        private const val MAX_DELETE_TOMBSTONES = 2000
         internal const val REMOVED_KIND_DELETE = "delete"
         internal const val REMOVED_KIND_ARCHIVE = "archive"
         internal const val ARCHIVE_TOMBSTONE_TTL_MS = 30 * 60 * 1000L

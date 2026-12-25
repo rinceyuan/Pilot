@@ -1199,7 +1199,11 @@ suspend fun AhpSessionClient.attachToSession(
                 )
             }
         }
-        if (tryAwpsNativeResume(env, sessionUri, resumeChatUri)) {
+        // The old connection (and lastSeenServerSeq) belong to the previous subscription. For another cached
+        // session AWPS resume would stay subscribed to the old channels, and resuming from the old session's seq
+        // would skip this session's actions since its snapshot.
+        val sameAsPrevious = previous?.envId == env.id && previous.sessionUri == sessionUri
+        if (sameAsPrevious && tryAwpsNativeResume(env, sessionUri, resumeChatUri)) {
             onDiagEvent?.invoke(
                 "AhpPerf",
                 "attach done session=$sessionUri path=awpsNativeResume totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size}"
@@ -1207,9 +1211,10 @@ suspend fun AhpSessionClient.attachToSession(
             ensureOversizedHistoryBackfill(token, sessionUri, resumeChatUri, historyTaskId)
             return
         }
-        val resumeSeq = maxOf(lastSeenServerSeq.get(), cachedBeforeUnsub?.lastServerSeq ?: 0L)
+        val cachedSeq = cachedBeforeUnsub?.lastServerSeq ?: 0L
+        val resumeSeq = if (sameAsPrevious) maxOf(lastSeenServerSeq.get(), cachedSeq) else cachedSeq
         if (resumeSeq > 0L) {
-            updateServerSeq(resumeSeq)
+            if (sameAsPrevious) updateServerSeq(resumeSeq) else lastSeenServerSeq.set(resumeSeq)
             if (tryFastReconnect(token, env, sessionUri, resumeChatUri, fallbackTitle)) {
                 onDiagEvent?.invoke(
                     "AhpPerf",
@@ -1314,6 +1319,9 @@ suspend fun AhpSessionClient.attachToSession(
 
     advanceStep("订阅会话状态")
 
+    // Live actions arriving while the chat snapshot is fetched and parsed are held here; applied early they
+    // were dropped (chat not current yet) or overwritten by the snapshot, while their serverSeq was recorded.
+    var subscribeGate: Long? = null
     try {
         val sessionSnapResp = try {
             rpcCall("subscribe", buildJsonObject { put("channel", sessionUri) }, timeoutMs = SESSION_SUBSCRIBE_TIMEOUT_MS, maxWhileStreamingMs = CHAT_SUBSCRIBE_MAX_STREAMING_MS).jsonObject
@@ -1418,6 +1426,7 @@ suspend fun AhpSessionClient.attachToSession(
                 }
             }
         }
+        subscribeGate = openReplayGate(setOf(sessionUri, chatUri))
         val chatSnapResp: JsonObject = try {
             val chatSubscribeSentAtMs = System.currentTimeMillis()
             val resp = rpcCall(
@@ -1445,6 +1454,9 @@ suspend fun AhpSessionClient.attachToSession(
         } catch (t: Throwable) {
             val failureKind = classifySubscribeFailure(t)
             if (failureKind == SubscribeFailureKind.OTHER) throw t
+            // The bypass replays from the session snapshot's seq itself.
+            subscribeGate?.let { discardReplayGate(it) }
+            subscribeGate = null
 
             // Copilot CLI <=1.0.129 ignores SubscribeParams.view.turns on chat/subscribe and sends the full
             // ChatState snapshot (or closes the relay above 32 MiB). Switch directly to 0-byte delta-replay
@@ -1569,14 +1581,25 @@ suspend fun AhpSessionClient.attachToSession(
                 errorMessage = passiveWarning
             )
         }
+        subscribeGate?.let { gate ->
+            subscribeGate = null
+            val chatFromSeq = chatSnapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull ?: 0L
+            releaseReplayGate(gate) { held ->
+                val seq = held["serverSeq"]?.jsonPrimitive?.longOrNull ?: return@releaseReplayGate true
+                val heldChannel = held["channel"]?.jsonPrimitive?.contentOrNull
+                seq > if (heldChannel == chatUri) chatFromSeq else sessionFromSeq
+            }
+        }
         announceActiveClient(sessionUri)
         onDiagEvent?.invoke(
             "AhpPerf",
             "attach done session=$sessionUri path=chatSubscribe connectMs=$connectMs totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size}"
         )
     } catch (ce: kotlinx.coroutines.CancellationException) {
+        subscribeGate?.let { discardReplayGate(it) }
         throw ce
     } catch (t: Throwable) {
+        subscribeGate?.let { discardReplayGate(it) }
         if (t.message.orEmpty().contains("-32007")) {
             clearStaleResumeAuthState("attach_32007")
         }

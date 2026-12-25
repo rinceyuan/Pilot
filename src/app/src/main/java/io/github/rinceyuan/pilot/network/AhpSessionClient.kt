@@ -336,7 +336,11 @@ class AhpSessionClient(
     }
 
     /** Applies [replayed] first, then the live actions held since the gate opened, in arrival order. */
-    internal fun releaseReplayGate(token: Long, replayed: List<JsonObject> = emptyList()) {
+    internal fun releaseReplayGate(
+        token: Long,
+        replayed: List<JsonObject> = emptyList(),
+        keepHeld: (JsonObject) -> Boolean = { true }
+    ) {
         if (synchronized(replayGateLock) { token != replayGateToken || replayGateChannels.isEmpty() }) {
             replayed.forEach { handleActionParams(it) }
             return
@@ -351,7 +355,7 @@ class AhpSessionClient(
                 }
                 replayGateQueue.toList().also { replayGateQueue.clear() }
             }
-            batch.forEach { handleActionParams(it, bypassReplayGate = true) }
+            batch.forEach { if (keepHeld(it)) handleActionParams(it, bypassReplayGate = true) }
         }
     }
 
@@ -512,8 +516,14 @@ class AhpSessionClient(
             .header("Sec-WebSocket-Protocol", conn.subprotocol)
             .build()
 
+        // 0 = connecting, 1 = opened, 2 = abandoned (timed out / failed / cancelled before the handshake finished)
+        val openState = java.util.concurrent.atomic.AtomicInteger(0)
         val ws = wsHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (!openState.compareAndSet(0, 1)) {
+                    webSocket.cancel()
+                    return
+                }
                 this@AhpSessionClient.webSocket = webSocket
                 opened.complete(Unit)
             }
@@ -577,7 +587,7 @@ class AhpSessionClient(
 
         try {
             withTimeoutOrNull(15_000) { opened.await() }
-                ?: throw IllegalStateException("建立实时 WebSocket 通道超时 (15s)")
+                ?: run { if (openState.compareAndSet(0, 2)) throw IllegalStateException("建立实时 WebSocket 通道超时 (15s)") }
             webSocket = ws
             currentClientId = conn.clientId
             toHostGroup = hostGroup
@@ -611,10 +621,14 @@ class AhpSessionClient(
             sendCapabilitiesBatch(ws, hostGroup)
             return ws
         } catch (t: Throwable) {
+            openState.compareAndSet(0, 2)
             runCatching { ws.close(1000, "socket open failed") }
             throw t
         }
     }
+
+    /** Open state of the current AWPS resume attempt (see openState in openSocketAndJoinGroups). */
+    @Volatile private var resumeOpenState = java.util.concurrent.atomic.AtomicInteger(2)
 
     fun canAttemptAwpsNativeResume(envId: String): Boolean =
         lastReconnectEnvId == envId &&
@@ -657,12 +671,18 @@ class AhpSessionClient(
             val resumeUrl = "$baseUrl${sep}awps_connection_id=${URLEncoder.encode(connId, "UTF-8")}" +
                 "&awps_reconnection_token=${URLEncoder.encode(reconnToken, "UTF-8")}"
             val opened = CompletableDeferred<Unit>()
+            resumeOpenState = java.util.concurrent.atomic.AtomicInteger(0)
             val req = Request.Builder()
                 .url(resumeUrl)
                 .header("Sec-WebSocket-Protocol", subprotocol)
                 .build()
+            val attemptState = resumeOpenState
             ws = wsHttp.newWebSocket(req, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (!attemptState.compareAndSet(0, 1)) {
+                        webSocket.cancel()
+                        return
+                    }
                     this@AhpSessionClient.webSocket = webSocket
                     opened.complete(Unit)
                 }
@@ -721,7 +741,7 @@ class AhpSessionClient(
                 }
             })
             withTimeoutOrNull(8_000) { opened.await() }
-                ?: throw IllegalStateException("AWPS 原生恢复超时")
+                ?: run { if (attemptState.compareAndSet(0, 2)) throw IllegalStateException("AWPS 原生恢复超时") }
             socketOpened = true
             webSocket = ws
             toHostGroup = hostGroup
@@ -752,10 +772,12 @@ class AhpSessionClient(
             Log.i("AhpClient", "AWPS native reliable resume SUCCEEDED without HPKE round-trip!")
             true
         } catch (ce: kotlinx.coroutines.CancellationException) {
+            resumeOpenState.compareAndSet(0, 2)
             runCatching { ws?.cancel() }
             closeSocketInternal(preserveAwpsResume = true)
             throw ce
         } catch (t: Throwable) {
+            resumeOpenState.compareAndSet(0, 2)
             val preserveToken = !socketOpened && (t is java.io.IOException)
             Log.w(
                 "AhpClient",
@@ -1209,6 +1231,17 @@ class AhpSessionClient(
             "AhpPerf",
             "restored parked socket env=$envId idleMs=$idleMs pingMs=${System.currentTimeMillis() - startedAt}"
         )
+        // A parked socket only acks frames, so root/activeSessionsChanged was missed: the host's loaded-session
+        // list is stale (it decides the hot-replay timeout and the list's running state). Drop it and re-read.
+        _state.update { it.copy(hostActiveSessionUris = it.hostActiveSessionUris - envId) }
+        backfillScope.launch {
+            val resp = runCatchingActive {
+                rpcCall("listSessions", buildJsonObject { put("channel", "ahp-root://") }, timeoutMs = 10_000).jsonObject
+            }.getOrNull() ?: return@launch
+            if (connectedEnvId != envId) return@launch
+            val uris = AhpParser.parseActiveSessionUris(resp["items"] as? kotlinx.serialization.json.JsonArray)
+            _state.update { it.copy(hostActiveSessionUris = it.hostActiveSessionUris + (envId to uris)) }
+        }
         return true
     }
 

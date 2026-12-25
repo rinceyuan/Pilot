@@ -595,18 +595,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             taskFeedClient.events.collect { ev ->
                 var latestSessions: List<SessionSummary> = emptyList()
                 var latestEnvs: List<EnvironmentInfo> = emptyList()
-                _uiState.update { st ->
-                    val updated = st.sessions.mapNotNull { s ->
-                        if (s.taskId != ev.taskId) s
-                        else if (!ev.archivedAt.isNullOrBlank()) null
-                        else s.copy(
-                            state = ev.state?.takeIf { it.isNotBlank() } ?: s.state,
-                            lastUpdatedAt = ev.updatedAt?.takeIf { it.isNotBlank() } ?: s.lastUpdatedAt
-                        )
+                val newState = ev.state?.takeIf { it.isNotBlank() }
+                val newUpdatedAt = ev.updatedAt?.takeIf { it.isNotBlank() }
+                // A task can list several sessions; the event describes only its latest one. Patching all of
+                // them flipped finished sessions to running and then badged / notified each one as completed.
+                val targetId = ev.latestSessionId?.takeIf { it.isNotBlank() }
+                fun patch(list: List<SessionSummary>): List<SessionSummary> = list.mapNotNull { s ->
+                    when {
+                        s.taskId != ev.taskId -> s
+                        !ev.archivedAt.isNullOrBlank() -> null
+                        targetId != null && s.id != targetId -> s
+                        else -> s.copy(state = newState ?: s.state, lastUpdatedAt = newUpdatedAt ?: s.lastUpdatedAt)
                     }
+                }
+                val nowMs = System.currentTimeMillis()
+                _uiState.update { st ->
+                    val updated = patch(st.sessions)
                     latestSessions = updated
                     latestEnvs = st.environments
                     st.copy(sessions = updated)
+                }
+                lastCloudSessions = patch(lastCloudSessions)
+                if (ev.archivedAt.isNullOrBlank() && (newState != null || newUpdatedAt != null)) {
+                    latestSessions.filter { it.taskId == ev.taskId && (targetId == null || it.id == targetId) }
+                        .forEach { feedSessionPatches[it.id] = FeedSessionPatch(newState, newUpdatedAt, nowMs) }
+                    feedSessionPatches.entries.removeIf { nowMs - it.value.atMs > 10 * 60_000L }
                 }
                 reconcileSessionAttention(latestSessions, latestEnvs)
                 // Screen off: still post attention notifications above, but skip REST dashboard refreshes
@@ -1132,6 +1145,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         hydratedCloudSessionCache.clear()
         hydratedCloudLookupAtMs.clear()
         lastCloudSessions = emptyList()
+        lastActiveTasksSummary = null
+        lastActiveTasksAtMs = 0L
+        feedSessionPatches.clear()
+        pendingPinChanges.clear()
         lastHostDiscoveryAtMs.clear()
         hostDiscoveryJobs.values.forEach { it.cancel() }
         hostDiscoveryJobs.clear()
@@ -1258,9 +1275,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastDashboardRefreshAtMs = System.currentTimeMillis()
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
+            val refreshStartedAtMs = System.currentTimeMillis()
             _uiState.update { it.copy(isLoadingSessions = true, sessionsError = null) }
             try {
-                val (envs, sessions, pins, activeTasks) = coroutineScope {
+                val (envs, sessions, fetchedPins, fetchedActiveTasks) = coroutineScope {
                     val envsDeferred = async { api.listEnvironments(token) }
                     inFlightEnvsDeferred = envsDeferred
                     val sessionsDeferred = async { api.listSessions(token, pageSize = 50) }
@@ -1288,6 +1306,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+                // Without the task list, sessions of archived / deleted tasks cannot be filtered out; a single
+                // failed /tasks call made them all reappear (and persisted them into the snapshot).
+                if (fetchedActiveTasks != null) {
+                    lastActiveTasksSummary = fetchedActiveTasks
+                    lastActiveTasksAtMs = refreshStartedAtMs
+                }
+                val activeTasks = fetchedActiveTasks ?: lastActiveTasksSummary
+                // A pin toggled while this refresh was in flight must not be reverted by its older pin list.
+                val pins = pendingPinChanges.entries.fold(fetchedPins) { acc, (taskId, pinned) ->
+                    if (pinned) acc + taskId else acc - taskId
+                }
                 val login = tokenStore.login.orEmpty().ifBlank {
                     runCatching { api.getCurrentUser(token).login }.getOrDefault("")
                 }
@@ -1297,13 +1326,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     sessions = sessions,
                     activeTasks = activeTasks,
                     localDeletedKeys = tokenStore.getDeletedSessionKeys(),
-                    onlineHostIds = onlineHostIds
+                    onlineHostIds = onlineHostIds,
+                    // A cached task list cannot know tasks that started after it was fetched.
+                    keepUpdatedAfter = if (fetchedActiveTasks == null && activeTasks != null) {
+                        java.time.Instant.ofEpochMilli(lastActiveTasksAtMs - 60_000L)
+                    } else null
                 )
                 val enrichedSessions = enrichSessionTitles(visibleCloudSessions, liveTitleCache)
-                val (normalizedSessions, revivedIds) = applyDisposedSessionState(
+                val (disposedNormalized, revivedIds) = applyDisposedSessionState(
                     enrichedSessions,
                     tokenStore.getDisposedSessions()
                 )
+                // TaskFeed events that arrived after this refresh's REST calls started are newer than its data.
+                val normalizedSessions = disposedNormalized.map { s ->
+                    val p = feedSessionPatches[s.id]
+                    if (p != null && p.atMs >= refreshStartedAtMs) {
+                        s.copy(state = p.state ?: s.state, lastUpdatedAt = p.updatedAt ?: s.lastUpdatedAt)
+                    } else s
+                }
                 if (revivedIds.isNotEmpty()) {
                     tokenStore.unmarkDisposedSessions(revivedIds)
                 }
@@ -2585,6 +2625,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val next = if (wasPinned) st.pinnedTaskIds - taskId else st.pinnedTaskIds + taskId
             st.copy(pinnedTaskIds = next)
         }
+        pendingPinChanges[taskId] = !wasPinned
         viewModelScope.launch {
             try {
                 if (wasPinned) api.unpinTask(token, taskId) else api.pinTask(token, taskId)
@@ -2597,6 +2638,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val rollback = if (wasPinned) st.pinnedTaskIds + taskId else st.pinnedTaskIds - taskId
                     st.copy(pinnedTaskIds = rollback, toastMessage = "置顶操作失败: ${e.message}")
                 }
+            } finally {
+                pendingPinChanges.remove(taskId, !wasPinned)
             }
         }
     }
@@ -3240,6 +3283,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private var lastRejectionResyncAtMs = 0L
+    private class FeedSessionPatch(val state: String?, val updatedAt: String?, val atMs: Long)
+    private val feedSessionPatches = java.util.concurrent.ConcurrentHashMap<String, FeedSessionPatch>()
+    @Volatile private var lastActiveTasksSummary: ActiveTasksSummary? = null
+    @Volatile private var lastActiveTasksAtMs = 0L
+    /** taskId -> desired pinned state for pin/unpin calls still in flight. */
+    private val pendingPinChanges = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     @Volatile private var creatingRemoteSession = false
 
     companion object {
@@ -3288,11 +3337,16 @@ internal fun filterRemovedOrArchivedSessions(
     sessions: List<SessionSummary>,
     activeTasks: ActiveTasksSummary?,
     localDeletedKeys: Set<String>,
-    onlineHostIds: Set<String>
+    onlineHostIds: Set<String>,
+    keepUpdatedAfter: java.time.Instant? = null
 ): List<SessionSummary> {
     val oldestActive = parseIsoInstantOrNull(activeTasks?.oldestUpdatedAt)
     return sessions.filter { s ->
         if (isSessionLocallyRemoved(s, localDeletedKeys)) return@filter false
+        if (keepUpdatedAfter != null) {
+            val updated = parseIsoInstantOrNull(s.lastUpdatedAt)
+            if (updated == null || updated.isAfter(keepUpdatedAfter)) return@filter true
+        }
         val isOnlineActive = s.isLiveCapable &&
             s.environmentId in onlineHostIds &&
             (s.state == "in_progress" || s.state == "idle")

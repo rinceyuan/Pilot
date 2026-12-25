@@ -218,6 +218,27 @@ class ContextTierAndSessionFilterTest {
     }
 
     @Test
+    fun staleCachedTaskListKeepsSessionsUpdatedAfterIt() {
+        val cached = ActiveTasksSummary(activeTaskIds = setOf("t-a"), isExhaustive = true, oldestUpdatedAt = null)
+        val archivedBefore = SessionSummary(
+            id = "s-old", name = "Old", state = "completed", taskId = "t-old",
+            lastUpdatedAt = "2026-12-01T00:00:00Z"
+        )
+        val newAfterCache = SessionSummary(
+            id = "s-new", name = "New", state = "completed", taskId = "t-new",
+            lastUpdatedAt = "2026-12-20T00:00:00Z"
+        )
+        val filtered = filterRemovedOrArchivedSessions(
+            sessions = listOf(archivedBefore, newAfterCache),
+            activeTasks = cached,
+            localDeletedKeys = emptySet(),
+            onlineHostIds = emptySet(),
+            keepUpdatedAfter = Instant.parse("2026-12-10T00:00:00Z")
+        )
+        assertEquals(listOf("s-new"), filtered.map { it.id })
+    }
+
+    @Test
     fun archiveTombstoneExpiresWhileDeleteTombstoneIsPermanent() {
         val now = 10_000_000_000L
         val archive = TokenStore.parseRemovedSessionEntry("archive|${now - TokenStore.ARCHIVE_TOMBSTONE_TTL_MS - 1}|t-a")!!

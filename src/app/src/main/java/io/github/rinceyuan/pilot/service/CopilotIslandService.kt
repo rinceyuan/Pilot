@@ -523,8 +523,8 @@ class CopilotIslandService : Service() {
             runCatching { nm.cancel(ALERT_NOTIFICATION_ID) }
         }
 
-        private fun crossHostNotificationId(sessionId: String): Int =
-            CROSS_HOST_ALERT_BASE_ID + ((sessionId.hashCode() and 0x7FFF) % 1000)
+        // One fixed id with a per-session tag: hashing ids into slots let two sessions replace / cancel each other.
+        private fun crossHostNotificationTag(sessionId: String): String = "xhost:$sessionId"
 
         /**
          * Posts a system notification for a background / cross-host session that just finished
@@ -551,14 +551,15 @@ class CopilotIslandService : Service() {
                 CROSS_HOST_DONE_CHANNEL_ID
             }
 
-            val notifId = crossHostNotificationId(sessionId)
             val launchIntent = Intent(appCtx, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(EXTRA_TARGET_SESSION_ID, sessionId)
+                // Distinct data keeps each session's PendingIntent (and its extra) separate.
+                data = android.net.Uri.parse("pilot://session/" + android.net.Uri.encode(sessionId))
             }
             val pendingIntent = PendingIntent.getActivity(
                 appCtx,
-                notifId,
+                CROSS_HOST_ALERT_BASE_ID,
                 launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
@@ -588,14 +589,14 @@ class CopilotIslandService : Service() {
                 .setShowWhen(true)
 
             val nm = appCtx.getSystemService(NotificationManager::class.java)
-            runCatching { nm.notify(notifId, builder.build()) }
+            runCatching { nm.notify(crossHostNotificationTag(sessionId), CROSS_HOST_ALERT_BASE_ID, builder.build()) }
         }
 
         fun cancelCrossHostSessionAlert(context: Context, sessionId: String, force: Boolean = false) {
             val removed = activeCrossHostAlerts.remove(sessionId) != null
             if (!removed && !force) return
             val nm = context.applicationContext.getSystemService(NotificationManager::class.java)
-            runCatching { nm.cancel(crossHostNotificationId(sessionId)) }
+            runCatching { nm.cancel(crossHostNotificationTag(sessionId), CROSS_HOST_ALERT_BASE_ID) }
         }
 
         fun cancelAllCrossHostAlerts(context: Context) {
@@ -604,7 +605,7 @@ class CopilotIslandService : Service() {
             if (ids.isEmpty()) return
             val nm = context.applicationContext.getSystemService(NotificationManager::class.java)
             for (sid in ids) {
-                runCatching { nm.cancel(crossHostNotificationId(sid)) }
+                runCatching { nm.cancel(crossHostNotificationTag(sid), CROSS_HOST_ALERT_BASE_ID) }
             }
         }
 
