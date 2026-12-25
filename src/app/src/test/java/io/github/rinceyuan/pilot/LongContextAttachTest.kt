@@ -52,7 +52,7 @@ class LongContextAttachTest {
         val client = AhpSessionClient(http, CmcApiClient(http))
         val detected = mutableListOf<String>()
         val cleared = mutableListOf<String>()
-        client.onOversizedChatDetected = { detected.add(it) }
+        client.onOversizedChatDetected = { uri, _ -> detected.add(uri) }
         client.onOversizedChatCleared = { cleared.add(it) }
 
         val chatUri = "ahp-chat:/heavy-session"
@@ -79,7 +79,7 @@ class LongContextAttachTest {
         val http = OkHttpClient()
         val client = AhpSessionClient(http, CmcApiClient(http))
         val detected = mutableListOf<String>()
-        client.onOversizedChatDetected = { detected.add(it) }
+        client.onOversizedChatDetected = { uri, _ -> detected.add(uri) }
 
         val chatUri = "ahp-chat:/32mb-session"
         client.recordSlowSnapshotBypass(chatUri, definitiveRelayDrop = true)

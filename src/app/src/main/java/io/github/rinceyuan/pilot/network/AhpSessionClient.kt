@@ -388,7 +388,7 @@ class AhpSessionClient(
     internal val historyBackfillGen = AtomicLong(0L)
 
     @Volatile
-    var onOversizedChatDetected: ((String) -> Unit)? = null
+    var onOversizedChatDetected: ((chatUri: String, definitive: Boolean) -> Unit)? = null
 
     @Volatile
     var onOversizedChatCleared: ((String) -> Unit)? = null
@@ -399,14 +399,27 @@ class AhpSessionClient(
     @Volatile
     internal var snapshotDiskCache: io.github.rinceyuan.pilot.data.SessionSnapshotDiskCache? = null
 
-    fun seedOversizedChatUris(uris: Collection<String>) {
+    fun seedOversizedChatUris(uris: Collection<String>, definitive: Collection<String> = emptyList()) {
         uris.forEach { uri ->
             if (uri.isNotBlank()) oversizedChatUris.add(uri)
         }
+        definitive.forEach { uri ->
+            if (uri.isNotBlank()) {
+                oversizedChatUris.add(uri)
+                definitiveOversizedChatUris.add(uri)
+            }
+        }
     }
+
+    /**
+     * Subset of [oversizedChatUris] measured by a relay drop. Only these keep their mark when the cloud history is
+     * empty; chats promoted by slow subscribes alone must be able to fall back to chat/subscribe again.
+     */
+    internal val definitiveOversizedChatUris: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     fun clearOversizedChatUris() {
         oversizedChatUris.clear()
+        definitiveOversizedChatUris.clear()
         slowSnapshotChatUris.clear()
         historyUnavailableChatUris.clear()
         snapshotTimeoutCounts.clear()
@@ -427,25 +440,31 @@ class AhpSessionClient(
     internal fun shouldUseLightweightAttach(chatUri: String): Boolean =
         chatUri in oversizedChatUris || chatUri in slowSnapshotChatUris
 
-    internal fun recordSlowSnapshotBypass(chatUri: String, definitiveRelayDrop: Boolean) {
+    /**
+     * [definitiveRelayDrop] marks the chat oversized at once; [relayDropped] says the relay really dropped it
+     * (a multi-chunk download that succeeded is large, but a chat/subscribe still works for it).
+     */
+    internal fun recordSlowSnapshotBypass(chatUri: String, definitiveRelayDrop: Boolean, relayDropped: Boolean = definitiveRelayDrop) {
         if (chatUri.isBlank()) return
         slowSnapshotChatUris.add(chatUri)
         if (definitiveRelayDrop) {
             oversizedChatUris.add(chatUri)
-            onOversizedChatDetected?.invoke(chatUri)
+            if (relayDropped) definitiveOversizedChatUris.add(chatUri)
+            onOversizedChatDetected?.invoke(chatUri, relayDropped)
             return
         }
         val count = (snapshotTimeoutCounts[chatUri] ?: 0) + 1
         snapshotTimeoutCounts[chatUri] = count
         if (count >= REPEATED_TIMEOUT_PROMOTION_THRESHOLD) {
             oversizedChatUris.add(chatUri)
-            onOversizedChatDetected?.invoke(chatUri)
+            onOversizedChatDetected?.invoke(chatUri, false)
         }
     }
 
     internal fun clearSnapshotBypassMarks(chatUri: String) {
         slowSnapshotChatUris.remove(chatUri)
         snapshotTimeoutCounts.remove(chatUri)
+        definitiveOversizedChatUris.remove(chatUri)
         if (oversizedChatUris.remove(chatUri)) {
             onOversizedChatCleared?.invoke(chatUri)
         }

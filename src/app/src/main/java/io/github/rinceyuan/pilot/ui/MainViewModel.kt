@@ -472,11 +472,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        ahpClient.seedOversizedChatUris(tokenStore.getOversizedChatUris())
+        ahpClient.seedOversizedChatUris(tokenStore.getOversizedChatUris(), tokenStore.getDefinitiveOversizedChatUris())
         hydratedCloudLookupAtMs.putAll(tokenStore.getCloudLookupBackoff())
         ahpClient.configureParking(tokenStore.getParkedConnectionLimit(), tokenStore.getParkedConnectionMinutes())
-        ahpClient.onOversizedChatDetected = { chatUri ->
-            tokenStore.markOversizedChatUri(chatUri)
+        ahpClient.onOversizedChatDetected = { chatUri, definitive ->
+            tokenStore.markOversizedChatUri(chatUri, definitive)
         }
         ahpClient.onOversizedChatCleared = { chatUri ->
             tokenStore.unmarkOversizedChatUri(chatUri)
@@ -796,6 +796,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         // every attach retry at the shortest delay forever.
                         if (liveConnectedSinceMs == 0L) liveConnectedSinceMs = System.currentTimeMillis()
                         autoReconnectJob?.cancel()
+                        pendingNewSessionModel?.takeIf { it.sessionUri == live.sessionUri }?.let { pending ->
+                            pendingNewSessionModel = null
+                            pending.modelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+                                ?.let { ahpClient.selectModel(it) }
+                            pending.effort?.trim()?.takeIf { it.isNotEmpty() }?.let { ahpClient.selectReasoningEffort(it) }
+                            pending.tier?.trim()?.takeIf { it.isNotEmpty() }?.let { ahpClient.selectContextTier(it) }
+                        }
                         // Sync "seen" back to the host so the PC / other clients stop flagging it unread. Only while that
                         // chat is on screen: after going back to the list the socket stays subscribed to the last session,
                         // and marking its next finished turn read made the host's read bit wipe the phone's own unread badge.
@@ -913,7 +920,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             err.contains("passive") ||
             isSessionNotFoundRpcError(err) ||
             err.contains("未找到该活跃会话")
-        if (isNonRetryable || autoReconnectJob?.isActive == true || autoReconnectAttempts >= 8) {
+        if (isNonRetryable || autoReconnectJob?.isActive == true || autoReconnectAttempts >= AUTO_RECONNECT_MAX_ATTEMPTS) {
             Log.i(
                 CONN_LOG_TAG,
                 "auto-reconnect not scheduled (nonRetryable=$isNonRetryable, pending=${autoReconnectJob?.isActive == true}, " +
@@ -1691,7 +1698,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: SessionNotFoundOnHostException) {
                 Log.w(CONN_LOG_TAG, "openSession(${session.id}) session not found on host: ${e.message}", e)
                 autoReconnectJob?.cancel()
-                autoReconnectAttempts = 0
+                // Terminal: a fresh budget let the next state emission retry the same failing attach forever.
+                autoReconnectAttempts = AUTO_RECONNECT_MAX_ATTEMPTS
                 if (!session.taskId.isNullOrBlank()) {
                     try {
                         ahpClient.loadHistoricalSession(
@@ -1713,7 +1721,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: ChatSnapshotTooLargeException) {
                 Log.w(CONN_LOG_TAG, "openSession(${session.id}) chat snapshot too large: ${e.message}", e)
                 autoReconnectJob?.cancel()
-                autoReconnectAttempts = 0
+                autoReconnectAttempts = AUTO_RECONNECT_MAX_ATTEMPTS
                 if (!session.taskId.isNullOrBlank()) {
                     try {
                         ahpClient.loadHistoricalSession(
@@ -1837,6 +1845,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshDashboard()
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: io.github.rinceyuan.pilot.network.SessionCreatedAttachFailedException) {
+                // Stay on the new session in ERROR: auto-reconnect / the reconnect button attach it again.
+                val newId = e.sessionUri.removePrefix("ahp-session:/")
+                val newSession = SessionSummary(
+                    id = newId,
+                    name = "新远程会话",
+                    state = "in_progress",
+                    environmentId = host.id,
+                    ahpResourceUri = e.sessionUri,
+                    workingDirectory = TokenStore.normalizeDirectoryForStorage(workingDirectory)
+                )
+                // The model picked in the create dialog is normally applied after the first attach.
+                pendingNewSessionModel = PendingNewSessionModel(e.sessionUri, modelId, reasoningEffort, contextTier)
+                _uiState.update {
+                    it.copy(
+                        activeSessionSummary = newSession,
+                        toastMessage = "会话已在宿主机创建，但连接失败（${e.message}），正在重试连接"
+                    )
+                }
+                // Some failures leave the phase in CONNECTING, which the collector never retries.
+                ahpClient.failSessionTransition(e.message ?: "连接新会话失败")
+                autoReconnectAttempts = 0
+                maybeScheduleAutoReconnect(newSession, e.message)
+                refreshDashboard()
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -2127,6 +2159,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(attentionSessions = it.attentionSessions - session.id) }
         }
         if (!session.isLiveCapable) return
+        // An unlock / auto-reconnect attach may already be running while the phase still reads DISCONNECTED;
+        // restarting it here threw away its tunnel and handshake and roughly doubled the reconnect time.
+        if (attachJob?.isActive == true) return
 
         autoReconnectAttempts = 0
         val phase = liveState.value.phase
@@ -3475,6 +3510,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private var lastRejectionResyncAtMs = 0L
+    private class PendingNewSessionModel(val sessionUri: String, val modelId: String?, val effort: String?, val tier: String?)
+    @Volatile private var pendingNewSessionModel: PendingNewSessionModel? = null
     /** Input text the current `completions` were computed for. */
     private var completionsInput: String? = null
     private var changesetJob: Job? = null
@@ -3491,6 +3528,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile private var creatingRemoteSession = false
 
     companion object {
+        private const val AUTO_RECONNECT_MAX_ATTEMPTS = 8
         private const val SCREEN_OFF_SUSPEND_DELAY_MS = 15_000L
         private const val HOST_DISCOVERY_COOLDOWN_MS = 180_000L
         private const val HOST_DISCOVERY_STAGGER_MS = 700L

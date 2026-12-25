@@ -195,11 +195,26 @@ suspend fun AhpSessionClient.ensureConnected(
     subscribeRoot: Boolean = true
 ) = connectMutex.withLock {
     if (!forceReconnect && webSocket != null && connectedEnvId == env.id) return@withLock
+    // Decided before this call sets CONNECTING itself: only an outer attach that already showed CONNECTING
+    // still owns the phase. A chat in view that is not attached (e.g. Automations opened after a drop) must
+    // end DISCONNECTED so auto-reconnect re-attaches it, not spin in CONNECTING or claim CONNECTED.
+    val entryPhase = _state.value.phase
+    val outerAttachInProgress = entryPhase == ConnectionPhase.CONNECTING && !_state.value.sessionUri.isNullOrBlank()
+    val chatWasDown = entryPhase == ConnectionPhase.ERROR || entryPhase == ConnectionPhase.DISCONNECTED
+    // A session opened while this (prewarm) handshake ran sets CONNECTING itself; that attach owns the phase.
+    var setConnectingHere = false
+    fun finalPhase(s: LiveSessionState): ConnectionPhase = when {
+        keepConnectingPhase || outerAttachInProgress -> ConnectionPhase.CONNECTING
+        !setConnectingHere && s.phase == ConnectionPhase.CONNECTING && !s.sessionUri.isNullOrBlank() -> ConnectionPhase.CONNECTING
+        chatWasDown && !s.sessionUri.isNullOrBlank() && currentSessionUri == null -> ConnectionPhase.DISCONNECTED
+        else -> ConnectionPhase.CONNECTED
+    }
     if (!forceReconnect && restoreParkedConnection(env.id)) {
-        val stillAttaching = keepConnectingPhase
         _state.update {
-            val attaching = stillAttaching || (it.phase == ConnectionPhase.CONNECTING && !it.sessionUri.isNullOrBlank())
-            if (attaching) it else it.copy(phase = ConnectionPhase.CONNECTED, connectionProgress = ConnectionProgress(), errorMessage = null)
+            when (val phase = finalPhase(it)) {
+                ConnectionPhase.CONNECTING -> it
+                else -> it.copy(phase = phase, connectionProgress = ConnectionProgress(), errorMessage = null)
+            }
         }
         return@withLock
     }
@@ -210,6 +225,7 @@ suspend fun AhpSessionClient.ensureConnected(
     closeSocketInternal()
     lastSeenServerSeq.set(0L)
     if (!preserveProgressStep) {
+        setConnectingHere = true
         _state.update { prev ->
             val progress = if (prev.connectionProgress.steps.any { it.label == "申请加密隧道" }) {
                 prev.connectionProgress.activateStep(0)
@@ -299,10 +315,10 @@ suspend fun AhpSessionClient.ensureConnected(
             val nextHostMap = if (initActiveSessions != null) {
                 it.hostActiveSessionUris + (env.id to initActiveSessions)
             } else it.hostActiveSessionUris
-            val stillAttachingSession = keepConnectingPhase ||
-                (it.phase == ConnectionPhase.CONNECTING && !it.sessionUri.isNullOrBlank())
+            val phase = finalPhase(it)
+            val stillAttachingSession = phase == ConnectionPhase.CONNECTING
             it.copy(
-                phase = if (stillAttachingSession) ConnectionPhase.CONNECTING else ConnectionPhase.CONNECTED,
+                phase = phase,
                 availableModels = models.ifEmpty { it.availableModels },
                 defaultDirectory = defaultDir.ifBlank { it.defaultDirectory },
                 localClientId = conn.clientId,
@@ -699,8 +715,9 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         }
         lastSubscription = expectedSub
         _state.update { s ->
-            // An empty or failed history must not be merged in: that dropped every cached turn and left the chat empty.
-            val mergedTurns = if ((quickHistory == null || initialHistory.isEmpty()) && s.chatUri == chatUri && s.turns.isNotEmpty()) {
+            // A failed fetch keeps the cached turns. A genuinely empty history keeps the old behaviour: the stale
+            // pre-reconnect turns are dropped and the chat is flagged as live-only without history.
+            val mergedTurns = if ((quickHistory == null || historyFailed) && s.chatUri == chatUri && s.turns.isNotEmpty()) {
                 s.turns
             } else {
                 AhpParser.mergeDeltaBypassTurns(
@@ -1445,9 +1462,10 @@ suspend fun AhpSessionClient.attachToSession(
                 passiveWarning = passiveWarning,
                 historyTaskId = historyTaskId,
                 reuseExistingConnection = true,
-                // Transient history failures no longer clear the marks (historyFetchFailed); a genuinely empty or
-                // 404 answer still clears them so a chat promoted only by slow subscribes can recover.
-                isConfirmedOversized = false
+                // Transient history failures never clear the marks (historyFetchFailed). A genuinely empty or 404
+                // answer clears marks set by slow subscribes only, so those chats can recover, while a chat measured
+                // over the relay limit keeps its mark instead of retrying a subscribe that must fail.
+                isConfirmedOversized = chatUri in definitiveOversizedChatUris
             )
             if (bypassed) {
                 proactiveBypassChatUris += chatUri
@@ -1487,7 +1505,7 @@ suspend fun AhpSessionClient.attachToSession(
                 Log.i("AhpClient", "chat/subscribe for $chatUri returned $receivedChunks chunks; marking as oversized")
                 // A measured multi-MB transcript only grows; persist the mark at once so an app restart does not
                 // pay for another full download (only a successful small subscribe clears it again).
-                recordSlowSnapshotBypass(chatUri, definitiveRelayDrop = true)
+                recordSlowSnapshotBypass(chatUri, definitiveRelayDrop = true, relayDropped = false)
             } else {
                 // If a previously heavy/oversized session was compacted back to normal size, clear sticky marks
                 clearSnapshotBypassMarks(chatUri)
@@ -1539,6 +1557,8 @@ suspend fun AhpSessionClient.attachToSession(
                 throw t
             }
             Log.w("AhpClient", "Delta-replay bypass unavailable; falling back to cloud history")
+            // Measured over the relay limit: later attaches must take the lightweight path, not retry this subscribe.
+            recordSlowSnapshotBypass(chatUri, definitiveRelayDrop = true)
             throw ChatSnapshotTooLargeException(
                 "该会话实时快照超出宿主机 32MB 传输上限（${msg.ifBlank { "中继通道关闭" }}）"
             )
@@ -1573,6 +1593,11 @@ suspend fun AhpSessionClient.attachToSession(
             parsedMeta.compaction
         }
         val resolvedActivity = chatActivityLabel.ifBlank { parsedMeta.activityLabel }
+        // A session created moments ago may still be provisioning, or may already have failed (its
+        // session/creationFailed can precede this subscription, so only the snapshot carries it).
+        val lifecycle = (sessionState["lifecycle"] as? JsonPrimitive)?.contentOrNull?.lowercase()
+        val creationError = ((sessionState["creationError"] as? JsonObject)?.get("message") as? JsonPrimitive)?.contentOrNull
+        val creationFailed = creationError != null || lifecycle?.contains("fail") == true
         lastSubscription = Subscription(env.id, sessionUri, chatUri)
         _state.update { s ->
             val resolved = resolveModelSelectionFromTurns(
@@ -1613,7 +1638,7 @@ suspend fun AhpSessionClient.attachToSession(
                 changesets = mergedChangesets,
                 mcpServers = parsedMeta.mcpServers,
                 compaction = resolvedCompaction,
-                activityStatus = resolvedActivity,
+                activityStatus = resolvedActivity.ifBlank { if (lifecycle == "creating") SESSION_PREPARING_LABEL else "" },
                 backgroundWork = emptyList(),
                 backgroundTaskHintCount = parsedMeta.backgroundTaskHintCount,
                 autopilotObjective = null,
@@ -1622,7 +1647,7 @@ suspend fun AhpSessionClient.attachToSession(
                 projectionStoppedReason = parsedMeta.projectionStoppedReason,
                 modelCallFailure = parsedMeta.modelCallFailure,
                 activeClients = initialActiveClients,
-                errorMessage = passiveWarning
+                errorMessage = if (creationFailed) "宿主机创建会话失败：${creationError ?: "未知原因"}" else passiveWarning
             )
         }
         subscribeGate?.let { gate ->
@@ -1830,7 +1855,14 @@ suspend fun AhpSessionClient.createAndAttachSession(
         requestResourceAccess(grant)
         rpcCall("createSession", params)
     }
-    attachToSession(token, env, sessionUri, "新远程会话", preserveProgress = true)
+    try {
+        attachToSession(token, env, sessionUri, "新远程会话", preserveProgress = true)
+    } catch (ce: kotlinx.coroutines.CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        // The host session already exists; reporting a create failure made users create duplicates.
+        throw SessionCreatedAttachFailedException(sessionUri, t)
+    }
     val cleanModelId = modelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
     if (cleanModelId != null) {
         selectModel(cleanModelId)
@@ -2121,3 +2153,6 @@ suspend fun AhpSessionClient.prewarmHostConnection(token: String, env: Environme
     }
 }
 
+/** createSession succeeded but attaching to the new session failed; [sessionUri] is live on the host. */
+class SessionCreatedAttachFailedException(val sessionUri: String, cause: Throwable) :
+    IllegalStateException(cause.message ?: "连接新会话失败", cause)

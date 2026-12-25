@@ -225,25 +225,39 @@ class TokenStore internal constructor(
         return prefs.getStringSet(KEY_OVERSIZED_CHAT_URIS, emptySet())?.toSet().orEmpty()
     }
 
-    fun markOversizedChatUri(chatUri: String) {
+    /** Chats whose snapshot provably exceeds the relay limit (a measured relay drop), not just slow ones. */
+    fun getDefinitiveOversizedChatUris(): Set<String> =
+        prefs.getStringSet(KEY_DEFINITIVE_OVERSIZED_CHAT_URIS, emptySet())?.toSet().orEmpty()
+
+    fun markOversizedChatUri(chatUri: String, definitive: Boolean = false) {
         val clean = chatUri.trim()
         if (clean.isBlank()) return
         val next = LinkedHashSet<String>()
         next.add(clean)
         next.addAll(getOversizedChatUris())
         val capped = next.take(50).toSet()
-        prefs.edit { putStringSet(KEY_OVERSIZED_CHAT_URIS, capped) }
+        prefs.edit {
+            putStringSet(KEY_OVERSIZED_CHAT_URIS, capped)
+            if (definitive) {
+                val defNext = (listOf(clean) + getDefinitiveOversizedChatUris()).distinct().take(50).toSet()
+                putStringSet(KEY_DEFINITIVE_OVERSIZED_CHAT_URIS, defNext)
+            }
+        }
     }
 
     fun unmarkOversizedChatUri(chatUri: String) {
         val clean = chatUri.trim()
         if (clean.isBlank()) return
         val current = getOversizedChatUris()
-        if (clean !in current) return
+        val definitive = getDefinitiveOversizedChatUris()
+        if (clean !in current && clean !in definitive) return
         val next = current - clean
+        val defNext = definitive - clean
         prefs.edit {
             if (next.isEmpty()) remove(KEY_OVERSIZED_CHAT_URIS)
             else putStringSet(KEY_OVERSIZED_CHAT_URIS, next)
+            if (defNext.isEmpty()) remove(KEY_DEFINITIVE_OVERSIZED_CHAT_URIS)
+            else putStringSet(KEY_DEFINITIVE_OVERSIZED_CHAT_URIS, defNext)
         }
     }
 
@@ -314,6 +328,7 @@ class TokenStore internal constructor(
         prefs.edit {
             remove(KEY_DASHBOARD_SNAPSHOT)
             remove(KEY_OVERSIZED_CHAT_URIS)
+            remove(KEY_DEFINITIVE_OVERSIZED_CHAT_URIS)
             remove(KEY_CLOUD_LOOKUP_BACKOFF)
             remove("disposed_sessions")
         }
@@ -366,6 +381,7 @@ class TokenStore internal constructor(
         internal const val KEY_OAUTH_TOKEN_LEGACY = "oauth_token"
         internal const val KEY_DASHBOARD_SNAPSHOT = "dashboard_snapshot_v1"
         internal const val KEY_OVERSIZED_CHAT_URIS = "oversized_chat_uris_v1"
+        internal const val KEY_DEFINITIVE_OVERSIZED_CHAT_URIS = "oversized_chat_uris_definitive_v1"
         internal const val KEY_CLOUD_LOOKUP_BACKOFF = "cloud_lookup_backoff_v1"
         internal const val KEY_PARKED_CONNECTION_LIMIT = "parked_connection_limit_v1"
         internal const val KEY_PARKED_CONNECTION_MINUTES = "parked_connection_minutes_v1"
