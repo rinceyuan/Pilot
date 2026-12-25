@@ -59,18 +59,18 @@ fun AhpParser.parseChangesetDescriptors(arr: JsonArray?): List<ChangesetDescript
     if (arr == null) return emptyList()
     return arr.mapNotNull { el ->
         val obj = el as? JsonObject ?: return@mapNotNull null
-        val uri = obj["uriTemplate"]?.jsonPrimitive?.contentOrNull
-            ?: obj["uri"]?.jsonPrimitive?.contentOrNull
-            ?: obj["resource"]?.jsonPrimitive?.contentOrNull
+        val uri = obj["uriTemplate"]?.primOrNull?.contentOrNull
+            ?: obj["uri"]?.primOrNull?.contentOrNull
+            ?: obj["resource"]?.primOrNull?.contentOrNull
             ?: return@mapNotNull null
-        val label = obj["label"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
-            ?: obj["description"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+        val label = obj["label"]?.primOrNull?.contentOrNull?.ifBlank { null }
+            ?: obj["description"]?.primOrNull?.contentOrNull?.ifBlank { null }
             ?: "会话变更"
         ChangesetDescriptor(
             label = label,
             uriTemplate = uri,
-            description = obj["description"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-            changeKind = obj["changeKind"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            description = obj["description"]?.primOrNull?.contentOrNull.orEmpty(),
+            changeKind = obj["changeKind"]?.primOrNull?.contentOrNull.orEmpty()
         )
     }
 }
@@ -92,14 +92,14 @@ fun AhpParser.parseChangesetSnapshot(
     label: String,
     state: JsonObject
 ): ChangesetViewerState {
-    val status = state["status"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    val status = state["status"]?.primOrNull?.contentOrNull.orEmpty()
     val files = (state["files"] as? JsonArray)?.mapNotNull { el ->
         (el as? JsonObject)?.let(::parseChangesetFile)
     }.orEmpty()
     val ops = parseChangesetOperations(state["operations"] as? JsonArray)
     val errObj = state["error"] as? JsonObject
     val errMsg = if (status == "error") {
-        errObj?.get("message")?.jsonPrimitive?.contentOrNull?.ifBlank { "变更集计算失败" } ?: "变更集计算失败"
+        errObj?.get("message")?.primOrNull?.contentOrNull?.ifBlank { "变更集计算失败" } ?: "变更集计算失败"
     } else {
         null
     }
@@ -116,23 +116,23 @@ fun AhpParser.parseChangesetSnapshot(
 }
 
 fun AhpParser.parseChangesetFile(obj: JsonObject): ChangesetFileDiff? {
-    val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
+    val id = obj["id"]?.primOrNull?.contentOrNull ?: return null
     val edit = obj["edit"] as? JsonObject
     val beforeSide = edit?.get("before") as? JsonObject
     val afterSide = edit?.get("after") as? JsonObject
-    val rawUri = afterSide?.get("uri")?.jsonPrimitive?.contentOrNull
-        ?: beforeSide?.get("uri")?.jsonPrimitive?.contentOrNull
-        ?: obj["path"]?.jsonPrimitive?.contentOrNull
-        ?: obj["uri"]?.jsonPrimitive?.contentOrNull
+    val rawUri = afterSide?.get("uri")?.primOrNull?.contentOrNull
+        ?: beforeSide?.get("uri")?.primOrNull?.contentOrNull
+        ?: obj["path"]?.primOrNull?.contentOrNull
+        ?: obj["uri"]?.primOrNull?.contentOrNull
         ?: id
     val cleanPath = rawUri
         .removePrefix("file:///")
         .removePrefix("file://")
         .let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
     val diffObj = edit?.get("diff") as? JsonObject
-    val added = diffObj?.get("added")?.jsonPrimitive?.intOrNull ?: 0
-    val removed = diffObj?.get("removed")?.jsonPrimitive?.intOrNull ?: 0
-    val reviewed = obj["reviewed"]?.jsonPrimitive?.booleanOrNull ?: false
+    val added = diffObj?.get("added")?.primOrNull?.intOrNull ?: 0
+    val removed = diffObj?.get("removed")?.primOrNull?.intOrNull ?: 0
+    val reviewed = obj["reviewed"]?.primOrNull?.booleanOrNull ?: false
     return ChangesetFileDiff(
         id = id,
         path = cleanPath,
@@ -146,11 +146,11 @@ fun AhpParser.parseChangesetFile(obj: JsonObject): ChangesetFileDiff? {
 
 private fun parseChangesetContent(el: JsonElement?): ChangesetContent {
     if (el is JsonObject) {
-        val uri = el["uri"]?.jsonPrimitive?.contentOrNull
+        val uri = el["uri"]?.primOrNull?.contentOrNull
         if (!uri.isNullOrBlank()) {
-            return ChangesetContent.Reference(uri, el["nonce"]?.jsonPrimitive?.contentOrNull)
+            return ChangesetContent.Reference(uri, el["nonce"]?.primOrNull?.contentOrNull)
         }
-        val text = el["text"]?.jsonPrimitive?.contentOrNull ?: el["data"]?.jsonPrimitive?.contentOrNull
+        val text = el["text"]?.primOrNull?.contentOrNull ?: el["data"]?.primOrNull?.contentOrNull
         if (text != null) return ChangesetContent.Inline(text)
     }
     if (el is JsonPrimitive && el.isString) {
@@ -166,11 +166,11 @@ fun AhpParser.parseChangesetOperations(arr: JsonArray?): List<ChangesetOperation
     if (arr == null) return emptyList()
     return arr.mapNotNull { el ->
         val o = el as? JsonObject ?: return@mapNotNull null
-        val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-        val label = o["label"]?.jsonPrimitive?.contentOrNull?.ifBlank { id } ?: id
-        val desc = o["description"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val status = o["status"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val destructive = o["destructive"]?.jsonPrimitive?.booleanOrNull
+        val id = o["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+        val label = o["label"]?.primOrNull?.contentOrNull?.ifBlank { id } ?: id
+        val desc = o["description"]?.primOrNull?.contentOrNull.orEmpty()
+        val status = o["status"]?.primOrNull?.contentOrNull.orEmpty()
+        val destructive = o["destructive"]?.primOrNull?.booleanOrNull
             ?: (o["confirmation"] != null && o["confirmation"] !is JsonNull)
             || id.contains("revert", ignoreCase = true)
             || id.contains("discard", ignoreCase = true)
@@ -188,7 +188,7 @@ fun AhpParser.reduceChangesetAction(
     current: ChangesetViewerState,
     action: JsonObject
 ): ChangesetViewerState {
-    return when (action["type"]?.jsonPrimitive?.contentOrNull) {
+    return when (action["type"]?.primOrNull?.contentOrNull) {
         "changeset/contentChanged" -> {
             val prevById = current.files.associateBy { it.id }
             val files = (action["files"] as? JsonArray)?.mapNotNull { el ->
@@ -222,10 +222,10 @@ fun AhpParser.reduceChangesetAction(
         }
         "changeset/filesReviewChanged" -> {
             val ids = (action["files"] as? JsonArray)
-                ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                ?.mapNotNull { it.primOrNull?.contentOrNull }
                 ?.toSet()
                 .orEmpty()
-            val reviewed = action["reviewed"]?.jsonPrimitive?.booleanOrNull ?: return current
+            val reviewed = action["reviewed"]?.primOrNull?.booleanOrNull ?: return current
             if (ids.isEmpty()) return current
             current.copy(
                 files = current.files.map { f -> if (f.id in ids) f.copy(reviewed = reviewed) else f }
@@ -247,8 +247,8 @@ fun AhpParser.reduceChangesetAction(
             current.copy(isLoading = false, loaded = true, files = updated)
         }
         "changeset/fileRemoved" -> {
-            val fileId = action["fileId"]?.jsonPrimitive?.contentOrNull
-                ?: action["id"]?.jsonPrimitive?.contentOrNull
+            val fileId = action["fileId"]?.primOrNull?.contentOrNull
+                ?: action["id"]?.primOrNull?.contentOrNull
                 ?: return current
             current.copy(files = current.files.filterNot { it.id == fileId })
         }
@@ -257,20 +257,20 @@ fun AhpParser.reduceChangesetAction(
             current.copy(operations = ops)
         }
         "changeset/operationStatusChanged" -> {
-            val opId = action["operationId"]?.jsonPrimitive?.contentOrNull
-                ?: action["id"]?.jsonPrimitive?.contentOrNull
+            val opId = action["operationId"]?.primOrNull?.contentOrNull
+                ?: action["id"]?.primOrNull?.contentOrNull
                 ?: return current
-            val status = action["status"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val status = action["status"]?.primOrNull?.contentOrNull.orEmpty()
             val updated = current.operations.map { op ->
                 if (op.id == opId) op.copy(status = status) else op
             }
             current.copy(operations = updated)
         }
         "changeset/statusChanged" -> {
-            val status = action["status"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val status = action["status"]?.primOrNull?.contentOrNull.orEmpty()
             val errObj = action["error"] as? JsonObject
             val errMsg = if (status == "error") {
-                errObj?.get("message")?.jsonPrimitive?.contentOrNull?.ifBlank { "变更集计算失败" } ?: "变更集计算失败"
+                errObj?.get("message")?.primOrNull?.contentOrNull?.ifBlank { "变更集计算失败" } ?: "变更集计算失败"
             } else {
                 null
             }
@@ -403,20 +403,20 @@ fun AhpParser.parseListProjectsResult(result: JsonElement): List<RemoteProjectIn
     } ?: return emptyList()
     return arr.mapNotNull { el ->
         val o = el as? JsonObject ?: return@mapNotNull null
-        val rawPath = o["path"]?.jsonPrimitive?.contentOrNull
-            ?: o["directory"]?.jsonPrimitive?.contentOrNull
-            ?: o["uri"]?.jsonPrimitive?.contentOrNull
+        val rawPath = o["path"]?.primOrNull?.contentOrNull
+            ?: o["directory"]?.primOrNull?.contentOrNull
+            ?: o["uri"]?.primOrNull?.contentOrNull
             ?: return@mapNotNull null
         // The CLI stores Windows projects as extended-length paths (`\\?\C:\...`), which file URIs cannot carry.
         val cleanPath = rawPath.removePrefix("file:///").removePrefix("file://")
             .removePrefix("\\\\?\\").removePrefix("//?/")
-        val name = o["name"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+        val name = o["name"]?.primOrNull?.contentOrNull?.ifBlank { null }
             ?: cleanPath.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
-        val id = o["id"]?.jsonPrimitive?.contentOrNull ?: cleanPath
-        val defaultBranch = o["defaultBranch"]?.jsonPrimitive?.contentOrNull
-            ?: (o["git"] as? JsonObject)?.get("branch")?.jsonPrimitive?.contentOrNull
+        val id = o["id"]?.primOrNull?.contentOrNull ?: cleanPath
+        val defaultBranch = o["defaultBranch"]?.primOrNull?.contentOrNull
+            ?: (o["git"] as? JsonObject)?.get("branch")?.primOrNull?.contentOrNull
             ?: ""
-        val status = o["status"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val status = o["status"]?.primOrNull?.contentOrNull.orEmpty()
         RemoteProjectInfo(
             id = id,
             name = name,
@@ -431,8 +431,8 @@ fun AhpParser.parseResourceListResult(result: JsonObject): List<RemoteResourceEn
     val arr = (result["entries"] as? JsonArray) ?: return emptyList()
     return arr.mapNotNull { el ->
         val o = el as? JsonObject ?: return@mapNotNull null
-        val name = o["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-        val type = o["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val name = o["name"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val type = o["type"]?.primOrNull?.contentOrNull.orEmpty()
         RemoteResourceEntry(
             name = name,
             isDirectory = type.equals("directory", ignoreCase = true) || type.equals("dir", ignoreCase = true)
@@ -444,19 +444,19 @@ fun AhpParser.parseCompletionsResult(result: JsonObject): List<ChatCompletionIte
     val arr = (result["items"] as? JsonArray) ?: return emptyList()
     return arr.mapNotNull { el ->
         val o = el as? JsonObject ?: return@mapNotNull null
-        val insertText = o["insertText"]?.jsonPrimitive?.contentOrNull
-            ?: o["text"]?.jsonPrimitive?.contentOrNull
+        val insertText = o["insertText"]?.primOrNull?.contentOrNull
+            ?: o["text"]?.primOrNull?.contentOrNull
             ?: return@mapNotNull null
         val attachment = o["attachment"] as? JsonObject
-        val rawLabel = attachment?.get("label")?.jsonPrimitive?.contentOrNull
-            ?: o["label"]?.jsonPrimitive?.contentOrNull
+        val rawLabel = attachment?.get("label")?.primOrNull?.contentOrNull
+            ?: o["label"]?.primOrNull?.contentOrNull
             ?: insertText
-        val displayKind = attachment?.get("displayKind")?.jsonPrimitive?.contentOrNull
-            ?: o["kind"]?.jsonPrimitive?.contentOrNull
+        val displayKind = attachment?.get("displayKind")?.primOrNull?.contentOrNull
+            ?: o["kind"]?.primOrNull?.contentOrNull
             ?: ""
-        val rawDetail = o["detail"]?.jsonPrimitive?.contentOrNull
-            ?: o["description"]?.jsonPrimitive?.contentOrNull
-            ?: attachment?.get("description")?.jsonPrimitive?.contentOrNull
+        val rawDetail = o["detail"]?.primOrNull?.contentOrNull
+            ?: o["description"]?.primOrNull?.contentOrNull
+            ?: attachment?.get("description")?.primOrNull?.contentOrNull
             ?: ""
         val trimmedInsert = insertText.trim()
         // Copilot CLI slash completions often send the description as `label` and `/cmd ` as `insertText`
@@ -474,8 +474,8 @@ fun AhpParser.parseCompletionsResult(result: JsonObject): List<ChatCompletionIte
             label = label,
             detail = detail,
             displayKind = displayKind,
-            rangeStart = o["rangeStart"]?.jsonPrimitive?.intOrNull,
-            rangeEnd = o["rangeEnd"]?.jsonPrimitive?.intOrNull
+            rangeStart = o["rangeStart"]?.primOrNull?.intOrNull,
+            rangeEnd = o["rangeEnd"]?.primOrNull?.intOrNull
         )
     }
 }
@@ -484,9 +484,9 @@ fun AhpParser.parseActiveClients(arr: JsonArray?): List<ActiveClientInfo> {
     if (arr == null) return emptyList()
     return arr.mapNotNull { el ->
         val obj = el as? JsonObject ?: return@mapNotNull null
-        val id = obj["clientId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val id = obj["clientId"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
             ?: return@mapNotNull null
-        val displayName = obj["displayName"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val displayName = obj["displayName"]?.primOrNull?.contentOrNull.orEmpty()
         ActiveClientInfo(clientId = id, displayName = displayName)
     }
 }
@@ -497,10 +497,10 @@ fun AhpParser.parseActiveSessionUris(arr: JsonArray?): Set<String> {
     for (el in arr) {
         val uri = when (el) {
             is JsonPrimitive -> el.contentOrNull
-            is JsonObject -> el["resource"]?.jsonPrimitive?.contentOrNull
-                ?: el["sessionUri"]?.jsonPrimitive?.contentOrNull
-                ?: el["uri"]?.jsonPrimitive?.contentOrNull
-                ?: el["id"]?.jsonPrimitive?.contentOrNull?.let {
+            is JsonObject -> el["resource"]?.primOrNull?.contentOrNull
+                ?: el["sessionUri"]?.primOrNull?.contentOrNull
+                ?: el["uri"]?.primOrNull?.contentOrNull
+                ?: el["id"]?.primOrNull?.contentOrNull?.let {
                     if (it.startsWith("ahp-session:/")) it else "ahp-session:/$it"
                 }
             else -> null
@@ -512,12 +512,12 @@ fun AhpParser.parseActiveSessionUris(arr: JsonArray?): Set<String> {
 
 fun AhpParser.parseUsageInfo(usageObj: JsonObject?): SessionUsageInfo? {
     if (usageObj == null) return null
-    val cur = usageObj["currentTokens"]?.jsonPrimitive?.longOrNull ?: 0L
-    val lim = usageObj["tokenLimit"]?.jsonPrimitive?.longOrNull ?: 0L
+    val cur = usageObj["currentTokens"]?.primOrNull?.longOrNull ?: 0L
+    val lim = usageObj["tokenLimit"]?.primOrNull?.longOrNull ?: 0L
     if (lim <= 0L && cur <= 0L) return null
-    val sys = usageObj["systemTokens"]?.jsonPrimitive?.longOrNull
-    val tools = usageObj["toolDefinitionsTokens"]?.jsonPrimitive?.longOrNull
-    val conv = usageObj["conversationTokens"]?.jsonPrimitive?.longOrNull
+    val sys = usageObj["systemTokens"]?.primOrNull?.longOrNull
+    val tools = usageObj["toolDefinitionsTokens"]?.primOrNull?.longOrNull
+    val conv = usageObj["conversationTokens"]?.primOrNull?.longOrNull
     return SessionUsageInfo(
         currentTokens = cur,
         tokenLimit = lim,
@@ -529,9 +529,9 @@ fun AhpParser.parseUsageInfo(usageObj: JsonObject?): SessionUsageInfo? {
 
 fun AhpParser.parseAutoModeResolution(el: JsonElement?): AutoModeResolution? {
     val obj = el as? JsonObject ?: return null
-    val chosen = obj["chosenModel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+    val chosen = obj["chosenModel"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
         ?: return null
-    val reason = obj["selectionReason"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    val reason = obj["selectionReason"]?.primOrNull?.contentOrNull.orEmpty()
     return AutoModeResolution(chosenModel = chosen, selectionReason = reason)
 }
 
@@ -540,39 +540,39 @@ fun AhpParser.parseBackgroundTasksHintCount(el: JsonElement?): Int {
     return when (el) {
         is JsonPrimitive -> el.intOrNull ?: if (el.booleanOrNull == true) 1 else 0
         is JsonArray -> el.size
-        is JsonObject -> el["count"]?.jsonPrimitive?.intOrNull
-            ?: el["runningCount"]?.jsonPrimitive?.intOrNull
-            ?: el["activeCount"]?.jsonPrimitive?.intOrNull
+        is JsonObject -> el["count"]?.primOrNull?.intOrNull
+            ?: el["runningCount"]?.primOrNull?.intOrNull
+            ?: el["activeCount"]?.primOrNull?.intOrNull
             ?: (el["tasks"] as? JsonArray)?.size
-            ?: if (el["hasRunning"]?.jsonPrimitive?.booleanOrNull == true) 1 else 0
+            ?: if (el["hasRunning"]?.primOrNull?.booleanOrNull == true) 1 else 0
     }
 }
 
 fun AhpParser.parseBackgroundWorkItem(obj: JsonObject): BackgroundWorkItem? {
-    val id = obj["id"]?.jsonPrimitive?.contentOrNull
-        ?: obj["taskId"]?.jsonPrimitive?.contentOrNull
-        ?: obj["shellId"]?.jsonPrimitive?.contentOrNull
-        ?: obj["agentId"]?.jsonPrimitive?.contentOrNull
+    val id = obj["id"]?.primOrNull?.contentOrNull
+        ?: obj["taskId"]?.primOrNull?.contentOrNull
+        ?: obj["shellId"]?.primOrNull?.contentOrNull
+        ?: obj["agentId"]?.primOrNull?.contentOrNull
         ?: return null
-    val kind = obj["kind"]?.jsonPrimitive?.contentOrNull
-        ?: obj["type"]?.jsonPrimitive?.contentOrNull
+    val kind = obj["kind"]?.primOrNull?.contentOrNull
+        ?: obj["type"]?.primOrNull?.contentOrNull
         ?: "shell"
-    val label = obj["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
-        ?: obj["description"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
-        ?: obj["command"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
-        ?: obj["name"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+    val label = obj["title"]?.primOrNull?.contentOrNull?.ifBlank { null }
+        ?: obj["description"]?.primOrNull?.contentOrNull?.ifBlank { null }
+        ?: obj["command"]?.primOrNull?.contentOrNull?.ifBlank { null }
+        ?: obj["name"]?.primOrNull?.contentOrNull?.ifBlank { null }
         ?: id
-    val status = obj["status"]?.jsonPrimitive?.contentOrNull
-        ?: obj["state"]?.jsonPrimitive?.contentOrNull
+    val status = obj["status"]?.primOrNull?.contentOrNull
+        ?: obj["state"]?.primOrNull?.contentOrNull
         ?: "running"
-    val detail = obj["outputPreview"]?.jsonPrimitive?.contentOrNull
-        ?: obj["command"]?.jsonPrimitive?.contentOrNull
-        ?: obj["detail"]?.jsonPrimitive?.contentOrNull
+    val detail = obj["outputPreview"]?.primOrNull?.contentOrNull
+        ?: obj["command"]?.primOrNull?.contentOrNull
+        ?: obj["detail"]?.primOrNull?.contentOrNull
         ?: ""
-    val resourceUri = obj["resource"]?.jsonPrimitive?.contentOrNull
-        ?: obj["resourceUri"]?.jsonPrimitive?.contentOrNull
-        ?: obj["terminalUri"]?.jsonPrimitive?.contentOrNull
-        ?: obj["channel"]?.jsonPrimitive?.contentOrNull
+    val resourceUri = obj["resource"]?.primOrNull?.contentOrNull
+        ?: obj["resourceUri"]?.primOrNull?.contentOrNull
+        ?: obj["terminalUri"]?.primOrNull?.contentOrNull
+        ?: obj["channel"]?.primOrNull?.contentOrNull
     return BackgroundWorkItem(
         id = id,
         kind = kind,
@@ -593,17 +593,17 @@ fun AhpParser.parseBackgroundTasksResult(result: JsonObject): List<BackgroundWor
 
 fun AhpParser.parseAutopilotObjectiveResult(result: JsonObject): AutopilotObjectiveInfo? {
     val obj = (result["state"] as? JsonObject) ?: (result["objectiveState"] as? JsonObject) ?: result
-    val objective = obj["objective"]?.jsonPrimitive?.contentOrNull
-        ?: obj["goal"]?.jsonPrimitive?.contentOrNull
-        ?: obj["title"]?.jsonPrimitive?.contentOrNull
-        ?: obj["summary"]?.jsonPrimitive?.contentOrNull
+    val objective = obj["objective"]?.primOrNull?.contentOrNull
+        ?: obj["goal"]?.primOrNull?.contentOrNull
+        ?: obj["title"]?.primOrNull?.contentOrNull
+        ?: obj["summary"]?.primOrNull?.contentOrNull
         ?: ""
-    val status = obj["status"]?.jsonPrimitive?.contentOrNull
-        ?: obj["phase"]?.jsonPrimitive?.contentOrNull
+    val status = obj["status"]?.primOrNull?.contentOrNull
+        ?: obj["phase"]?.primOrNull?.contentOrNull
         ?: ""
-    val step = obj["currentStep"]?.jsonPrimitive?.contentOrNull
-        ?: obj["nextStep"]?.jsonPrimitive?.contentOrNull
-        ?: obj["detail"]?.jsonPrimitive?.contentOrNull
+    val step = obj["currentStep"]?.primOrNull?.contentOrNull
+        ?: obj["nextStep"]?.primOrNull?.contentOrNull
+        ?: obj["detail"]?.primOrNull?.contentOrNull
         ?: ""
     if (objective.isBlank() && status.isBlank() && step.isBlank()) return null
     return AutopilotObjectiveInfo(objective = objective, status = status, stepSummary = step)
@@ -611,19 +611,19 @@ fun AhpParser.parseAutopilotObjectiveResult(result: JsonObject): AutopilotObject
 
 fun AhpParser.parseInputNeededAlert(obj: JsonObject?): SessionInputNeededAlert? {
     if (obj == null) return null
-    val id = obj["id"]?.jsonPrimitive?.contentOrNull
-        ?: obj["requestId"]?.jsonPrimitive?.contentOrNull
-        ?: obj["toolCallId"]?.jsonPrimitive?.contentOrNull
+    val id = obj["id"]?.primOrNull?.contentOrNull
+        ?: obj["requestId"]?.primOrNull?.contentOrNull
+        ?: obj["toolCallId"]?.primOrNull?.contentOrNull
         ?: return null
-    val kind = obj["kind"]?.jsonPrimitive?.contentOrNull
-        ?: obj["type"]?.jsonPrimitive?.contentOrNull
+    val kind = obj["kind"]?.primOrNull?.contentOrNull
+        ?: obj["type"]?.primOrNull?.contentOrNull
         ?: ""
-    val title = obj["title"]?.jsonPrimitive?.contentOrNull
-        ?: obj["confirmationTitle"]?.jsonPrimitive?.contentOrNull
-        ?: obj["toolName"]?.jsonPrimitive?.contentOrNull
+    val title = obj["title"]?.primOrNull?.contentOrNull
+        ?: obj["confirmationTitle"]?.primOrNull?.contentOrNull
+        ?: obj["toolName"]?.primOrNull?.contentOrNull
         ?: ""
-    val message = obj["message"]?.jsonPrimitive?.contentOrNull
-        ?: obj["description"]?.jsonPrimitive?.contentOrNull
+    val message = obj["message"]?.primOrNull?.contentOrNull
+        ?: obj["description"]?.primOrNull?.contentOrNull
         ?: ""
     return SessionInputNeededAlert(id = id, kind = kind, title = title, message = message)
 }
@@ -635,11 +635,11 @@ fun AhpParser.parseInputNeededList(arr: JsonArray?): List<SessionInputNeededAler
 
 fun AhpParser.parseAutoTierSwitchFailure(el: JsonElement?): AutoTierFailureNotice? {
     val obj = el as? JsonObject ?: return null
-    val requested = obj["requestedAutoTier"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+    val requested = obj["requestedAutoTier"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
         ?: return null
-    val effective = obj["effectiveAutoTier"]?.jsonPrimitive?.contentOrNull.orEmpty()
-    val reason = obj["reason"]?.jsonPrimitive?.contentOrNull.orEmpty()
-    val eventId = obj["eventId"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    val effective = obj["effectiveAutoTier"]?.primOrNull?.contentOrNull.orEmpty()
+    val reason = obj["reason"]?.primOrNull?.contentOrNull.orEmpty()
+    val eventId = obj["eventId"]?.primOrNull?.contentOrNull.orEmpty()
     return AutoTierFailureNotice(
         requestedTier = requested,
         effectiveTier = effective,
@@ -656,14 +656,14 @@ fun AhpParser.parseCheckpoints(el: JsonElement?): List<CheckpointSummary> {
     } ?: return emptyList()
     return arr.mapNotNull { itemEl ->
         val obj = itemEl as? JsonObject ?: return@mapNotNull null
-        val num = obj["checkpointNumber"]?.jsonPrimitive?.intOrNull
-            ?: obj["number"]?.jsonPrimitive?.intOrNull
+        val num = obj["checkpointNumber"]?.primOrNull?.intOrNull
+            ?: obj["number"]?.primOrNull?.intOrNull
             ?: return@mapNotNull null
-        val title = obj["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+        val title = obj["title"]?.primOrNull?.contentOrNull?.ifBlank { null }
             ?: "检查点 #$num"
-        val filename = obj["filename"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val tokensRemoved = obj["tokensRemoved"]?.jsonPrimitive?.longOrNull ?: 0L
-        val messagesRemoved = obj["messagesRemoved"]?.jsonPrimitive?.intOrNull ?: 0
+        val filename = obj["filename"]?.primOrNull?.contentOrNull.orEmpty()
+        val tokensRemoved = obj["tokensRemoved"]?.primOrNull?.longOrNull ?: 0L
+        val messagesRemoved = obj["messagesRemoved"]?.primOrNull?.intOrNull ?: 0
         CheckpointSummary(
             number = num,
             title = title,
@@ -678,14 +678,14 @@ fun AhpParser.parseGitHubReferences(el: JsonElement?): List<GitHubReferenceItem>
     val arr = el as? JsonArray ?: return emptyList()
     return arr.mapNotNull { itemEl ->
         val obj = itemEl as? JsonObject ?: return@mapNotNull null
-        val url = obj["url"]?.jsonPrimitive?.contentOrNull?.takeIf {
+        val url = obj["url"]?.primOrNull?.contentOrNull?.takeIf {
             it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
         } ?: return@mapNotNull null
-        val type = obj["referenceType"]?.jsonPrimitive?.contentOrNull
+        val type = obj["referenceType"]?.primOrNull?.contentOrNull
             ?: if (url.contains("/pull/")) "pr" else "issue"
-        val repo = obj["repository"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val num = obj["number"]?.jsonPrimitive?.longOrNull
-        val title = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val repo = obj["repository"]?.primOrNull?.contentOrNull.orEmpty()
+        val num = obj["number"]?.primOrNull?.longOrNull
+        val title = obj["title"]?.primOrNull?.contentOrNull.orEmpty()
         GitHubReferenceItem(
             referenceType = type,
             repository = repo,
@@ -700,20 +700,20 @@ fun AhpParser.parseReadPendingMessagesResult(result: JsonObject): List<PendingCh
     val out = mutableListOf<PendingChatMessage>()
     val steeringSingle = result["steeringMessage"] as? JsonObject
     if (steeringSingle != null) {
-        val id = steeringSingle["id"]?.jsonPrimitive?.contentOrNull ?: "steering-0"
-        val text = steeringSingle["displayText"]?.jsonPrimitive?.contentOrNull
-            ?: steeringSingle["text"]?.jsonPrimitive?.contentOrNull
-            ?: (steeringSingle["message"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+        val id = steeringSingle["id"]?.primOrNull?.contentOrNull ?: "steering-0"
+        val text = steeringSingle["displayText"]?.primOrNull?.contentOrNull
+            ?: steeringSingle["text"]?.primOrNull?.contentOrNull
+            ?: (steeringSingle["message"] as? JsonObject)?.get("text")?.primOrNull?.contentOrNull
             ?: ""
         if (text.isNotBlank()) out.add(PendingChatMessage(id = id, kind = "steering", text = text))
     }
     val steeringArr = result["steeringMessages"] as? JsonArray
     steeringArr?.forEachIndexed { idx, el ->
         val obj = el as? JsonObject ?: return@forEachIndexed
-        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: "steering-$idx"
-        val text = obj["displayText"]?.jsonPrimitive?.contentOrNull
-            ?: obj["text"]?.jsonPrimitive?.contentOrNull
-            ?: (obj["message"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+        val id = obj["id"]?.primOrNull?.contentOrNull ?: "steering-$idx"
+        val text = obj["displayText"]?.primOrNull?.contentOrNull
+            ?: obj["text"]?.primOrNull?.contentOrNull
+            ?: (obj["message"] as? JsonObject)?.get("text")?.primOrNull?.contentOrNull
             ?: ""
         if (text.isNotBlank() && out.none { it.id == id }) {
             out.add(PendingChatMessage(id = id, kind = "steering", text = text))
@@ -722,11 +722,11 @@ fun AhpParser.parseReadPendingMessagesResult(result: JsonObject): List<PendingCh
     val itemsArr = (result["items"] as? JsonArray) ?: (result["queuedMessages"] as? JsonArray)
     itemsArr?.forEachIndexed { idx, el ->
         val obj = el as? JsonObject ?: return@forEachIndexed
-        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: "queued-$idx"
-        val kind = obj["kind"]?.jsonPrimitive?.contentOrNull ?: "queued"
-        val text = obj["displayText"]?.jsonPrimitive?.contentOrNull
-            ?: obj["text"]?.jsonPrimitive?.contentOrNull
-            ?: (obj["message"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+        val id = obj["id"]?.primOrNull?.contentOrNull ?: "queued-$idx"
+        val kind = obj["kind"]?.primOrNull?.contentOrNull ?: "queued"
+        val text = obj["displayText"]?.primOrNull?.contentOrNull
+            ?: obj["text"]?.primOrNull?.contentOrNull
+            ?: (obj["message"] as? JsonObject)?.get("text")?.primOrNull?.contentOrNull
             ?: ""
         if (text.isNotBlank() && out.none { it.id == id }) {
             out.add(PendingChatMessage(id = id, kind = kind, text = text))
@@ -740,7 +740,7 @@ fun AhpParser.parseChatDraftText(action: JsonObject): String? {
     if (draftEl is JsonNull) return ""
     return when (draftEl) {
         is JsonPrimitive -> draftEl.contentOrNull.orEmpty()
-        is JsonObject -> draftEl["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        is JsonObject -> draftEl["text"]?.primOrNull?.contentOrNull.orEmpty()
         else -> ""
     }
 }

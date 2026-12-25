@@ -77,6 +77,11 @@ android {
         buildConfig = true
     }
 
+    // Lets JVM tests drive code paths that log via android.util.Log (stubs return defaults).
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"

@@ -57,7 +57,7 @@ fun AhpParser.reducePendingMessages(
     current: List<PendingChatMessage>,
     action: JsonObject
 ): List<PendingChatMessage> {
-    return when (action["type"]?.jsonPrimitive?.contentOrNull) {
+    return when (action["type"]?.primOrNull?.contentOrNull) {
         "chat/pendingMessageSet" -> {
             val pm = parseSinglePendingMessage(action) ?: return current
             if (pm.kind == "steering") {
@@ -74,7 +74,7 @@ fun AhpParser.reducePendingMessages(
             }
         }
         "chat/pendingMessageRemoved" -> {
-            val id = action["id"]?.jsonPrimitive?.contentOrNull ?: return current
+            val id = action["id"]?.primOrNull?.contentOrNull ?: return current
             current.filterNot { it.id == id }
         }
         "chat/queuedMessagesReordered" -> {
@@ -89,9 +89,9 @@ fun AhpParser.reducePendingMessages(
             steering + reordered + remaining
         }
         "chat/turnStarted" -> {
-            val turnId = action["turnId"]?.jsonPrimitive?.contentOrNull
-            val queuedId = action["queuedMessageId"]?.jsonPrimitive?.contentOrNull
-            val steeringId = action["steeringMessageId"]?.jsonPrimitive?.contentOrNull
+            val turnId = action["turnId"]?.primOrNull?.contentOrNull
+            val queuedId = action["queuedMessageId"]?.primOrNull?.contentOrNull
+            val steeringId = action["steeringMessageId"]?.primOrNull?.contentOrNull
             if (turnId == null && queuedId == null && steeringId == null) return current
             current.filterNot { it.id == turnId || it.id == queuedId || it.id == steeringId }
         }
@@ -103,38 +103,38 @@ fun AhpParser.rollbackRejectedPendingMessage(
     current: List<PendingChatMessage>,
     action: JsonObject
 ): List<PendingChatMessage> {
-    if (action["type"]?.jsonPrimitive?.contentOrNull != "chat/pendingMessageSet") return current
-    val id = action["id"]?.jsonPrimitive?.contentOrNull ?: return current
+    if (action["type"]?.primOrNull?.contentOrNull != "chat/pendingMessageSet") return current
+    val id = action["id"]?.primOrNull?.contentOrNull ?: return current
     return current.filterNot { it.id == id }
 }
 
 
 fun AhpParser.reduceActionsBatch(turns: List<ChatTurn>, actions: List<JsonObject>): List<ChatTurn> {
     if (actions.isEmpty()) return turns
-    if (actions.size == 1) return reduceAction(turns, actions[0])
+    if (actions.size == 1) return reduceActionSafely(turns, actions[0])
 
     val coalesced = ArrayList<JsonObject>(actions.size)
     var i = 0
     while (i < actions.size) {
         val cur = actions[i]
-        val curType = cur["type"]?.jsonPrimitive?.contentOrNull
+        val curType = cur["type"]?.primOrNull?.contentOrNull
         if (curType == "chat/delta") {
-            val turnId = cur["turnId"]?.jsonPrimitive?.contentOrNull
-            val partId = cur["partId"]?.jsonPrimitive?.contentOrNull
-            val firstChunk = cur["content"]?.jsonPrimitive?.contentOrNull
-                ?: cur["delta"]?.jsonPrimitive?.contentOrNull
-                ?: cur["text"]?.jsonPrimitive?.contentOrNull
+            val turnId = cur["turnId"]?.primOrNull?.contentOrNull
+            val partId = cur["partId"]?.primOrNull?.contentOrNull
+            val firstChunk = cur["content"]?.primOrNull?.contentOrNull
+                ?: cur["delta"]?.primOrNull?.contentOrNull
+                ?: cur["text"]?.primOrNull?.contentOrNull
             if (firstChunk != null) {
                 val sb = StringBuilder(firstChunk)
                 var j = i + 1
                 while (j < actions.size) {
                     val next = actions[j]
-                    if (next["type"]?.jsonPrimitive?.contentOrNull != "chat/delta") break
-                    if (next["turnId"]?.jsonPrimitive?.contentOrNull != turnId) break
-                    if (next["partId"]?.jsonPrimitive?.contentOrNull != partId) break
-                    val nextChunk = next["content"]?.jsonPrimitive?.contentOrNull
-                        ?: next["delta"]?.jsonPrimitive?.contentOrNull
-                        ?: next["text"]?.jsonPrimitive?.contentOrNull
+                    if (next["type"]?.primOrNull?.contentOrNull != "chat/delta") break
+                    if (next["turnId"]?.primOrNull?.contentOrNull != turnId) break
+                    if (next["partId"]?.primOrNull?.contentOrNull != partId) break
+                    val nextChunk = next["content"]?.primOrNull?.contentOrNull
+                        ?: next["delta"]?.primOrNull?.contentOrNull
+                        ?: next["text"]?.primOrNull?.contentOrNull
                         ?: break
                     sb.append(nextChunk)
                     j++
@@ -160,13 +160,19 @@ fun AhpParser.reduceActionsBatch(turns: List<ChatTurn>, actions: List<JsonObject
     var current = turns
     for (act in coalesced) {
         // One malformed action must not discard the rest of the batch (their serverSeq is already recorded).
-        current = runCatching { reduceAction(current, act) }.getOrElse { err ->
-            android.util.Log.w("AhpReducer", "skipping ${act["type"]} that failed to apply: ${err.message}")
-            current
-        }
+        current = reduceActionSafely(current, act)
     }
     return current
 }
+
+private fun AhpParser.reduceActionSafely(turns: List<ChatTurn>, action: JsonObject): List<ChatTurn> =
+    runCatching { reduceAction(turns, action) }.getOrElse { err ->
+        android.util.Log.w("AhpReducer", "skipping ${action["type"]} that failed to apply: ${err.message}")
+        turns
+    }
+
+/** Like `jsonPrimitive`, but null instead of throwing when a host field has an unexpected (object/array) shape. */
+internal val JsonElement.primOrNull: JsonPrimitive? get() = this as? JsonPrimitive
 
 /** Protocol `StringOrMarkdown` (`string | {markdown}`); never throws on an unexpected object shape. */
 internal fun JsonElement?.textOrMarkdown(): String? = when (this) {
@@ -181,23 +187,23 @@ internal fun JsonElement?.textOrMarkdown(): String? = when (this) {
  * Pure state reducer applying live AHP `action` notifications onto the turn list.
  */
 fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<ChatTurn> {
-    val type = action["type"]?.jsonPrimitive?.contentOrNull ?: return turns
-    val turnId = action["turnId"]?.jsonPrimitive?.contentOrNull
+    val type = action["type"]?.primOrNull?.contentOrNull ?: return turns
+    val turnId = action["turnId"]?.primOrNull?.contentOrNull
 
     return when (type) {
         "chat/turnStarted" -> {
             val id = turnId ?: return turns
-            val startedAt = action["startedAt"]?.jsonPrimitive?.contentOrNull
+            val startedAt = action["startedAt"]?.primOrNull?.contentOrNull
             val msgObj = action["message"] as? JsonObject
-            val text = msgObj?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val text = msgObj?.get("text")?.primOrNull?.contentOrNull.orEmpty()
             val modelObj = msgObj?.get("model") as? JsonObject
-            val modelId = modelObj?.get("id")?.jsonPrimitive?.contentOrNull
+            val modelId = modelObj?.get("id")?.primOrNull?.contentOrNull
             val modelCfg = modelObj?.get("config") as? JsonObject
-            val modelReasoningEffort = modelCfg?.get("reasoningEffort")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-            val modelContextTier = modelCfg?.get("contextTier")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-            val modelProviderId = modelCfg?.get("providerId")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val modelReasoningEffort = modelCfg?.get("reasoningEffort")?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+            val modelContextTier = modelCfg?.get("contextTier")?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+            val modelProviderId = modelCfg?.get("providerId")?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
             val isInternal = (msgObj?.get("_meta") as? JsonObject)
-                ?.get("copilot.visibility")?.jsonPrimitive?.contentOrNull
+                ?.get("copilot.visibility")?.primOrNull?.contentOrNull
                 .equals("internal", ignoreCase = true)
             val attachmentLabels = extractAttachmentLabels(msgObj?.get("attachments") as? JsonArray)
             // A chat has at most one running turn: one still marked active here missed its end action.
@@ -249,10 +255,10 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
 
         "chat/delta" -> {
             val id = turnId ?: turns.lastOrNull()?.id ?: return turns
-            val partId = action["partId"]?.jsonPrimitive?.contentOrNull
-            val chunk = action["content"]?.jsonPrimitive?.contentOrNull
-                ?: action["delta"]?.jsonPrimitive?.contentOrNull
-                ?: action["text"]?.jsonPrimitive?.contentOrNull
+            val partId = action["partId"]?.primOrNull?.contentOrNull
+            val chunk = action["content"]?.primOrNull?.contentOrNull
+                ?: action["delta"]?.primOrNull?.contentOrNull
+                ?: action["text"]?.primOrNull?.contentOrNull
                 ?: return turns
 
             updateTurn(turns, id) { turn ->
@@ -282,10 +288,10 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
         "chat/toolCallStart", "chat/toolCallReady", "chat/toolCallResultReady", "chat/toolCallComplete", "chat/toolCallContentChanged" -> {
             val id = turnId ?: turns.lastOrNull()?.id ?: return turns
             val tcObj = (action["toolCall"] as? JsonObject) ?: action
-            val callId = tcObj["toolCallId"]?.jsonPrimitive?.contentOrNull
-                ?: action["toolCallId"]?.jsonPrimitive?.contentOrNull
+            val callId = tcObj["toolCallId"]?.primOrNull?.contentOrNull
+                ?: action["toolCallId"]?.primOrNull?.contentOrNull
                 ?: return turns
-            val toolName = tcObj["toolName"]?.jsonPrimitive?.contentOrNull
+            val toolName = tcObj["toolName"]?.primOrNull?.contentOrNull
             val displayName = tcObj["displayName"].textOrMarkdown()
                 ?: tcObj["invocationMessage"].textOrMarkdown()
             val intention = tcObj["intention"].textOrMarkdown()
@@ -300,8 +306,8 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
             val resultError = resultObj?.get("error")?.let { (it as? JsonObject)?.get("message") ?: it }.textOrMarkdown()
             val requiresResultConfirmation =
                 (action["requiresResultConfirmation"] as? JsonPrimitive)?.booleanOrNull == true
-            val statusStr = tcObj["status"]?.jsonPrimitive?.contentOrNull
-                ?: action["status"]?.jsonPrimitive?.contentOrNull
+            val statusStr = tcObj["status"]?.primOrNull?.contentOrNull
+                ?: action["status"]?.primOrNull?.contentOrNull
                 ?: ""
             val confirmationTitle = tcObj["confirmationTitle"].textOrMarkdown()
                 ?: action["confirmationTitle"].textOrMarkdown()
@@ -404,9 +410,9 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
 
         "chat/toolCallConfirmed" -> {
             val id = turnId ?: turns.lastOrNull()?.id ?: return turns
-            val callId = action["toolCallId"]?.jsonPrimitive?.contentOrNull ?: return turns
-            val approved = action["approved"]?.jsonPrimitive?.booleanOrNull ?: true
-            val editedInput = action["editedToolInput"]?.jsonPrimitive?.contentOrNull
+            val callId = action["toolCallId"]?.primOrNull?.contentOrNull ?: return turns
+            val approved = action["approved"]?.primOrNull?.booleanOrNull ?: true
+            val editedInput = action["editedToolInput"]?.primOrNull?.contentOrNull
             val nextStatus = if (approved) ToolCallStatus.RUNNING else ToolCallStatus.CANCELLED
             updateTurn(turns, id, createIfMissing = false) { turn ->
                 val parts = turn.parts.map { part ->
@@ -424,8 +430,8 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
 
         "chat/toolCallResultConfirmed" -> {
             val id = turnId ?: turns.lastOrNull()?.id ?: return turns
-            val callId = action["toolCallId"]?.jsonPrimitive?.contentOrNull ?: return turns
-            val approved = action["approved"]?.jsonPrimitive?.booleanOrNull ?: true
+            val callId = action["toolCallId"]?.primOrNull?.contentOrNull ?: return turns
+            val approved = action["approved"]?.primOrNull?.booleanOrNull ?: true
             val nextStatus = if (approved) ToolCallStatus.COMPLETED else ToolCallStatus.CANCELLED
             updateTurn(turns, id, createIfMissing = false) { turn ->
                 val parts = turn.parts.map { part ->
@@ -439,12 +445,12 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
 
         "chat/toolCallAuthRequired" -> {
             val id = turnId ?: turns.lastOrNull()?.id ?: return turns
-            val callId = action["toolCallId"]?.jsonPrimitive?.contentOrNull ?: return turns
+            val callId = action["toolCallId"]?.primOrNull?.contentOrNull ?: return turns
             val authObj = action["auth"] as? JsonObject
-            val authDesc = authObj?.get("description")?.jsonPrimitive?.contentOrNull
-                ?: authObj?.get("reason")?.jsonPrimitive?.contentOrNull
-                ?: action["description"]?.jsonPrimitive?.contentOrNull
-                ?: action["reason"]?.jsonPrimitive?.contentOrNull
+            val authDesc = authObj?.get("description")?.primOrNull?.contentOrNull
+                ?: authObj?.get("reason")?.primOrNull?.contentOrNull
+                ?: action["description"]?.primOrNull?.contentOrNull
+                ?: action["reason"]?.primOrNull?.contentOrNull
                 ?: "需要完成授权认证"
             updateTurn(turns, id) { turn ->
                 val parts = turn.parts.map { part ->
@@ -461,7 +467,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
 
         "chat/toolCallAuthResolved" -> {
             val id = turnId ?: turns.lastOrNull()?.id ?: return turns
-            val callId = action["toolCallId"]?.jsonPrimitive?.contentOrNull ?: return turns
+            val callId = action["toolCallId"]?.primOrNull?.contentOrNull ?: return turns
             updateTurn(turns, id, createIfMissing = false) { turn ->
                 val parts = turn.parts.map { part ->
                     if (part is ChatPart.ToolCall && part.id == callId) {
@@ -491,8 +497,8 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
         }
 
         "chat/inputAnswerChanged" -> {
-            val reqId = action["requestId"]?.jsonPrimitive?.contentOrNull ?: return turns
-            val questionId = action["questionId"]?.jsonPrimitive?.contentOrNull ?: return turns
+            val reqId = action["requestId"]?.primOrNull?.contentOrNull ?: return turns
+            val questionId = action["questionId"]?.primOrNull?.contentOrNull ?: return turns
             val formatted = formatSingleInputAnswer(action["answer"])
             turns.map { turn ->
                 if (turn.parts.none { it is ChatPart.InputRequest && it.id == reqId }) {
@@ -525,8 +531,8 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
         }
 
         "chat/inputCompleted" -> {
-            val reqId = action["requestId"]?.jsonPrimitive?.contentOrNull ?: return turns
-            val response = action["response"]?.jsonPrimitive?.contentOrNull ?: "accept"
+            val reqId = action["requestId"]?.primOrNull?.contentOrNull ?: return turns
+            val response = action["response"]?.primOrNull?.contentOrNull ?: "accept"
             val summary = formatInputAnswersSummary(action["answers"] as? JsonObject)
             turns.map { turn ->
                 if (turn.parts.none { it is ChatPart.InputRequest && it.id == reqId }) {
@@ -550,12 +556,12 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
 
         "chat/reasoning" -> {
             val id = turnId ?: turns.lastOrNull()?.id ?: return turns
-            val partId = action["partId"]?.jsonPrimitive?.contentOrNull
-                ?: (action["part"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull
-            val chunk = action["content"]?.jsonPrimitive?.contentOrNull
-                ?: action["delta"]?.jsonPrimitive?.contentOrNull
-                ?: action["text"]?.jsonPrimitive?.contentOrNull
-                ?: (action["part"] as? JsonObject)?.get("content")?.jsonPrimitive?.contentOrNull
+            val partId = action["partId"]?.primOrNull?.contentOrNull
+                ?: (action["part"] as? JsonObject)?.get("id")?.primOrNull?.contentOrNull
+            val chunk = action["content"]?.primOrNull?.contentOrNull
+                ?: action["delta"]?.primOrNull?.contentOrNull
+                ?: action["text"]?.primOrNull?.contentOrNull
+                ?: (action["part"] as? JsonObject)?.get("content")?.primOrNull?.contentOrNull
                 ?: return turns
 
             updateTurn(turns, id) { turn ->
@@ -577,16 +583,16 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
 
         "chat/toolCallDelta" -> {
             val id = turnId ?: turns.lastOrNull()?.id ?: return turns
-            val callId = action["toolCallId"]?.jsonPrimitive?.contentOrNull
-                ?: (action["toolCall"] as? JsonObject)?.get("toolCallId")?.jsonPrimitive?.contentOrNull
+            val callId = action["toolCallId"]?.primOrNull?.contentOrNull
+                ?: (action["toolCall"] as? JsonObject)?.get("toolCallId")?.primOrNull?.contentOrNull
                 ?: return turns
-            val chunk = action["content"]?.jsonPrimitive?.contentOrNull
-                ?: action["delta"]?.jsonPrimitive?.contentOrNull
-                ?: action["text"]?.jsonPrimitive?.contentOrNull
+            val chunk = action["content"]?.primOrNull?.contentOrNull
+                ?: action["delta"]?.primOrNull?.contentOrNull
+                ?: action["text"]?.primOrNull?.contentOrNull
                 ?: ""
             val invocationMsg = action["invocationMessage"].textOrMarkdown()?.takeIf { it.isNotBlank() }
-            val inputDelta = action["toolInputDelta"]?.jsonPrimitive?.contentOrNull
-                ?: action["inputDelta"]?.jsonPrimitive?.contentOrNull
+            val inputDelta = action["toolInputDelta"]?.primOrNull?.contentOrNull
+                ?: action["inputDelta"]?.primOrNull?.contentOrNull
                 ?: ""
             if (chunk.isEmpty() && inputDelta.isEmpty() && invocationMsg == null) return turns
 
@@ -616,7 +622,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
 
         "chat/turnComplete", "chat/turnCancelled", "chat/turnError", "chat/error" -> {
             val id = turnId ?: turns.lastOrNull()?.id ?: return turns
-            val duration = action["duration"]?.jsonPrimitive?.longOrNull
+            val duration = action["duration"]?.primOrNull?.longOrNull
             val isErrorAction = type == "chat/turnError" || type == "chat/error"
             val finalState = when {
                 type == "chat/turnCancelled" -> "cancelled"
@@ -662,7 +668,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                     state = finalState,
                     durationMs = duration ?: turn.durationMs,
                     parts = newParts,
-                    isResumable = isErrorAction && partObj?.get("resumable")?.jsonPrimitive?.booleanOrNull == true
+                    isResumable = isErrorAction && partObj?.get("resumable")?.primOrNull?.booleanOrNull == true
                 )
             }
         }
@@ -672,8 +678,8 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
 }
 
 fun AhpParser.rollbackRejectedAction(turns: List<ChatTurn>, action: JsonObject): List<ChatTurn> {
-    if (action["type"]?.jsonPrimitive?.contentOrNull != "chat/turnStarted") return turns
-    val turnId = action["turnId"]?.jsonPrimitive?.contentOrNull ?: return turns
+    if (action["type"]?.primOrNull?.contentOrNull != "chat/turnStarted") return turns
+    val turnId = action["turnId"]?.primOrNull?.contentOrNull ?: return turns
     return turns.filterNot { it.id == turnId }
 }
 
@@ -688,18 +694,18 @@ fun AhpParser.isRejectionFromClient(
     trackedClientSeqs: MutableSet<Long>
 ): Boolean {
     val origin = params["origin"] as? JsonObject
-    val originClientId = origin?.get("clientId")?.jsonPrimitive?.contentOrNull
-        ?: origin?.get("client_id")?.jsonPrimitive?.contentOrNull
-        ?: params["clientId"]?.jsonPrimitive?.contentOrNull
-        ?: params["client_id"]?.jsonPrimitive?.contentOrNull
+    val originClientId = origin?.get("clientId")?.primOrNull?.contentOrNull
+        ?: origin?.get("client_id")?.primOrNull?.contentOrNull
+        ?: params["clientId"]?.primOrNull?.contentOrNull
+        ?: params["client_id"]?.primOrNull?.contentOrNull
     if (!originClientId.isNullOrBlank() && !localClientId.isNullOrBlank() && originClientId != localClientId) {
         return false
     }
 
-    val originSeq = origin?.get("clientSeq")?.jsonPrimitive?.longOrNull
-        ?: origin?.get("client_seq")?.jsonPrimitive?.longOrNull
-        ?: params["clientSeq"]?.jsonPrimitive?.longOrNull
-        ?: params["client_seq"]?.jsonPrimitive?.longOrNull
+    val originSeq = origin?.get("clientSeq")?.primOrNull?.longOrNull
+        ?: origin?.get("client_seq")?.primOrNull?.longOrNull
+        ?: params["clientSeq"]?.primOrNull?.longOrNull
+        ?: params["client_seq"]?.primOrNull?.longOrNull
     if (originSeq != null) {
         return trackedClientSeqs.remove(originSeq)
     }
@@ -716,13 +722,13 @@ fun AhpParser.releaseAcceptedClientSeq(
     trackedClientSeqs: MutableSet<Long>
 ) {
     val origin = params["origin"] as? JsonObject ?: return
-    val originClientId = origin["clientId"]?.jsonPrimitive?.contentOrNull
-        ?: origin["client_id"]?.jsonPrimitive?.contentOrNull
+    val originClientId = origin["clientId"]?.primOrNull?.contentOrNull
+        ?: origin["client_id"]?.primOrNull?.contentOrNull
     if (!originClientId.isNullOrBlank() && !localClientId.isNullOrBlank() && originClientId != localClientId) {
         return
     }
-    val originSeq = origin["clientSeq"]?.jsonPrimitive?.longOrNull
-        ?: origin["client_seq"]?.jsonPrimitive?.longOrNull
+    val originSeq = origin["clientSeq"]?.primOrNull?.longOrNull
+        ?: origin["client_seq"]?.primOrNull?.longOrNull
         ?: return
     trackedClientSeqs.remove(originSeq)
 }
@@ -732,14 +738,14 @@ fun AhpParser.applyMcpServerStateChanged(
     servers: List<McpServerInfo>,
     action: JsonObject
 ): List<McpServerInfo> {
-    val id = action["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return servers
-    val name = action["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: id
+    val id = action["id"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() } ?: return servers
+    val name = action["name"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() } ?: id
     val stateEl = action["state"]
     val status = when (stateEl) {
         is JsonPrimitive -> stateEl.contentOrNull
-        is JsonObject -> stateEl["status"]?.jsonPrimitive?.contentOrNull
-            ?: stateEl["state"]?.jsonPrimitive?.contentOrNull
-            ?: stateEl["type"]?.jsonPrimitive?.contentOrNull
+        is JsonObject -> stateEl["status"]?.primOrNull?.contentOrNull
+            ?: stateEl["state"]?.primOrNull?.contentOrNull
+            ?: stateEl["type"]?.primOrNull?.contentOrNull
         else -> null
     }?.takeIf { it.isNotBlank() } ?: return servers
     val idx = servers.indexOfFirst { it.id == id || it.name == id }

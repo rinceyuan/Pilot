@@ -564,7 +564,7 @@ class AhpSessionClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (this@AhpSessionClient.webSocket === webSocket) {
-                    handleIncomingFrame(webSocket, text)
+                    handleIncomingFrameSafely(webSocket, text)
                 } else if (isParkedSocket(webSocket)) {
                     ackParkedFrame(webSocket, text)
                 }
@@ -734,7 +734,7 @@ class AhpSessionClient(
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     if (this@AhpSessionClient.webSocket === webSocket) {
-                        handleIncomingFrame(webSocket, text)
+                        handleIncomingFrameSafely(webSocket, text)
                     } else if (isParkedSocket(webSocket)) {
                         ackParkedFrame(webSocket, text)
                     }
@@ -1669,6 +1669,15 @@ class AhpSessionClient(
             put("params", params)
         }
         return sendRpcEnvelopes(ws, group, rpcObj, trackAcks = true)?.takeIf { it.isNotEmpty() }
+    }
+
+    /** An exception escaping OkHttp's onMessage tears the socket down; one unexpected frame must not do that. */
+    private fun handleIncomingFrameSafely(ws: WebSocket, raw: String) {
+        try {
+            handleIncomingFrame(ws, raw)
+        } catch (e: Exception) {
+            android.util.Log.w("AhpSessionClient", "dropping frame that failed to apply: ${e.message}")
+        }
     }
 
     private fun handleIncomingFrame(ws: WebSocket, raw: String) {

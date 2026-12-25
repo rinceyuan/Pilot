@@ -78,7 +78,7 @@ object AhpParser {
         val snapshots = initResult["snapshots"] as? JsonArray ?: return emptyList()
         val rootState = snapshots.firstNotNullOfOrNull { el ->
             val obj = el as? JsonObject
-            if (obj?.get("resource")?.jsonPrimitive?.contentOrNull == "ahp-root://") {
+            if (obj?.get("resource")?.primOrNull?.contentOrNull == "ahp-root://") {
                 obj["state"] as? JsonObject
             } else null
         } ?: return emptyList()
@@ -86,16 +86,16 @@ object AhpParser {
         val agents = rootState["agents"] as? JsonArray ?: return emptyList()
         val copilotAgent = agents.firstNotNullOfOrNull { el ->
             val obj = el as? JsonObject
-            if (obj?.get("provider")?.jsonPrimitive?.contentOrNull == "copilot") obj else null
+            if (obj?.get("provider")?.primOrNull?.contentOrNull == "copilot") obj else null
         } ?: (agents.firstOrNull() as? JsonObject) ?: return emptyList()
 
         val modelsArr = copilotAgent["models"] as? JsonArray ?: return emptyList()
         return modelsArr.mapNotNull { el ->
             val m = el as? JsonObject ?: return@mapNotNull null
-            val id = m["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val name = m["name"]?.jsonPrimitive?.contentOrNull?.ifBlank { id } ?: id
-            val vendor = (m["_meta"] as? JsonObject)?.get("copilot.modelVendor")?.jsonPrimitive?.contentOrNull.orEmpty()
-            val maxCtx = m["maxContextWindow"]?.jsonPrimitive?.intOrNull
+            val id = m["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+            val name = m["name"]?.primOrNull?.contentOrNull?.ifBlank { id } ?: id
+            val vendor = (m["_meta"] as? JsonObject)?.get("copilot.modelVendor")?.primOrNull?.contentOrNull.orEmpty()
+            val maxCtx = m["maxContextWindow"]?.primOrNull?.intOrNull
             val props = ((m["configSchema"] as? JsonObject)?.get("properties") as? JsonObject)
             val efforts = ((props?.get("reasoningEffort") as? JsonObject)?.get("enum") as? JsonArray)
                 ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
@@ -116,9 +116,9 @@ object AhpParser {
 
     fun parseSessionMeta(sessionState: JsonObject): ParsedSessionMeta {
         val configValues = (sessionState["config"] as? JsonObject)?.get("values") as? JsonObject
-        val mode = configValues?.get("mode")?.jsonPrimitive?.contentOrNull.orEmpty()
-        val approvalMode = configValues?.get("approvalMode")?.jsonPrimitive?.contentOrNull.orEmpty()
-        val effectiveApproval = configValues?.get("effectiveApprovalMode")?.jsonPrimitive?.contentOrNull
+        val mode = configValues?.get("mode")?.primOrNull?.contentOrNull.orEmpty()
+        val approvalMode = configValues?.get("approvalMode")?.primOrNull?.contentOrNull.orEmpty()
+        val effectiveApproval = configValues?.get("effectiveApprovalMode")?.primOrNull?.contentOrNull
             ?: approvalMode
 
         val meta = sessionState["_meta"] as? JsonObject
@@ -134,19 +134,19 @@ object AhpParser {
         val changesObj = (firstChat?.get("changes") as? JsonObject)
             ?: (sessionState["changes"] as? JsonObject)
         val changes = if (changesObj != null) {
-            val add = changesObj["additions"]?.jsonPrimitive?.intOrNull ?: 0
-            val del = changesObj["deletions"]?.jsonPrimitive?.intOrNull ?: 0
-            val files = changesObj["files"]?.jsonPrimitive?.intOrNull ?: 0
+            val add = changesObj["additions"]?.primOrNull?.intOrNull ?: 0
+            val del = changesObj["deletions"]?.primOrNull?.intOrNull ?: 0
+            val files = changesObj["files"]?.primOrNull?.intOrNull ?: 0
             if (add > 0 || del > 0 || files > 0) SessionChangesSummary(add, del, files) else null
         } else null
 
         val customizations = sessionState["customizations"] as? JsonArray
         val mcpServers = customizations?.mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
-            if (obj["type"]?.jsonPrimitive?.contentOrNull != "mcpServer") return@mapNotNull null
-            val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val name = obj["name"]?.jsonPrimitive?.contentOrNull?.ifBlank { id } ?: id
-            val status = (obj["state"] as? JsonObject)?.get("kind")?.jsonPrimitive?.contentOrNull ?: "unknown"
+            if (obj["type"]?.primOrNull?.contentOrNull != "mcpServer") return@mapNotNull null
+            val id = obj["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+            val name = obj["name"]?.primOrNull?.contentOrNull?.ifBlank { id } ?: id
+            val status = (obj["state"] as? JsonObject)?.get("kind")?.primOrNull?.contentOrNull ?: "unknown"
             McpServerInfo(id = id, name = name, status = status)
         }.orEmpty()
 
@@ -169,7 +169,7 @@ object AhpParser {
             mode = mode,
             approvalMode = approvalMode,
             effectiveApprovalMode = effectiveApproval,
-            effectiveAutoTier = configValues?.get("effectiveAutoTier")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+            effectiveAutoTier = configValues?.get("effectiveAutoTier")?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() },
             usageInfo = usageInfo,
             autoModeResolution = autoModeResolution,
             autoTierFailure = autoTierFailure,
@@ -198,14 +198,14 @@ object AhpParser {
             else "宿主机已停止同步该会话状态：$text"
         }
         val obj = el as? JsonObject ?: return null
-        val explicitStopped = obj["stopped"]?.jsonPrimitive?.booleanOrNull
-            ?: obj["active"]?.jsonPrimitive?.booleanOrNull
-            ?: obj["isStopped"]?.jsonPrimitive?.booleanOrNull
+        val explicitStopped = obj["stopped"]?.primOrNull?.booleanOrNull
+            ?: obj["active"]?.primOrNull?.booleanOrNull
+            ?: obj["isStopped"]?.primOrNull?.booleanOrNull
         if (explicitStopped == false) return null
-        val detail = obj["message"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
-            ?: obj["reason"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
-            ?: obj["detail"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
-            ?: obj["error"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
+        val detail = obj["message"]?.primOrNull?.contentOrNull?.trim()?.ifBlank { null }
+            ?: obj["reason"]?.primOrNull?.contentOrNull?.trim()?.ifBlank { null }
+            ?: obj["detail"]?.primOrNull?.contentOrNull?.trim()?.ifBlank { null }
+            ?: obj["error"]?.primOrNull?.contentOrNull?.trim()?.ifBlank { null }
         return if (!detail.isNullOrBlank()) {
             "宿主机已停止同步该会话状态：$detail（建议新建远程会话或在电脑端重新打开）"
         } else {
@@ -223,10 +223,10 @@ object AhpParser {
             return if (text.equals("true", ignoreCase = true)) "宿主机最近一次模型调用失败" else "模型调用异常：$text"
         }
         val obj = el as? JsonObject ?: return null
-        val detail = obj["message"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
-            ?: obj["error"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
-            ?: obj["reason"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
-            ?: obj["code"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
+        val detail = obj["message"]?.primOrNull?.contentOrNull?.trim()?.ifBlank { null }
+            ?: obj["error"]?.primOrNull?.contentOrNull?.trim()?.ifBlank { null }
+            ?: obj["reason"]?.primOrNull?.contentOrNull?.trim()?.ifBlank { null }
+            ?: obj["code"]?.primOrNull?.contentOrNull?.trim()?.ifBlank { null }
             ?: return null
         return "模型调用异常：$detail"
     }
@@ -245,7 +245,7 @@ object AhpParser {
         if (plainMeta != null && plainMeta.containsKey(key)) {
             return true to plainMeta[key]
         }
-        if (action["key"]?.jsonPrimitive?.contentOrNull == key) {
+        if (action["key"]?.primOrNull?.contentOrNull == key) {
             return true to action["value"]
         }
         if (action.containsKey(key)) {
@@ -303,18 +303,18 @@ object AhpParser {
         }
 
         val obj = el as? JsonObject ?: return prev
-        val boolActive = obj["inProgress"]?.jsonPrimitive?.booleanOrNull
-            ?: obj["isCompacting"]?.jsonPrimitive?.booleanOrNull
-            ?: obj["compacting"]?.jsonPrimitive?.booleanOrNull
-            ?: obj["active"]?.jsonPrimitive?.booleanOrNull
+        val boolActive = obj["inProgress"]?.primOrNull?.booleanOrNull
+            ?: obj["isCompacting"]?.primOrNull?.booleanOrNull
+            ?: obj["compacting"]?.primOrNull?.booleanOrNull
+            ?: obj["active"]?.primOrNull?.booleanOrNull
         val stateStr = (obj["status"] ?: obj["state"] ?: obj["phase"] ?: obj["kind"])
-            ?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            ?.primOrNull?.contentOrNull?.trim().orEmpty()
         val stateLower = stateStr.lowercase()
         val detail = (obj["detail"] ?: obj["message"] ?: obj["label"])
-            ?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val preTokens = (obj["preCompactionTokens"] ?: obj["beforeTokens"])?.jsonPrimitive?.longOrNull
-        val postTokens = (obj["postCompactionTokens"] ?: obj["afterTokens"])?.jsonPrimitive?.longOrNull
-        val tokensRemoved = obj["tokensRemoved"]?.jsonPrimitive?.longOrNull
+            ?.primOrNull?.contentOrNull?.trim().orEmpty()
+        val preTokens = (obj["preCompactionTokens"] ?: obj["beforeTokens"])?.primOrNull?.longOrNull
+        val postTokens = (obj["postCompactionTokens"] ?: obj["afterTokens"])?.primOrNull?.longOrNull
+        val tokensRemoved = obj["tokensRemoved"]?.primOrNull?.longOrNull
 
         val isNowCompacting = when {
             boolActive != null -> boolActive
@@ -368,13 +368,13 @@ object AhpParser {
         val rawStr = when (el) {
             is JsonPrimitive -> el.contentOrNull.orEmpty()
             is JsonObject -> listOfNotNull(
-                el["kind"]?.jsonPrimitive?.contentOrNull,
-                el["status"]?.jsonPrimitive?.contentOrNull,
-                el["state"]?.jsonPrimitive?.contentOrNull,
-                el["phase"]?.jsonPrimitive?.contentOrNull,
-                el["label"]?.jsonPrimitive?.contentOrNull,
-                el["detail"]?.jsonPrimitive?.contentOrNull,
-                el["message"]?.jsonPrimitive?.contentOrNull
+                el["kind"]?.primOrNull?.contentOrNull,
+                el["status"]?.primOrNull?.contentOrNull,
+                el["state"]?.primOrNull?.contentOrNull,
+                el["phase"]?.primOrNull?.contentOrNull,
+                el["label"]?.primOrNull?.contentOrNull,
+                el["detail"]?.primOrNull?.contentOrNull,
+                el["message"]?.primOrNull?.contentOrNull
             ).joinToString(" ")
             else -> ""
         }.trim()
@@ -383,7 +383,7 @@ object AhpParser {
         val lower = rawStr.lowercase()
         val label = when (el) {
             is JsonObject -> (el["label"] ?: el["detail"] ?: el["message"] ?: el["phase"] ?: el["kind"] ?: el["status"])
-                ?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                ?.primOrNull?.contentOrNull?.trim().orEmpty()
             is JsonPrimitive -> rawStr
             else -> ""
         }
@@ -411,12 +411,12 @@ object AhpParser {
     }
 
     internal fun parseSinglePendingMessage(obj: JsonObject, defaultKind: String = "queued"): PendingChatMessage? {
-        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
-        val kind = obj["kind"]?.jsonPrimitive?.contentOrNull?.ifBlank { defaultKind } ?: defaultKind
+        val id = obj["id"]?.primOrNull?.contentOrNull ?: return null
+        val kind = obj["kind"]?.primOrNull?.contentOrNull?.ifBlank { defaultKind } ?: defaultKind
         val msgObj = obj["message"] as? JsonObject
-        val text = msgObj?.get("text")?.jsonPrimitive?.contentOrNull
-            ?: msgObj?.get("content")?.jsonPrimitive?.contentOrNull
-            ?: obj["text"]?.jsonPrimitive?.contentOrNull
+        val text = msgObj?.get("text")?.primOrNull?.contentOrNull
+            ?: msgObj?.get("content")?.primOrNull?.contentOrNull
+            ?: obj["text"]?.primOrNull?.contentOrNull
             ?: ""
         if (text.isBlank()) return null
         return PendingChatMessage(id = id, kind = kind, text = text)
@@ -441,26 +441,26 @@ object AhpParser {
     }
 
     fun parseTurn(obj: JsonObject, isActive: Boolean): ChatTurn {
-        val id = obj["id"]?.jsonPrimitive?.contentOrNull
-            ?: obj["turnId"]?.jsonPrimitive?.contentOrNull
+        val id = obj["id"]?.primOrNull?.contentOrNull
+            ?: obj["turnId"]?.primOrNull?.contentOrNull
             ?: "turn-${System.nanoTime()}"
-        val startedAt = obj["startedAt"]?.jsonPrimitive?.contentOrNull
-        val duration = obj["duration"]?.jsonPrimitive?.longOrNull
-        val state = obj["state"]?.jsonPrimitive?.contentOrNull
+        val startedAt = obj["startedAt"]?.primOrNull?.contentOrNull
+        val duration = obj["duration"]?.primOrNull?.longOrNull
+        val state = obj["state"]?.primOrNull?.contentOrNull
 
         val msgObj = obj["message"] as? JsonObject
             ?: obj["userMessage"] as? JsonObject
-        val userText = msgObj?.get("text")?.jsonPrimitive?.contentOrNull
-            ?: msgObj?.get("content")?.jsonPrimitive?.contentOrNull
+        val userText = msgObj?.get("text")?.primOrNull?.contentOrNull
+            ?: msgObj?.get("content")?.primOrNull?.contentOrNull
             ?: ""
         val modelObj = msgObj?.get("model") as? JsonObject
-        val modelId = modelObj?.get("id")?.jsonPrimitive?.contentOrNull
+        val modelId = modelObj?.get("id")?.primOrNull?.contentOrNull
         val modelCfg = modelObj?.get("config") as? JsonObject
-        val modelReasoningEffort = modelCfg?.get("reasoningEffort")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-        val modelContextTier = modelCfg?.get("contextTier")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-        val modelProviderId = modelCfg?.get("providerId")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val modelReasoningEffort = modelCfg?.get("reasoningEffort")?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+        val modelContextTier = modelCfg?.get("contextTier")?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+        val modelProviderId = modelCfg?.get("providerId")?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
         val msgMeta = msgObj?.get("_meta") as? JsonObject
-        val isInternal = msgMeta?.get("copilot.visibility")?.jsonPrimitive?.contentOrNull
+        val isInternal = msgMeta?.get("copilot.visibility")?.primOrNull?.contentOrNull
             .equals("internal", ignoreCase = true)
         val attachmentLabels = extractAttachmentLabels(msgObj?.get("attachments") as? JsonArray)
 
@@ -468,8 +468,8 @@ object AhpParser {
         val parts = partsArr?.mapNotNull { (it as? JsonObject)?.let(::parsePart) }.orEmpty()
         val lastRawPart = partsArr?.lastOrNull() as? JsonObject
         val isResumable = state == "error" &&
-            lastRawPart?.get("kind")?.jsonPrimitive?.contentOrNull == "error" &&
-            lastRawPart["resumable"]?.jsonPrimitive?.booleanOrNull == true
+            lastRawPart?.get("kind")?.primOrNull?.contentOrNull == "error" &&
+            lastRawPart["resumable"]?.primOrNull?.booleanOrNull == true
 
         return ChatTurn(
             id = id,
@@ -490,44 +490,44 @@ object AhpParser {
     }
 
     fun parsePart(obj: JsonObject): ChatPart? {
-        val kind = obj["kind"]?.jsonPrimitive?.contentOrNull ?: return null
-        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: "$kind-${System.nanoTime()}"
+        val kind = obj["kind"]?.primOrNull?.contentOrNull ?: return null
+        val id = obj["id"]?.primOrNull?.contentOrNull ?: "$kind-${System.nanoTime()}"
         return when (kind) {
             "markdown", "text" -> ChatPart.Markdown(
                 id = id,
-                content = obj["content"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["text"]?.jsonPrimitive?.contentOrNull
+                content = obj["content"]?.primOrNull?.contentOrNull
+                    ?: obj["text"]?.primOrNull?.contentOrNull
                     ?: ""
             )
             "reasoning", "thinking" -> ChatPart.Reasoning(
                 id = id,
-                content = obj["content"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["text"]?.jsonPrimitive?.contentOrNull
+                content = obj["content"]?.primOrNull?.contentOrNull
+                    ?: obj["text"]?.primOrNull?.contentOrNull
                     ?: ""
             )
             "toolCall" -> {
                 val tc = obj["toolCall"] as? JsonObject ?: obj
-                val callId = tc["toolCallId"]?.jsonPrimitive?.contentOrNull ?: id
-                val toolName = tc["toolName"]?.jsonPrimitive?.contentOrNull ?: "tool"
+                val callId = tc["toolCallId"]?.primOrNull?.contentOrNull ?: id
+                val toolName = tc["toolName"]?.primOrNull?.contentOrNull ?: "tool"
                 val displayName = tc["displayName"].textOrMarkdown()
                     ?: tc["invocationMessage"].textOrMarkdown()
                     ?: toolName
-                val intention = tc["intention"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val intention = tc["intention"]?.primOrNull?.contentOrNull.orEmpty()
                 val isTaskComplete = toolName == "task_complete" ||
                     displayName.equals("Task complete", ignoreCase = true) ||
                     displayName.equals("Marking task complete", ignoreCase = true)
                 val inputLimit = if (isTaskComplete) 16000 else 2000
                 val outputLimit = if (isTaskComplete) 16000 else 3000
                 val input = (tc["toolInput"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.contentOrNull?.take(inputLimit).orEmpty()
-                val statusStr = tc["status"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val success = tc["success"]?.jsonPrimitive?.booleanOrNull
+                val statusStr = tc["status"]?.primOrNull?.contentOrNull.orEmpty()
+                val success = tc["success"]?.primOrNull?.booleanOrNull
                 val confirmationTitle = tc["confirmationTitle"].textOrMarkdown().orEmpty()
                 val confirmationOptions = parseToolConfirmationOptions(
                     (tc["options"] as? JsonArray) ?: (tc["confirmationOptions"] as? JsonArray)
                 )
                 val authObj = tc["auth"] as? JsonObject
-                val authDesc = authObj?.get("description")?.jsonPrimitive?.contentOrNull
-                    ?: authObj?.get("reason")?.jsonPrimitive?.contentOrNull
+                val authDesc = authObj?.get("description")?.primOrNull?.contentOrNull
+                    ?: authObj?.get("reason")?.primOrNull?.contentOrNull
                     ?: ""
                 val status = parseToolCallStatus(statusStr, success)
                 val rich = extractRichToolOutput(tc["content"], maxChars = outputLimit)
@@ -550,15 +550,15 @@ object AhpParser {
             }
             "inputRequest" -> {
                 val reqObj = (obj["request"] as? JsonObject) ?: obj
-                val response = obj["response"]?.jsonPrimitive?.contentOrNull
-                    ?: reqObj["response"]?.jsonPrimitive?.contentOrNull
+                val response = obj["response"]?.primOrNull?.contentOrNull
+                    ?: reqObj["response"]?.primOrNull?.contentOrNull
                 val parsed = parseInputRequest(reqObj, response = response) ?: return null
                 ChatPart.InputRequest(id = parsed.id, request = parsed)
             }
             "taskComplete", "task_complete" -> {
-                val content = obj["summary"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["content"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["text"]?.jsonPrimitive?.contentOrNull
+                val content = obj["summary"]?.primOrNull?.contentOrNull
+                    ?: obj["content"]?.primOrNull?.contentOrNull
+                    ?: obj["text"]?.primOrNull?.contentOrNull
                     ?: ""
                 ChatPart.ToolCall(
                     id = id,
@@ -570,9 +570,9 @@ object AhpParser {
             }
             "error" -> {
                 val errObj = obj["error"] as? JsonObject
-                val errMsg = errObj?.get("message")?.jsonPrimitive?.contentOrNull
-                    ?: obj["message"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["content"]?.jsonPrimitive?.contentOrNull
+                val errMsg = errObj?.get("message")?.primOrNull?.contentOrNull
+                    ?: obj["message"]?.primOrNull?.contentOrNull
+                    ?: obj["content"]?.primOrNull?.contentOrNull
                     ?: ""
                 if (errMsg.isNotBlank()) {
                     val hint = AhpExtrasParser.turnErrorHint(errMsg)?.let { "\n\n> $it" } ?: ""
@@ -602,7 +602,7 @@ object AhpParser {
         val rawIn = part.input.trim()
         if (rawIn.startsWith("{")) {
             val fromJson = runCatching {
-                lenientJson.parseToJsonElement(rawIn).jsonObject["summary"]?.jsonPrimitive?.contentOrNull
+                lenientJson.parseToJsonElement(rawIn).jsonObject["summary"]?.primOrNull?.contentOrNull
             }.getOrNull()?.trim()
             if (!fromJson.isNullOrBlank()) return fromJson
         }
@@ -633,37 +633,37 @@ object AhpParser {
         val subagents = mutableListOf<String>()
 
         for (item in items) {
-            val kind = item["type"]?.jsonPrimitive?.contentOrNull
-                ?: item["kind"]?.jsonPrimitive?.contentOrNull
+            val kind = item["type"]?.primOrNull?.contentOrNull
+                ?: item["kind"]?.primOrNull?.contentOrNull
                 ?: ""
             when (kind) {
                 "resource" -> {
-                    val uri = item["uri"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    val uri = item["uri"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
                     if (uri != null && resUri == null) {
                         resUri = uri
-                        sizeHint = item["sizeHint"]?.jsonPrimitive?.longOrNull
+                        sizeHint = item["sizeHint"]?.primOrNull?.longOrNull
                     }
-                    item["text"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let(textParts::add)
+                    item["text"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }?.let(textParts::add)
                 }
                 "fileEdit" -> {
                     val beforeObj = item["before"] as? JsonObject
                     val afterObj = item["after"] as? JsonObject
-                    val path = (afterObj?.get("uri")?.jsonPrimitive?.contentOrNull
-                        ?: beforeObj?.get("uri")?.jsonPrimitive?.contentOrNull
+                    val path = (afterObj?.get("uri")?.primOrNull?.contentOrNull
+                        ?: beforeObj?.get("uri")?.primOrNull?.contentOrNull
                         ?: "").removePrefix("file:///").removePrefix("file://")
                     val diffObj = item["diff"] as? JsonObject
                     val rawDiff = item["diff"]?.let { d ->
                         when (d) {
                             is JsonPrimitive -> d.contentOrNull
-                            is JsonObject -> d["text"]?.jsonPrimitive?.contentOrNull
+                            is JsonObject -> d["text"]?.primOrNull?.contentOrNull
                             else -> null
                         }
                     }
                     if (!rawDiff.isNullOrBlank()) {
                         diffs.add(rawDiff.take(4000))
                     } else {
-                        val added = diffObj?.get("added")?.jsonPrimitive?.intOrNull ?: 0
-                        val removed = diffObj?.get("removed")?.jsonPrimitive?.intOrNull ?: 0
+                        val added = diffObj?.get("added")?.primOrNull?.intOrNull ?: 0
+                        val removed = diffObj?.get("removed")?.primOrNull?.intOrNull ?: 0
                         val summary = buildString {
                             if (path.isNotBlank()) append(path.substringAfterLast('/').substringAfterLast('\\'))
                             if (added > 0 || removed > 0) append(" (+$added -$removed)")
@@ -672,20 +672,20 @@ object AhpParser {
                     }
                 }
                 "subagent" -> {
-                    val agentName = item["agentName"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val title = item["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val desc = item["description"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val agentName = item["agentName"]?.primOrNull?.contentOrNull.orEmpty()
+                    val title = item["title"]?.primOrNull?.contentOrNull.orEmpty()
+                    val desc = item["description"]?.primOrNull?.contentOrNull.orEmpty()
                     val label = listOf(agentName.ifBlank { "Subagent" }, title, desc)
                         .filter { it.isNotBlank() }
                         .joinToString(" · ")
                     if (label.isNotBlank()) subagents.add(label)
                 }
                 "terminal" -> {
-                    val cmd = item["commandLine"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val out = item["output"]?.jsonPrimitive?.contentOrNull
-                        ?: item["text"]?.jsonPrimitive?.contentOrNull
+                    val cmd = item["commandLine"]?.primOrNull?.contentOrNull.orEmpty()
+                    val out = item["output"]?.primOrNull?.contentOrNull
+                        ?: item["text"]?.primOrNull?.contentOrNull
                         ?: ""
-                    val exitCode = item["exitCode"]?.jsonPrimitive?.intOrNull
+                    val exitCode = item["exitCode"]?.primOrNull?.intOrNull
                     val block = buildString {
                         if (cmd.isNotBlank()) appendLine("$ $cmd")
                         if (out.isNotBlank()) appendLine(out)
@@ -694,13 +694,13 @@ object AhpParser {
                     if (block.isNotBlank()) textParts.add(block)
                 }
                 else -> {
-                    val t = item["text"]?.jsonPrimitive?.contentOrNull
-                        ?: item["content"]?.jsonPrimitive?.contentOrNull
+                    val t = item["text"]?.primOrNull?.contentOrNull
+                        ?: item["content"]?.primOrNull?.contentOrNull
                     if (!t.isNullOrBlank()) textParts.add(t)
-                    val uri = item["uri"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("ahp-") }
+                    val uri = item["uri"]?.primOrNull?.contentOrNull?.takeIf { it.startsWith("ahp-") }
                     if (uri != null && resUri == null) {
                         resUri = uri
-                        sizeHint = item["sizeHint"]?.jsonPrimitive?.longOrNull
+                        sizeHint = item["sizeHint"]?.primOrNull?.longOrNull
                     }
                 }
             }
@@ -718,38 +718,38 @@ object AhpParser {
         val items = result["items"] as? JsonArray ?: return emptyList()
         return items.mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
-            val resource = obj["resource"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val resource = obj["resource"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
                 ?: return@mapNotNull null
             val id = resource.removePrefix("ahp-session:/").trim().ifBlank { return@mapNotNull null }
             val metaObj = obj["_meta"] as? JsonObject
             val title = listOf(
-                obj["title"]?.jsonPrimitive?.contentOrNull,
-                obj["name"]?.jsonPrimitive?.contentOrNull,
-                obj["summary"]?.jsonPrimitive?.contentOrNull,
-                metaObj?.get("title")?.jsonPrimitive?.contentOrNull,
-                metaObj?.get("name")?.jsonPrimitive?.contentOrNull,
-                metaObj?.get("summary")?.jsonPrimitive?.contentOrNull
+                obj["title"]?.primOrNull?.contentOrNull,
+                obj["name"]?.primOrNull?.contentOrNull,
+                obj["summary"]?.primOrNull?.contentOrNull,
+                metaObj?.get("title")?.primOrNull?.contentOrNull,
+                metaObj?.get("name")?.primOrNull?.contentOrNull,
+                metaObj?.get("summary")?.primOrNull?.contentOrNull
             )
                 .mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }
                 .firstOrNull { !io.github.rinceyuan.pilot.data.isPlaceholderSessionTitle(it) }
                 .orEmpty()
             // AHP SessionStatus bit set (CLI 1.0.129): Idle = 1, Error = 2, InProgress = 8,
             // InputNeeded = 8|16, IsRead = 32, IsArchived = 64. An errored session stays usable, so it maps to idle.
-            val statusInt = obj["status"]?.jsonPrimitive?.intOrNull
+            val statusInt = obj["status"]?.primOrNull?.intOrNull
             // Archived on the host (e.g. from the PC): not part of the live list.
             if (statusInt != null && (statusInt and 64) != 0) return@mapNotNull null
             val stateStr = if (statusInt != null && (statusInt and 8) != 0) "in_progress" else "idle"
-            val modifiedAt = obj["modifiedAt"]?.jsonPrimitive?.contentOrNull
-            val createdAt = obj["createdAt"]?.jsonPrimitive?.contentOrNull
+            val modifiedAt = obj["modifiedAt"]?.primOrNull?.contentOrNull
+            val createdAt = obj["createdAt"]?.primOrNull?.contentOrNull
             val rawWorkingDir = listOf(
                 // CLI 1.0.129 publishes `workingDirectories: [file URI, ...]`; the first one is the primary directory
                 ((obj["workingDirectories"] as? JsonArray)?.firstOrNull() as? JsonPrimitive)?.contentOrNull,
-                obj["workingDirectory"]?.jsonPrimitive?.contentOrNull,
-                obj["cwd"]?.jsonPrimitive?.contentOrNull,
-                obj["directory"]?.jsonPrimitive?.contentOrNull,
-                metaObj?.get("workingDirectory")?.jsonPrimitive?.contentOrNull,
-                metaObj?.get("cwd")?.jsonPrimitive?.contentOrNull,
-                ((metaObj?.get("copilot.context") as? JsonObject)?.get("cwd")?.jsonPrimitive?.contentOrNull)
+                obj["workingDirectory"]?.primOrNull?.contentOrNull,
+                obj["cwd"]?.primOrNull?.contentOrNull,
+                obj["directory"]?.primOrNull?.contentOrNull,
+                metaObj?.get("workingDirectory")?.primOrNull?.contentOrNull,
+                metaObj?.get("cwd")?.primOrNull?.contentOrNull,
+                ((metaObj?.get("copilot.context") as? JsonObject)?.get("cwd")?.primOrNull?.contentOrNull)
             ).firstNotNullOfOrNull { normalizeRemoteDirectoryPath(it) }
             SessionSummary(
                 id = id,
@@ -814,49 +814,49 @@ object AhpParser {
         if (arr == null) return emptyList()
         return arr.mapNotNull { el ->
             val o = el as? JsonObject ?: return@mapNotNull null
-            val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val label = o["label"]?.jsonPrimitive?.contentOrNull?.ifBlank { id } ?: id
-            val kind = o["kind"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val group = o["group"]?.jsonPrimitive?.longOrNull
+            val id = o["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+            val label = o["label"]?.primOrNull?.contentOrNull?.ifBlank { id } ?: id
+            val kind = o["kind"]?.primOrNull?.contentOrNull.orEmpty()
+            val group = o["group"]?.primOrNull?.longOrNull
             ToolConfirmationOption(id = id, label = label, kind = kind, group = group)
         }
     }
 
     fun parseInputRequest(obj: JsonObject, response: String? = null): ChatInputRequest? {
-        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
-        val message = obj["message"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val url = obj["url"]?.jsonPrimitive?.contentOrNull
+        val id = obj["id"]?.primOrNull?.contentOrNull ?: return null
+        val message = obj["message"]?.primOrNull?.contentOrNull.orEmpty()
+        val url = obj["url"]?.primOrNull?.contentOrNull
         val questionsArr = obj["questions"] as? JsonArray
         val questions = questionsArr?.mapNotNull { el ->
             val q = el as? JsonObject ?: return@mapNotNull null
-            val qId = q["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+            val qId = q["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
             val spec = (q["input"] as? JsonObject) ?: q
-            val kind = spec["kind"]?.jsonPrimitive?.contentOrNull
-                ?: q["kind"]?.jsonPrimitive?.contentOrNull
+            val kind = spec["kind"]?.primOrNull?.contentOrNull
+                ?: q["kind"]?.primOrNull?.contentOrNull
                 ?: "text"
-            val title = q["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val qMsg = q["message"]?.jsonPrimitive?.contentOrNull
-                ?: q["description"]?.jsonPrimitive?.contentOrNull
+            val title = q["title"]?.primOrNull?.contentOrNull.orEmpty()
+            val qMsg = q["message"]?.primOrNull?.contentOrNull
+                ?: q["description"]?.primOrNull?.contentOrNull
                 ?: ""
-            val required = q["required"]?.jsonPrimitive?.booleanOrNull ?: false
-            val allowFreeform = spec["allowFreeformInput"]?.jsonPrimitive?.booleanOrNull
-                ?: q["allowFreeformInput"]?.jsonPrimitive?.booleanOrNull
+            val required = q["required"]?.primOrNull?.booleanOrNull ?: false
+            val allowFreeform = spec["allowFreeformInput"]?.primOrNull?.booleanOrNull
+                ?: q["allowFreeformInput"]?.primOrNull?.booleanOrNull
                 ?: false
             val optionsArr = (spec["options"] as? JsonArray) ?: (q["options"] as? JsonArray)
             val options = optionsArr?.mapNotNull { oEl ->
                 val o = oEl as? JsonObject ?: return@mapNotNull null
-                val oId = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                val label = o["label"]?.jsonPrimitive?.contentOrNull?.ifBlank { oId } ?: oId
-                val desc = o["description"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val recommended = o["recommended"]?.jsonPrimitive?.booleanOrNull ?: false
+                val oId = o["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+                val label = o["label"]?.primOrNull?.contentOrNull?.ifBlank { oId } ?: oId
+                val desc = o["description"]?.primOrNull?.contentOrNull.orEmpty()
+                val recommended = o["recommended"]?.primOrNull?.booleanOrNull ?: false
                 ChatInputOption(id = oId, label = label, description = desc, recommended = recommended)
             }.orEmpty()
             val defaultEl = spec["defaultValue"] ?: spec["default"] ?: q["defaultValue"] ?: q["default"]
             val defaultBool = (defaultEl as? JsonPrimitive)?.booleanOrNull
             val defaultText = if (kind == "text" || kind == "single-select") (defaultEl as? JsonPrimitive)?.contentOrNull else null
             val defaultNumber = if (kind == "number" || kind == "integer") (defaultEl as? JsonPrimitive)?.contentOrNull else null
-            val min = spec["min"]?.jsonPrimitive?.longOrNull ?: q["min"]?.jsonPrimitive?.longOrNull
-            val max = spec["max"]?.jsonPrimitive?.longOrNull ?: q["max"]?.jsonPrimitive?.longOrNull
+            val min = spec["min"]?.primOrNull?.longOrNull ?: q["min"]?.primOrNull?.longOrNull
+            val max = spec["max"]?.primOrNull?.longOrNull ?: q["max"]?.primOrNull?.longOrNull
             ChatInputQuestion(
                 id = qId,
                 title = title,
@@ -876,7 +876,7 @@ object AhpParser {
         val answersSummary = formatInputAnswersSummary(obj["answers"] as? JsonObject)
         val allowsPlanRejectionFeedback = ((obj["_meta"] as? JsonObject)
             ?.get("copilot.planRejectionFeedback") as? JsonObject)
-            ?.get("available")?.jsonPrimitive?.booleanOrNull == true
+            ?.get("available")?.primOrNull?.booleanOrNull == true
         return ChatInputRequest(
             id = id,
             message = message,
@@ -893,13 +893,13 @@ object AhpParser {
         val parts = answersObj.entries.mapNotNull { (_, v) ->
             val ansObj = v as? JsonObject ?: return@mapNotNull null
             val valObj = ansObj["value"] as? JsonObject ?: return@mapNotNull null
-            val kind = valObj["kind"]?.jsonPrimitive?.contentOrNull
+            val kind = valObj["kind"]?.primOrNull?.contentOrNull
             when (kind) {
-                "text" -> valObj["value"]?.jsonPrimitive?.contentOrNull
-                "boolean" -> if (valObj["value"]?.jsonPrimitive?.booleanOrNull == true) "是" else "否"
-                "number" -> valObj["value"]?.jsonPrimitive?.contentOrNull
+                "text" -> valObj["value"]?.primOrNull?.contentOrNull
+                "boolean" -> if (valObj["value"]?.primOrNull?.booleanOrNull == true) "是" else "否"
+                "number" -> valObj["value"]?.primOrNull?.contentOrNull
                 "selected" -> {
-                    val sel = valObj["value"]?.jsonPrimitive?.contentOrNull
+                    val sel = valObj["value"]?.primOrNull?.contentOrNull
                     val ff = (valObj["freeformValues"] as? JsonArray)
                         ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                         ?.joinToString(", ")
@@ -910,7 +910,7 @@ object AhpParser {
                     val ff = (valObj["freeformValues"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
                     (sels + ff).joinToString(", ")
                 }
-                else -> valObj["value"]?.jsonPrimitive?.contentOrNull
+                else -> valObj["value"]?.primOrNull?.contentOrNull
             }?.takeIf { it.isNotBlank() }
         }
         return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
@@ -918,27 +918,27 @@ object AhpParser {
 
     fun parseGetPlanResult(result: JsonObject): SessionPlanState {
         val planObj = result["plan"] as? JsonObject
-        val exists = planObj?.get("exists")?.jsonPrimitive?.booleanOrNull
-            ?: result["exists"]?.jsonPrimitive?.booleanOrNull
+        val exists = planObj?.get("exists")?.primOrNull?.booleanOrNull
+            ?: result["exists"]?.primOrNull?.booleanOrNull
             ?: false
-        val content = planObj?.get("content")?.jsonPrimitive?.contentOrNull
-            ?: result["content"]?.jsonPrimitive?.contentOrNull
+        val content = planObj?.get("content")?.primOrNull?.contentOrNull
+            ?: result["content"]?.primOrNull?.contentOrNull
             ?: ""
 
         val depsByTodo = mutableMapOf<String, MutableList<String>>()
         (result["dependencies"] as? JsonArray)?.forEach { el ->
             val dep = el as? JsonObject ?: return@forEach
-            val todoId = dep["todoId"]?.jsonPrimitive?.contentOrNull ?: return@forEach
-            val dependsOn = dep["dependsOn"]?.jsonPrimitive?.contentOrNull ?: return@forEach
+            val todoId = dep["todoId"]?.primOrNull?.contentOrNull ?: return@forEach
+            val dependsOn = dep["dependsOn"]?.primOrNull?.contentOrNull ?: return@forEach
             depsByTodo.getOrPut(todoId) { mutableListOf() }.add(dependsOn)
         }
 
         val todos = (result["todos"] as? JsonArray)?.mapNotNull { el ->
             val t = el as? JsonObject ?: return@mapNotNull null
-            val id = t["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val title = t["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { id } ?: id
-            val status = t["status"]?.jsonPrimitive?.contentOrNull?.ifBlank { "pending" } ?: "pending"
-            val desc = t["description"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val id = t["id"]?.primOrNull?.contentOrNull ?: return@mapNotNull null
+            val title = t["title"]?.primOrNull?.contentOrNull?.ifBlank { id } ?: id
+            val status = t["status"]?.primOrNull?.contentOrNull?.ifBlank { "pending" } ?: "pending"
+            val desc = t["description"]?.primOrNull?.contentOrNull.orEmpty()
             val inlineDeps = ((t["dependsOn"] as? JsonArray) ?: (t["depends_on"] as? JsonArray))
                 ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                 .orEmpty()
@@ -990,13 +990,13 @@ object AhpParser {
         if (el == null || el is JsonNull) return null
         if (el is JsonPrimitive) return el.contentOrNull?.takeIf { it.isNotBlank() }
         val obj = el as? JsonObject ?: return null
-        val kind = obj["kind"]?.jsonPrimitive?.contentOrNull
+        val kind = obj["kind"]?.primOrNull?.contentOrNull
         return when (kind) {
-            "text" -> obj["value"]?.jsonPrimitive?.contentOrNull
-            "boolean" -> obj["value"]?.jsonPrimitive?.booleanOrNull?.let { if (it) "是" else "否" }
-            "number", "integer" -> obj["value"]?.jsonPrimitive?.contentOrNull
-            "selected" -> obj["freeform"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                ?: obj["optionId"]?.jsonPrimitive?.contentOrNull
+            "text" -> obj["value"]?.primOrNull?.contentOrNull
+            "boolean" -> obj["value"]?.primOrNull?.booleanOrNull?.let { if (it) "是" else "否" }
+            "number", "integer" -> obj["value"]?.primOrNull?.contentOrNull
+            "selected" -> obj["freeform"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: obj["optionId"]?.primOrNull?.contentOrNull
             "selected-many" -> {
                 val ids = (obj["optionIds"] as? JsonArray)
                     ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
@@ -1006,9 +1006,9 @@ object AhpParser {
                     .orEmpty()
                 (ids + free).joinToString(", ").takeIf { it.isNotBlank() }
             }
-            else -> obj["value"]?.jsonPrimitive?.contentOrNull
-                ?: obj["freeform"]?.jsonPrimitive?.contentOrNull
-                ?: obj["optionId"]?.jsonPrimitive?.contentOrNull
+            else -> obj["value"]?.primOrNull?.contentOrNull
+                ?: obj["freeform"]?.primOrNull?.contentOrNull
+                ?: obj["optionId"]?.primOrNull?.contentOrNull
         }
     }
 
@@ -1036,8 +1036,8 @@ object AhpParser {
         if (arr == null) return emptyList()
         return arr.mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
-            obj["label"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                ?: obj["contentType"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            obj["label"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: obj["contentType"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
         }
     }
 
