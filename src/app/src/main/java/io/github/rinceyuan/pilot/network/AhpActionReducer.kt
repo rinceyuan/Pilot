@@ -159,9 +159,22 @@ fun AhpParser.reduceActionsBatch(turns: List<ChatTurn>, actions: List<JsonObject
 
     var current = turns
     for (act in coalesced) {
-        current = reduceAction(current, act)
+        // One malformed action must not discard the rest of the batch (their serverSeq is already recorded).
+        current = runCatching { reduceAction(current, act) }.getOrElse { err ->
+            android.util.Log.w("AhpReducer", "skipping ${act["type"]} that failed to apply: ${err.message}")
+            current
+        }
     }
     return current
+}
+
+/** Protocol `StringOrMarkdown` (`string | {markdown}`); never throws on an unexpected object shape. */
+internal fun JsonElement?.textOrMarkdown(): String? = when (this) {
+    null, is JsonNull -> null
+    is JsonPrimitive -> contentOrNull
+    is JsonObject -> (this["markdown"] as? JsonPrimitive)?.contentOrNull
+        ?: (this["value"] as? JsonPrimitive)?.contentOrNull
+    else -> null
 }
 
 /**
@@ -273,18 +286,25 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                 ?: action["toolCallId"]?.jsonPrimitive?.contentOrNull
                 ?: return turns
             val toolName = tcObj["toolName"]?.jsonPrimitive?.contentOrNull
-            val displayName = tcObj["displayName"]?.jsonPrimitive?.contentOrNull
-                ?: tcObj["invocationMessage"]?.jsonPrimitive?.contentOrNull
-            val intention = tcObj["intention"]?.jsonPrimitive?.contentOrNull
-            val input = tcObj["toolInput"]?.jsonPrimitive?.contentOrNull
-            val contentEl = tcObj["content"] ?: action["content"]
-            val success = tcObj["success"]?.jsonPrimitive?.booleanOrNull
-                ?: action["success"]?.jsonPrimitive?.booleanOrNull
+            val displayName = tcObj["displayName"].textOrMarkdown()
+                ?: tcObj["invocationMessage"].textOrMarkdown()
+            val intention = tcObj["intention"].textOrMarkdown()
+            // toolInput is `string | ContentRef`; a reference has no inline text.
+            val input = (tcObj["toolInput"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.contentOrNull
+            // chat/toolCallComplete nests success / content / error in `result` (ToolCallResult).
+            val resultObj = (tcObj["result"] as? JsonObject) ?: (action["result"] as? JsonObject)
+            val contentEl = tcObj["content"] ?: action["content"] ?: resultObj?.get("content")
+            val success = (tcObj["success"] as? JsonPrimitive)?.booleanOrNull
+                ?: (action["success"] as? JsonPrimitive)?.booleanOrNull
+                ?: (resultObj?.get("success") as? JsonPrimitive)?.booleanOrNull
+            val resultError = resultObj?.get("error")?.let { (it as? JsonObject)?.get("message") ?: it }.textOrMarkdown()
+            val requiresResultConfirmation =
+                (action["requiresResultConfirmation"] as? JsonPrimitive)?.booleanOrNull == true
             val statusStr = tcObj["status"]?.jsonPrimitive?.contentOrNull
                 ?: action["status"]?.jsonPrimitive?.contentOrNull
                 ?: ""
-            val confirmationTitle = tcObj["confirmationTitle"]?.jsonPrimitive?.contentOrNull
-                ?: action["confirmationTitle"]?.jsonPrimitive?.contentOrNull
+            val confirmationTitle = tcObj["confirmationTitle"].textOrMarkdown()
+                ?: action["confirmationTitle"].textOrMarkdown()
             val optionsArr = (tcObj["options"] as? JsonArray)
                 ?: (tcObj["confirmationOptions"] as? JsonArray)
                 ?: (action["options"] as? JsonArray)
@@ -301,6 +321,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                 type == "chat/toolCallReady" && !hasConfirmedValue &&
                     (!confirmationTitle.isNullOrBlank() || parsedOptions.isNotEmpty()) ->
                     ToolCallStatus.PENDING_CONFIRMATION
+                type == "chat/toolCallComplete" && requiresResultConfirmation -> ToolCallStatus.PENDING_RESULT_CONFIRMATION
                 type == "chat/toolCallComplete" && success == false -> ToolCallStatus.FAILED
                 type == "chat/toolCallComplete" -> ToolCallStatus.COMPLETED
                 else -> ToolCallStatus.RUNNING
@@ -337,7 +358,11 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                         displayName = resolvedDisplayName,
                         intention = intention ?: old.intention,
                         input = if (!input.isNullOrBlank()) input.take(inputLimit) else old.input,
-                        output = if (rich.text.isNotBlank()) rich.text else old.output,
+                        output = when {
+                            rich.text.isNotBlank() -> rich.text
+                            !resultError.isNullOrBlank() && old.output.isBlank() -> resultError
+                            else -> old.output
+                        },
                         outputResourceUri = rich.resourceUri ?: old.outputResourceUri,
                         outputSizeHint = rich.sizeHint ?: old.outputSizeHint,
                         inlineDiff = if (rich.inlineDiff.isNotBlank()) rich.inlineDiff else old.inlineDiff,
@@ -362,7 +387,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                             displayName = displayName ?: toolName ?: "tool",
                             intention = intention.orEmpty(),
                             input = input?.take(inputLimit).orEmpty(),
-                            output = rich.text,
+                            output = rich.text.ifBlank { resultError.orEmpty() },
                             outputResourceUri = rich.resourceUri,
                             outputSizeHint = rich.sizeHint,
                             inlineDiff = rich.inlineDiff,
@@ -559,7 +584,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                 ?: action["delta"]?.jsonPrimitive?.contentOrNull
                 ?: action["text"]?.jsonPrimitive?.contentOrNull
                 ?: ""
-            val invocationMsg = action["invocationMessage"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val invocationMsg = action["invocationMessage"].textOrMarkdown()?.takeIf { it.isNotBlank() }
             val inputDelta = action["toolInputDelta"]?.jsonPrimitive?.contentOrNull
                 ?: action["inputDelta"]?.jsonPrimitive?.contentOrNull
                 ?: ""

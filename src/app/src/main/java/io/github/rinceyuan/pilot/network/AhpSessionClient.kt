@@ -410,6 +410,9 @@ class AhpSessionClient(
     fun isConnectedToHost(envId: String): Boolean =
         webSocket != null && connectedEnvId == envId
 
+    /** Chats attached via the delta-bypass path because they looked heavy (tokens / checkpoints), not measured. */
+    internal val proactiveBypassChatUris: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     internal fun shouldUseLightweightAttach(chatUri: String): Boolean =
         chatUri in oversizedChatUris || chatUri in slowSnapshotChatUris
 
@@ -510,6 +513,7 @@ class AhpSessionClient(
         lastToHostGroup = hostGroup
         awpsConnectionId = null
         awpsReconnectionToken = null
+        lastAwpsSequenceId = 0L
 
         val request = Request.Builder()
             .url(wsUrl)
@@ -628,6 +632,9 @@ class AhpSessionClient(
     }
 
     /** Open state of the current AWPS resume attempt (see openState in openSocketAndJoinGroups). */
+    /** Highest AWPS reliable-protocol sequence id processed on the current connection (dedups redelivery). */
+    @Volatile internal var lastAwpsSequenceId = 0L
+
     @Volatile private var resumeOpenState = java.util.concurrent.atomic.AtomicInteger(2)
 
     fun canAttemptAwpsNativeResume(envId: String): Boolean =
@@ -1073,7 +1080,9 @@ class AhpSessionClient(
         val availableModels: List<io.github.rinceyuan.pilot.data.ModelOption>,
         val defaultDirectory: String,
         val parkedAtMs: Long,
-        val pingTimer: java.util.Timer
+        val pingTimer: java.util.Timer,
+        /** Highest AWPS sequence id acknowledged on this socket (continues counting while parked). */
+        val lastSequenceId: java.util.concurrent.atomic.AtomicLong
     )
 
     /** Parked sockets by host id; at most [maxParkedConnections]. */
@@ -1130,7 +1139,8 @@ class AhpSessionClient(
             availableModels = s.availableModels,
             defaultDirectory = s.defaultDirectory,
             parkedAtMs = System.currentTimeMillis(),
-            pingTimer = timer
+            pingTimer = timer,
+            lastSequenceId = java.util.concurrent.atomic.AtomicLong(lastAwpsSequenceId)
         )
         parkedPool[envId] = conn
         while (parkedPool.size > maxParkedConnections) {
@@ -1203,6 +1213,7 @@ class AhpSessionClient(
         lastWsSubprotocol = p.wsSubprotocol
         lastToHostGroup = p.toHostGroup
         lastSeenServerSeq.set(p.lastSeenServerSeq)
+        lastAwpsSequenceId = p.lastSequenceId.get()
         lastSubscription = null
         val startedAt = System.currentTimeMillis()
         val alive = try {
@@ -1268,6 +1279,7 @@ class AhpSessionClient(
         val seqId = runCatching {
             json.parseToJsonElement(raw).jsonObject["sequenceId"]?.jsonPrimitive?.longOrNull
         }.getOrNull() ?: return
+        parkedPool.values.firstOrNull { it.ws === ws }?.lastSequenceId?.accumulateAndGet(seqId) { a, b -> maxOf(a, b) }
         ws.send(buildJsonObject {
             put("type", "sequenceAck")
             put("sequenceId", seqId)
@@ -1597,14 +1609,18 @@ class AhpSessionClient(
         lastInboundFrameAtMs = System.currentTimeMillis()
         val frame = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
 
-        // Reliable Web PubSub sequence acknowledgment
+        // Reliable Web PubSub sequence acknowledgment. After a reliable resume the service redelivers every
+        // message whose ack it had not received; processing those again appended streamed text twice.
         val seqId = frame["sequenceId"]?.jsonPrimitive?.longOrNull
         if (seqId != null) {
+            val duplicate = seqId <= lastAwpsSequenceId
+            if (!duplicate) lastAwpsSequenceId = seqId
             val ack = buildJsonObject {
                 put("type", "sequenceAck")
-                put("sequenceId", seqId)
+                put("sequenceId", maxOf(seqId, lastAwpsSequenceId))
             }.toString()
             ws.send(ack)
+            if (duplicate) return
         }
 
         when (frame["type"]?.jsonPrimitive?.contentOrNull) {
@@ -1636,6 +1652,8 @@ class AhpSessionClient(
                     val connId = frame["connectionId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     val reconnTok = frame["reconnectionToken"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                     if (connId != null && reconnTok != null) {
+                        // Sequence ids are per AWPS connection; only a resumed connection keeps counting.
+                        if (connId != awpsConnectionId) lastAwpsSequenceId = 0L
                         awpsConnectionId = connId
                         awpsReconnectionToken = reconnTok
                         Log.d("AhpClient", "Captured AWPS reliable resume token (connectionId=$connId)")
@@ -1807,12 +1825,37 @@ class AhpSessionClient(
         }
     }
 
+    /**
+     * Hosts send `chat/turnsLoaded` before actions that refer to the loaded (older) turns, so it has to be
+     * merged at its position in the batch; merged afterwards, those actions missed their turn (a truncation was
+     * ignored, or an empty placeholder turn was created and the real loaded turn then dropped as a duplicate).
+     */
+    private fun reduceTurnsInOrder(turns: List<ChatTurn>, actions: List<JsonObject>): List<ChatTurn> {
+        fun isTurnsLoaded(a: JsonObject) = a["type"]?.jsonPrimitive?.contentOrNull == "chat/turnsLoaded"
+        if (actions.none(::isTurnsLoaded)) return AhpParser.reduceActionsBatch(turns, actions)
+        var current = turns
+        var segment = ArrayList<JsonObject>()
+        for (a in actions) {
+            if (!isTurnsLoaded(a)) {
+                segment += a
+                continue
+            }
+            current = AhpParser.reduceActionsBatch(current, segment)
+            segment = ArrayList()
+            val loaded = runCatching { AhpParser.parseChatSnapshot(a) }.getOrDefault(emptyList())
+            val existingIds = current.mapTo(HashSet()) { it.id }
+            val freshOlder = loaded.filter { it.id !in existingIds }
+            if (freshOlder.isNotEmpty()) current = freshOlder + current
+        }
+        return AhpParser.reduceActionsBatch(current, segment)
+    }
+
     private fun applyChatActionsBatch(batch: List<Pair<JsonObject, JsonObject>>) {
         if (batch.isEmpty()) return
         val actions = batch.map { it.second }
         if (retryableSends.isNotEmpty()) actions.forEach(::detectCredentialPinFailure)
         _state.update { s ->
-            var nextTurns = AhpParser.reduceActionsBatch(s.turns, actions)
+            var nextTurns = reduceTurnsInOrder(s.turns, actions)
             var nextPending = s.pendingMessages
             var shouldClearStaleError = false
             var nextActivity = s.activityStatus
@@ -1853,14 +1896,7 @@ class AhpSessionClient(
                         }
                     }
                     "chat/turnsLoaded" -> {
-                        val loadedTurns = AhpParser.parseChatSnapshot(action)
-                        if (loadedTurns.isNotEmpty()) {
-                            val existingIds = nextTurns.mapTo(HashSet()) { it.id }
-                            val freshOlder = loadedTurns.filter { it.id !in existingIds }
-                            if (freshOlder.isNotEmpty()) {
-                                nextTurns = freshOlder + nextTurns
-                            }
-                        }
+                        // The loaded turns themselves were merged in order by reduceTurnsInOrder.
                         nextTurnsNextCursor = action["turnsNextCursor"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
                         nextLoadingOlderTurns = false
                     }

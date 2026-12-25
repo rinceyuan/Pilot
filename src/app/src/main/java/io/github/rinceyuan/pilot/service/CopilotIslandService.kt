@@ -263,6 +263,7 @@ class CopilotIslandService : Service() {
         private const val CROSS_HOST_DONE_CHANNEL_ID = "copilot_cross_host_done"
         private const val NOTIFICATION_ID = 1001
         private const val ALERT_NOTIFICATION_ID = 1002
+        private const val UNDELIVERED_NOTIFICATION_ID = 1003
         private const val CROSS_HOST_ALERT_BASE_ID = 2000
         private const val ACTION_UPDATE = "io.github.rinceyuan.pilot.action.UPDATE_ISLAND"
         private const val ACTION_STOP = "io.github.rinceyuan.pilot.action.STOP_ISLAND"
@@ -397,7 +398,9 @@ class CopilotIslandService : Service() {
             if (!hadServiceOrSnapshot) return
             val nm = appCtx.getSystemService(NotificationManager::class.java)
             runCatching { nm.cancel(NOTIFICATION_ID) }
-            if (isRunning) {
+            // Created but not yet in the foreground: stopping now would break the startForegroundService()
+            // contract (crash); onStartCommand sees latestSnapshot == null and stops right after startForeground.
+            if (isRunning && inForeground) {
                 startRequested = false
                 runCatching {
                     appCtx.stopService(Intent(appCtx, CopilotIslandService::class.java))
@@ -512,6 +515,38 @@ class CopilotIslandService : Service() {
 
             val nm = appCtx.getSystemService(NotificationManager::class.java)
             runCatching { nm.notify(ALERT_NOTIFICATION_ID, builder.build()) }
+        }
+
+        /**
+         * A notification approval / reply that could not be delivered. Separate id: the attention alert is
+         * replaced or cleared on every live-state change, which removed this notice (and its text) at once.
+         */
+        fun notifyActionUndelivered(context: Context, title: String, body: String) {
+            val appCtx = context.applicationContext
+            ensureAlertChannel(appCtx)
+            val launchIntent = Intent(appCtx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pendingIntent = PendingIntent.getActivity(
+                appCtx,
+                UNDELIVERED_NOTIFICATION_ID,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notification = Notification.Builder(appCtx, ALERT_CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(Notification.BigTextStyle().bigText(body))
+                .setContentIntent(pendingIntent)
+                .setAutoCancel(true)
+                .setCategory(Notification.CATEGORY_ERROR)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true)
+                .build()
+            val nm = appCtx.getSystemService(NotificationManager::class.java)
+            runCatching { nm.notify(UNDELIVERED_NOTIFICATION_ID, notification) }
         }
 
         fun cancelAttentionAlert(context: Context, force: Boolean = false) {

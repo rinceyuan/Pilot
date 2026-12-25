@@ -234,13 +234,16 @@ fun ChatScreen(
     onCreateNewSessionOnSameHost: () -> Unit = {},
     onLoadOlderTurns: () -> Unit = {}
 ) {
-    var showModelSheet by remember { mutableStateOf(false) }
-    var showSessionSheet by remember { mutableStateOf(false) }
-    var showTerminalSheet by remember { mutableStateOf(false) }
-    var showAutomationSheet by remember { mutableStateOf(false) }
-    var showPlanSheet by remember { mutableStateOf(false) }
-    var showChangesetSheet by remember { mutableStateOf(false) }
-    var showDisposeConfirm by remember { mutableStateOf(false) }
+    // Session-scoped sheets / dialogs close when another session is opened (e.g. from a notification) while the
+    // chat screen stays composed; a still-open "destroy session" dialog would otherwise target the new session.
+    val sheetSessionKey = liveState.sessionUri
+    var showModelSheet by remember(sheetSessionKey) { mutableStateOf(false) }
+    var showSessionSheet by remember(sheetSessionKey) { mutableStateOf(false) }
+    var showTerminalSheet by remember(sheetSessionKey) { mutableStateOf(false) }
+    var showAutomationSheet by remember(sheetSessionKey) { mutableStateOf(false) }
+    var showPlanSheet by remember(sheetSessionKey) { mutableStateOf(false) }
+    var showChangesetSheet by remember(sheetSessionKey) { mutableStateOf(false) }
+    var showDisposeConfirm by remember(sheetSessionKey) { mutableStateOf(false) }
     var showQuickPhrasesDialog by remember { mutableStateOf(false) }
     var showSessionSwitcherSheet by remember { mutableStateOf(false) }
     var sendAsSteering by remember { mutableStateOf(false) }

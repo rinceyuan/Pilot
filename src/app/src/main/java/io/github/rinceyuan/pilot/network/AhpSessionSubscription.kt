@@ -1413,7 +1413,10 @@ suspend fun AhpSessionClient.attachToSession(
                 reuseExistingConnection = true,
                 isConfirmedOversized = false
             )
-            if (bypassed) return
+            if (bypassed) {
+                proactiveBypassChatUris += chatUri
+                return
+            }
             // If direct delta bypass closed the socket (e.g. non-replay after host restart),
             // restore an authenticated socket and re-subscribe sessionUri before trying chat/subscribe.
             if (webSocket == null || connectedEnvId != env.id) {

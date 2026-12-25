@@ -5,6 +5,7 @@ import io.github.rinceyuan.pilot.data.ChatTurn
 import io.github.rinceyuan.pilot.data.ModelOption
 import io.github.rinceyuan.pilot.data.SessionSummary
 import io.github.rinceyuan.pilot.data.TokenStore
+import io.github.rinceyuan.pilot.data.ToolCallStatus
 import io.github.rinceyuan.pilot.network.ActiveTasksSummary
 import io.github.rinceyuan.pilot.network.AhpParser
 import io.github.rinceyuan.pilot.network.mergeDeltaBypassTurns
@@ -215,6 +216,32 @@ class ContextTierAndSessionFilterTest {
             onlineHostIds = emptySet()
         )
         assertEquals(listOf("s-none"), filtered.map { it.id })
+    }
+
+    @Test
+    fun toolCallCompleteReadsNestedResultAndResultConfirmation() {
+        fun act(raw: String) = Json.parseToJsonElement(raw).jsonObject
+        val started = AhpParser.reduceAction(
+            listOf(ChatTurn(id = "t1", isActive = true)),
+            act("""{"type":"chat/toolCallStart","turnId":"t1","toolCallId":"c1","toolName":"bash","invocationMessage":{"markdown":"Run **ls**"}}""")
+        )
+        val failed = AhpParser.reduceAction(
+            started,
+            act("""{"type":"chat/toolCallComplete","turnId":"t1","toolCallId":"c1","result":{"success":false,"error":{"message":"exit 2"}}}""")
+        )
+        val failedCall = failed[0].parts.filterIsInstance<ChatPart.ToolCall>().single()
+        assertEquals("Run **ls**", failedCall.displayName)
+        assertEquals(ToolCallStatus.FAILED, failedCall.status)
+        assertEquals("exit 2", failedCall.output)
+
+        val needsConfirm = AhpParser.reduceAction(
+            started,
+            act("""{"type":"chat/toolCallComplete","turnId":"t1","toolCallId":"c1","result":{"success":true},"requiresResultConfirmation":true}""")
+        )
+        assertEquals(
+            ToolCallStatus.PENDING_RESULT_CONFIRMATION,
+            needsConfirm[0].parts.filterIsInstance<ChatPart.ToolCall>().single().status
+        )
     }
 
     @Test

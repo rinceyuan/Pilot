@@ -493,7 +493,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (now - lastRejectionResyncAtMs < 5_000L || _uiState.value.screen != AppScreen.CHAT) return@launch
                 lastRejectionResyncAtMs = now
                 diagnosticsLog.record("ChatPerf", "resync after rejected action session=${liveState.value.sessionUri}")
-                reconnectActiveSession()
+                val session = _uiState.value.activeSessionSummary ?: return@launch
+                // Re-read the chat snapshot on the current socket: a forced reconnect only resumes the transport
+                // or replays newer actions (the stale local state stays) and fails in-flight sends. Oversized
+                // chats keep their lightweight path instead of downloading the whole transcript.
+                val heavy = liveState.value.chatUri?.let {
+                    ahpClient.shouldUseLightweightAttach(it) || it in ahpClient.proactiveBypassChatUris
+                } == true || liveState.value.isOversizedWithoutHistory
+                openSession(session, fromAutoReconnect = true, reloadFullHistory = !heavy)
             }
         }
         ahpClient.onModelCatalogMiss = { send ->
@@ -1314,8 +1321,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val activeTasks = fetchedActiveTasks ?: lastActiveTasksSummary
                 // A pin toggled while this refresh was in flight must not be reverted by its older pin list.
-                val pins = pendingPinChanges.entries.fold(fetchedPins) { acc, (taskId, pinned) ->
-                    if (pinned) acc + taskId else acc - taskId
+                // Once a change was confirmed before this refresh started, the fetched list already includes it.
+                pendingPinChanges.entries.removeIf { (_, c) -> c.confirmedAtMs in 1 until refreshStartedAtMs }
+                val pins = pendingPinChanges.entries.fold(fetchedPins) { acc, (taskId, change) ->
+                    if (change.pinned) acc + taskId else acc - taskId
                 }
                 val login = tokenStore.login.orEmpty().ifBlank {
                     runCatching { api.getCurrentUser(token).login }.getOrDefault("")
@@ -2145,21 +2154,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 liveState.value.phase == ConnectionPhase.READ_ONLY_HISTORY
         }
 
-    private fun steerCloudTask(message: String?) {
-        val token = tokenStore.token ?: return
-        val taskId = _uiState.value.activeSessionSummary?.taskId ?: return
+    private fun steerCloudTask(message: String?): Boolean {
+        val token = tokenStore.token ?: return false
+        val session = _uiState.value.activeSessionSummary ?: return false
+        val taskId = session.taskId ?: return false
         viewModelScope.launch {
             val result = runCatchingActive { api.steerTask(token, taskId, message) }
-            _uiState.update {
-                it.copy(toastMessage = result.fold(
-                    onSuccess = { if (message == null) "已请求中止云端任务" else "已向云端任务追加指令" },
-                    onFailure = { e -> "云端任务操作失败: ${e.message}" }
-                ))
+            _uiState.update { st ->
+                // The input box was cleared on send; put a follow-up that did not go out back as the draft.
+                val drafts = if (result.isFailure && message != null && st.draftFor(session.id).isBlank()) {
+                    st.draftMessages + (session.id to message)
+                } else st.draftMessages
+                st.copy(
+                    draftMessages = drafts,
+                    toastMessage = result.fold(
+                        onSuccess = { if (message == null) "已请求中止云端任务" else "已向云端任务追加指令" },
+                        onFailure = { e ->
+                            "云端任务操作失败: ${e.message}" + if (message != null) "，已恢复输入框内容" else ""
+                        }
+                    )
+                )
             }
         }
+        return true
     }
 
-    fun abortCloudTask() = steerCloudTask(null)
+    fun abortCloudTask() {
+        steerCloudTask(null)
+    }
 
     fun createCloudTaskPullRequest() {
         val token = tokenStore.token ?: return
@@ -2182,7 +2204,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun sendReply(text: String, sendAsSteering: Boolean = false): Boolean {
         if (isActiveCloudSteerable) {
             if (text.isBlank()) return false
-            steerCloudTask(text.trim())
+            if (!steerCloudTask(text.trim())) return false
             val key = _uiState.value.activeSessionSummary?.id.orEmpty()
             _uiState.update { it.copy(draftMessages = it.draftMessages - key) }
             return true
@@ -2679,21 +2701,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val next = if (wasPinned) st.pinnedTaskIds - taskId else st.pinnedTaskIds + taskId
             st.copy(pinnedTaskIds = next)
         }
-        pendingPinChanges[taskId] = !wasPinned
+        val pinChange = PinChange(pinned = !wasPinned)
+        pendingPinChanges[taskId] = pinChange
         viewModelScope.launch {
             try {
                 if (wasPinned) api.unpinTask(token, taskId) else api.pinTask(token, taskId)
+                // Keep overlaying until a refresh that started after this point has replaced the pin list.
+                pinChange.confirmedAtMs = System.currentTimeMillis()
                 _uiState.update { it.copy(toastMessage = if (wasPinned) "已取消置顶" else "已置顶该会话") }
             } catch (e: CancellationException) {
+                pendingPinChanges.remove(taskId, pinChange)
                 throw e
             } catch (e: Exception) {
+                pendingPinChanges.remove(taskId, pinChange)
                 // Rollback on failure
                 _uiState.update { st ->
                     val rollback = if (wasPinned) st.pinnedTaskIds + taskId else st.pinnedTaskIds - taskId
                     st.copy(pinnedTaskIds = rollback, toastMessage = "置顶操作失败: ${e.message}")
                 }
-            } finally {
-                pendingPinChanges.remove(taskId, !wasPinned)
             }
         }
     }
@@ -3027,7 +3052,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val trimmed = replyText.trim()
         if (trimmed.isBlank()) return
         if (!awaitLiveForNotificationAction()) {
-            notifyNotificationActionUndelivered("回复未送达", "实时连接未恢复，请打开 Pilot 重新回复：$trimmed")
+            notifyNotificationActionUndelivered("回复未送达", "实时连接未恢复，回复已放进输入框，请打开 Pilot 重发：$trimmed", trimmed)
             return
         }
         val live = ahpClient.state.value
@@ -3039,7 +3064,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (answers == null || !completeInputRequest(pendingInput.id, "accept", answers)) {
                 notifyNotificationActionUndelivered(
                     "回复未送达",
-                    if (answers == null) "无法用「$trimmed」回答这个问题，请打开 Pilot 选择" else "连接已断开，请打开 Pilot 重新回复"
+                    if (answers == null) "无法用「$trimmed」回答这个问题，请打开 Pilot 选择" else "连接已断开，请打开 Pilot 重新回复：$trimmed"
                 )
             }
             return
@@ -3048,7 +3073,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (attachments.isNotEmpty()) _uiState.update { it.copy(pendingImages = emptyList()) }
         val sent = sendReply(trimmed, sendAsSteering = false)
         if (attachments.isNotEmpty()) _uiState.update { it.copy(pendingImages = attachments) }
-        if (!sent) notifyNotificationActionUndelivered("回复未送达", "请打开 Pilot 重新发送：$trimmed")
+        if (!sent) notifyNotificationActionUndelivered("回复未送达", "回复已放进输入框，请打开 Pilot 重发：$trimmed", trimmed)
     }
 
     private suspend fun handleNotificationApproval(turnId: String, toolCallId: String, approved: Boolean) {
@@ -3105,13 +3130,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun notifyNotificationActionUndelivered(title: String, body: String) {
-        CopilotIslandService.notifyAttentionNeeded(
-            context = getApplication(),
-            alertKey = "undelivered:${System.currentTimeMillis()}",
-            title = title,
-            body = body
-        )
+    private fun notifyNotificationActionUndelivered(title: String, body: String, replyText: String? = null) {
+        if (!replyText.isNullOrBlank()) {
+            // The reply only existed in the notification; keep it as the session's draft for a resend.
+            val key = _uiState.value.activeSessionSummary?.id
+                ?: liveState.value.sessionUri?.removePrefix("ahp-session:/")
+            if (!key.isNullOrBlank()) {
+                _uiState.update { st ->
+                    if (st.draftFor(key).isBlank()) st.copy(draftMessages = st.draftMessages + (key to replyText)) else st
+                }
+            }
+        }
+        CopilotIslandService.notifyActionUndelivered(getApplication(), title, body)
     }
 
     /**
@@ -3342,7 +3372,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile private var lastActiveTasksSummary: ActiveTasksSummary? = null
     @Volatile private var lastActiveTasksAtMs = 0L
     /** taskId -> desired pinned state for pin/unpin calls still in flight. */
-    private val pendingPinChanges = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private class PinChange(val pinned: Boolean) {
+        /** 0 while the pin/unpin call is in flight. */
+        @Volatile var confirmedAtMs: Long = 0L
+    }
+    private val pendingPinChanges = java.util.concurrent.ConcurrentHashMap<String, PinChange>()
     @Volatile private var creatingRemoteSession = false
 
     companion object {

@@ -509,8 +509,8 @@ object AhpParser {
                 val tc = obj["toolCall"] as? JsonObject ?: obj
                 val callId = tc["toolCallId"]?.jsonPrimitive?.contentOrNull ?: id
                 val toolName = tc["toolName"]?.jsonPrimitive?.contentOrNull ?: "tool"
-                val displayName = tc["displayName"]?.jsonPrimitive?.contentOrNull
-                    ?: tc["invocationMessage"]?.jsonPrimitive?.contentOrNull
+                val displayName = tc["displayName"].textOrMarkdown()
+                    ?: tc["invocationMessage"].textOrMarkdown()
                     ?: toolName
                 val intention = tc["intention"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val isTaskComplete = toolName == "task_complete" ||
@@ -518,10 +518,10 @@ object AhpParser {
                     displayName.equals("Marking task complete", ignoreCase = true)
                 val inputLimit = if (isTaskComplete) 16000 else 2000
                 val outputLimit = if (isTaskComplete) 16000 else 3000
-                val input = tc["toolInput"]?.jsonPrimitive?.contentOrNull?.take(inputLimit).orEmpty()
+                val input = (tc["toolInput"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.contentOrNull?.take(inputLimit).orEmpty()
                 val statusStr = tc["status"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 val success = tc["success"]?.jsonPrimitive?.booleanOrNull
-                val confirmationTitle = tc["confirmationTitle"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val confirmationTitle = tc["confirmationTitle"].textOrMarkdown().orEmpty()
                 val confirmationOptions = parseToolConfirmationOptions(
                     (tc["options"] as? JsonArray) ?: (tc["confirmationOptions"] as? JsonArray)
                 )
@@ -580,8 +580,8 @@ object AhpParser {
                 } else null
             }
             else -> {
-                val fallback = obj["content"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["text"]?.jsonPrimitive?.contentOrNull
+                val fallback = obj["content"].textOrMarkdown()
+                    ?: obj["text"].textOrMarkdown()
                 if (!fallback.isNullOrBlank()) ChatPart.Markdown(id = id, content = fallback) else null
             }
         }
