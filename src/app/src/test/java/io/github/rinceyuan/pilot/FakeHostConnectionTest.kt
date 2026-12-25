@@ -9,6 +9,8 @@ import io.github.rinceyuan.pilot.network.attachToSession
 import io.github.rinceyuan.pilot.network.createAndAttachSession
 import io.github.rinceyuan.pilot.network.ensureConnected
 import io.github.rinceyuan.pilot.network.awaitUserMessageAck
+import io.github.rinceyuan.pilot.network.completeInputRequest
+import io.github.rinceyuan.pilot.network.confirmToolCall
 import io.github.rinceyuan.pilot.network.sendUserMessage
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -385,6 +387,144 @@ class FakeHostConnectionTest {
             running.set(false)
             pump.join(2_000)
         }
+    }
+
+    private fun toolPart(s: LiveSessionState, id: String) =
+        s.turns.flatMap { it.parts }.filterIsInstance<ChatPart.ToolCall>().firstOrNull { it.id == id }
+
+    private fun inputPart(s: LiveSessionState, id: String) =
+        s.turns.flatMap { it.parts }.filterIsInstance<ChatPart.InputRequest>().firstOrNull { it.id == id }
+
+    /** Drops the connection on the first client dispatch of [actionType]; the frame never reaches the host. */
+    private fun loseNext(actionType: String) {
+        var armed = true
+        host.beforeAnswer = { method, params ->
+            val type = ((params["action"] as? JsonObject)?.get("type"))?.jsonPrimitive?.contentOrNull
+            if (armed && method == "dispatchAction" && type == actionType) {
+                armed = false
+                host.dropConnection()
+                true
+            } else false
+        }
+    }
+
+    @Test
+    fun toolApprovalLostInADrop_isAskedAgainAfterReconnect() {
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/toolCallStart"); put("turnId", "t2"); put("toolCallId", "c1"); put("toolName", "bash")
+        })
+        host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/toolCallReady"); put("turnId", "t2"); put("toolCallId", "c1"); put("confirmationTitle", "Run bash?")
+        })
+        awaitState("waiting for approval") { toolPart(it, "c1")?.status == io.github.rinceyuan.pilot.data.ToolCallStatus.PENDING_CONFIRMATION }
+        loseNext("chat/toolCallConfirmed")
+        assertTrue(client.confirmToolCall("t2", "c1", approved = true))
+        awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+        host.beforeAnswer = null
+        attach()
+        awaitState("reconnected") { it.phase == ConnectionPhase.CONNECTED }
+        // The host never got the approval and still waits: either the phone resent it, or it asks again.
+        val deadline = System.currentTimeMillis() + 8_000
+        while (System.currentTimeMillis() < deadline) {
+            val resent = host.receivedActions("chat/toolCallConfirmed").size >= 2 // the first copy was lost
+            val askingAgain = toolPart(client.state.value, "c1")?.status == io.github.rinceyuan.pilot.data.ToolCallStatus.PENDING_CONFIRMATION
+            if (resent || askingAgain) return
+            Thread.sleep(50)
+        }
+        fail("approval lost: phone shows ${toolPart(client.state.value, "c1")?.status}, host never received it")
+    }
+
+    @Test
+    fun confirmedToolApproval_isNotResentAfterALaterReconnect() {
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/toolCallStart"); put("turnId", "t2"); put("toolCallId", "c1"); put("toolName", "bash")
+        })
+        host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/toolCallReady"); put("turnId", "t2"); put("toolCallId", "c1"); put("confirmationTitle", "Run bash?")
+        })
+        awaitState("waiting for approval") { toolPart(it, "c1")?.status == io.github.rinceyuan.pilot.data.ToolCallStatus.PENDING_CONFIRMATION }
+        assertTrue(client.confirmToolCall("t2", "c1", approved = true))
+        val deadline = System.currentTimeMillis() + 3_000
+        while (host.receivedActions("chat/toolCallConfirmed").isEmpty() && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        Thread.sleep(300) // echo applied
+        host.dropConnection()
+        awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+        attach()
+        awaitState("reconnected") { it.phase == ConnectionPhase.CONNECTED }
+        Thread.sleep(1_000)
+        assertEquals("approval sent once", 1, host.receivedActions("chat/toolCallConfirmed").size)
+    }
+
+    @Test
+    fun toolApprovalAppliedButEchoLost_snapshotReconnectDoesNotResend() {
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/toolCallStart"); put("turnId", "t2"); put("toolCallId", "c1"); put("toolName", "bash")
+        })
+        host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/toolCallReady"); put("turnId", "t2"); put("toolCallId", "c1"); put("confirmationTitle", "Run bash?")
+        })
+        awaitState("waiting for approval") { toolPart(it, "c1")?.status == io.github.rinceyuan.pilot.data.ToolCallStatus.PENDING_CONFIRMATION }
+        // The host applies the approval, but the socket dies before its echo gets out, and the relay forgets it.
+        var armed = true
+        host.beforeAnswer = { method, params ->
+            val type = ((params["action"] as? JsonObject)?.get("type"))?.jsonPrimitive?.contentOrNull
+            if (armed && method == "dispatchAction" && type == "chat/toolCallConfirmed") {
+                armed = false
+                host.dropConnection()
+                host.forgetRelayConnections()
+            }
+            false
+        }
+        assertTrue(client.confirmToolCall("t2", "c1", approved = true))
+        awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+        host.beforeAnswer = null
+        host.snapshotTurns += buildJsonObject {
+            put("id", "t2"); put("state", "in_progress")
+            putJsonObject("message") { put("text", "go") }
+            put("responseParts", kotlinx.serialization.json.buildJsonArray {
+                add(buildJsonObject {
+                    put("kind", "toolCall")
+                    putJsonObject("toolCall") { put("toolCallId", "c1"); put("toolName", "bash"); put("status", "running") }
+                })
+            })
+        }
+        host.reconnectMode = "snapshot"
+        attach()
+        awaitState("reconnected") { it.phase == ConnectionPhase.CONNECTED }
+        Thread.sleep(1_000)
+        assertEquals("approval not resent", 1, host.receivedActions("chat/toolCallConfirmed").size)
+        assertNull("no false rejection banner", client.state.value.errorMessage)
+    }
+
+    @Test
+    fun inputAnswerLostInADrop_isAskedAgainAfterReconnect() {
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/inputRequested"); put("turnId", "t2")
+            putJsonObject("request") { put("id", "q1"); put("message", "Continue?") }
+        })
+        awaitState("question shown") { inputPart(it, "q1")?.request?.isPending == true }
+        loseNext("chat/inputCompleted")
+        assertTrue(client.completeInputRequest("q1", "accept"))
+        awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+        host.beforeAnswer = null
+        attach()
+        awaitState("reconnected") { it.phase == ConnectionPhase.CONNECTED }
+        val deadline = System.currentTimeMillis() + 8_000
+        while (System.currentTimeMillis() < deadline) {
+            val resent = host.receivedActions("chat/inputCompleted").size >= 2 // the first copy was lost
+            val askingAgain = inputPart(client.state.value, "q1")?.request?.isPending == true
+            if (resent || askingAgain) return
+            Thread.sleep(50)
+        }
+        fail("answer lost: phone shows response=${inputPart(client.state.value, "q1")?.request?.response}, host never received it")
     }
 
     private fun dropWhileStreamingThenCatchUp(mode: String): LiveSessionState {

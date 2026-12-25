@@ -1,5 +1,6 @@
 package io.github.rinceyuan.pilot.network
 
+import kotlinx.coroutines.launch
 import android.util.Log
 import io.github.rinceyuan.pilot.crypto.HpkeSealer
 import io.github.rinceyuan.pilot.data.ActiveClientInfo
@@ -523,6 +524,67 @@ internal fun AhpSessionClient.rollbackUnackedUserMessage(
     }
 }
 
+/** Key under which an interaction (approval, result approval, input answer) awaits the host's echo. */
+internal fun interactionKey(action: JsonObject): String? {
+    val type = action["type"]?.jsonPrimitive?.contentOrNull ?: return null
+    val toolCallId = action["toolCallId"]?.jsonPrimitive?.contentOrNull
+    return when (type) {
+        "chat/toolCallConfirmed" -> toolCallId?.let { "confirm:$it" }
+        "chat/toolCallResultConfirmed" -> toolCallId?.let { "result:$it" }
+        "chat/inputCompleted" -> action["requestId"]?.jsonPrimitive?.contentOrNull?.let { "input:$it" }
+        else -> null
+    }
+}
+
+/**
+ * Approvals and input answers are shown as done at once. A frame lost with a dying socket left the phone showing
+ * "running" / "answered" while the host still waited, with no button left to retry. Until the host echoes it,
+ * resend it once a new connection to the same chat is up (a duplicate the host already had is rejected, which
+ * triggers the usual resync).
+ */
+internal fun AhpSessionClient.trackUnconfirmedInteraction(chatUri: String, action: JsonObject) {
+    val key = interactionKey(action) ?: return
+    val requestId = action["requestId"]?.jsonPrimitive?.contentOrNull
+    val turnId = action["turnId"]?.jsonPrimitive?.contentOrNull
+        ?: _state.value.turns.firstOrNull { t -> t.parts.any { it is ChatPart.InputRequest && it.id == requestId } }?.id
+    val token = AhpSessionClient.UnconfirmedInteraction(turnId)
+    unconfirmedInteractions[key] = token
+    val sentOn = webSocket
+    backfillScope.launch {
+        var socket = sentOn
+        var resends = 0
+        val deadline = System.currentTimeMillis() + INTERACTION_CONFIRM_MS
+        try {
+            while (System.currentTimeMillis() < deadline && unconfirmedInteractions[key] === token) {
+                val s = _state.value
+                if (s.chatUri != null && s.chatUri != chatUri) return@launch
+                val ws = webSocket
+                // A held replay may still carry the echo: wait until it is applied.
+                if (ws != null && ws !== socket && s.phase == ConnectionPhase.CONNECTED &&
+                    s.chatUri == chatUri && currentChatUri == chatUri && !isReplayGated(chatUri)
+                ) {
+                    if (resends >= 2) return@launch
+                    resends++
+                    socket = ws
+                    val seq = nextTrackedClientSeq()
+                    val sent = rpcNotify("dispatchAction", buildJsonObject {
+                        put("channel", chatUri)
+                        put("clientSeq", seq)
+                        put("action", action)
+                    })
+                    if (!sent) dispatchedSeqs.remove(seq)
+                    onDiagEvent?.invoke("AhpPerf", "resent unconfirmed $key after reconnect (sent=$sent)")
+                }
+                kotlinx.coroutines.delay(250L)
+            }
+        } finally {
+            unconfirmedInteractions.remove(key, token)
+        }
+    }
+}
+
+internal const val INTERACTION_CONFIRM_MS = 90_000L
+
 /**
  * Reorders queued pending messages via `chat/queuedMessagesReordered`.
  */
@@ -604,6 +666,7 @@ fun AhpSessionClient.confirmToolCall(
         dispatchedSeqs.remove(seq)
         return false
     }
+    trackUnconfirmedInteraction(chatUri, params["action"] as JsonObject)
     val optimisticAction = buildJsonObject {
         put("type", "chat/toolCallConfirmed")
         put("turnId", turnId)
@@ -700,6 +763,7 @@ fun AhpSessionClient.confirmToolCallResult(
         dispatchedSeqs.remove(seq)
         return false
     }
+    trackUnconfirmedInteraction(chatUri, params["action"] as JsonObject)
     val optimisticAction = buildJsonObject {
         put("type", "chat/toolCallResultConfirmed")
         put("turnId", turnId)
@@ -789,6 +853,7 @@ fun AhpSessionClient.completeInputRequest(
         dispatchedSeqs.remove(seq)
         return false
     }
+    trackUnconfirmedInteraction(chatUri, params["action"] as JsonObject)
     _state.update { s -> s.copy(turns = AhpParser.reduceAction(s.turns, actionObj)) }
     return true
 }

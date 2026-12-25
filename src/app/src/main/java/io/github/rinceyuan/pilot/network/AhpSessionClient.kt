@@ -126,6 +126,30 @@ class AhpSessionClient(
      */
     internal val awaitingSendIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     internal val hostConfirmedSendIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** Interactions (see trackUnconfirmedInteraction) still waiting for the host's echo, by interactionKey. */
+    internal val unconfirmedInteractions = ConcurrentHashMap<String, UnconfirmedInteraction>()
+
+    internal class UnconfirmedInteraction(val turnId: String?)
+
+    /**
+     * A chat snapshot is the host's truth: an interaction it no longer shows as waiting was applied (or settled by
+     * someone else); resending it would only be rejected, with an error banner and a full reload.
+     */
+    internal fun reconcileInteractionsWithSnapshot(turns: List<ChatTurn>) {
+        if (unconfirmedInteractions.isEmpty()) return
+        val parts = turns.flatMap { it.parts }
+        for (key in unconfirmedInteractions.keys.toList()) {
+            val id = key.substringAfter(':')
+            val stillWaiting = when (key.substringBefore(':')) {
+                "confirm" -> parts.any { it is ChatPart.ToolCall && it.id == id && it.status == io.github.rinceyuan.pilot.data.ToolCallStatus.PENDING_CONFIRMATION }
+                "result" -> parts.any { it is ChatPart.ToolCall && it.id == id && it.status == io.github.rinceyuan.pilot.data.ToolCallStatus.PENDING_RESULT_CONFIRMATION }
+                "input" -> parts.any { it is ChatPart.InputRequest && it.id == id && it.request.isPending }
+                else -> false
+            }
+            if (!stillWaiting) unconfirmedInteractions.remove(key)
+        }
+    }
+
     /** Awaited sends the host rejected, with the reason shown to the user. */
     internal val hostRejectedSends = ConcurrentHashMap<String, String>()
 
@@ -344,6 +368,9 @@ class AhpSessionClient(
      */
     private val replayGateLock = Any()
     @Volatile private var replayGateChannels: Set<String> = emptySet()
+
+    /** True while live actions of [channel] are held behind a pending replay. */
+    internal fun isReplayGated(channel: String): Boolean = channel in replayGateChannels
     private val replayGateQueue = ArrayList<JsonObject>()
     private var replayGateToken = 0L
 
@@ -1958,6 +1985,24 @@ class AhpSessionClient(
             }.flatten())
         }
         if (retryableSends.isNotEmpty()) actions.forEach(::detectCredentialPinFailure)
+        if (unconfirmedInteractions.isNotEmpty()) {
+            for (a in actions) {
+                interactionKey(a)?.let { unconfirmedInteractions.remove(it) }
+                when (a["type"]?.jsonPrimitive?.contentOrNull) {
+                    // A tool that completed was evidently approved.
+                    "chat/toolCallComplete" -> {
+                        val id = ((a["toolCall"] as? JsonObject) ?: a)["toolCallId"]?.jsonPrimitive?.contentOrNull
+                            ?: a["toolCallId"]?.jsonPrimitive?.contentOrNull
+                        if (id != null) unconfirmedInteractions.remove("confirm:$id")
+                    }
+                    // An ended turn settled whatever it was waiting for.
+                    "chat/turnComplete", "chat/turnCancelled", "chat/turnError", "chat/error" -> {
+                        val turnId = a["turnId"]?.jsonPrimitive?.contentOrNull
+                        if (turnId != null) unconfirmedInteractions.entries.removeIf { it.value.turnId == turnId }
+                    }
+                }
+            }
+        }
         val channel = batch.first().first["channel"]?.jsonPrimitive?.contentOrNull
         _state.update { s ->
             // Callers check currentChatUri on the socket thread; a session switch can restore another chat's turns
@@ -2144,6 +2189,8 @@ class AhpSessionClient(
                 else ->
                     "宿主机拒绝了该操作: $rejectionReason"
             }
+            // The host saw it and refused: resending would only be refused again.
+            interactionKey(action)?.let { unconfirmedInteractions.remove(it) }
             if (awaitingSendIds.isNotEmpty()) {
                 val rejectedId = when (action["type"]?.jsonPrimitive?.contentOrNull) {
                     "chat/turnStarted" -> action["turnId"]?.jsonPrimitive?.contentOrNull
