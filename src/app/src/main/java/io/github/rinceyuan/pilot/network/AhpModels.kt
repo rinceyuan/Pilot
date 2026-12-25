@@ -93,8 +93,6 @@ enum class SendMessageOutcome {
 
 class RelayClosedException(message: String) : IllegalStateException(message)
 
-class ChatSnapshotTooLargeException(message: String) : IllegalStateException(message)
-
 class SessionNotFoundOnHostException(message: String) : IllegalStateException(message)
 
 internal fun isSessionNotFoundRpcError(message: String?): Boolean {

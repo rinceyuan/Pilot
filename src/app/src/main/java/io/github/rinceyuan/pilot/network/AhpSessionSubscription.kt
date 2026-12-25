@@ -1552,16 +1552,12 @@ suspend fun AhpSessionClient.attachToSession(
                 recordSlowSnapshotBypass(chatUri, definitiveRelayDrop)
                 return
             }
-            if (!definitiveRelayDrop) {
-                Log.w("AhpClient", "Delta-replay bypass unavailable after timeout; rethrowing for transient reconnect")
-                throw t
-            }
-            Log.w("AhpClient", "Delta-replay bypass unavailable; falling back to cloud history")
-            // Measured over the relay limit: later attaches must take the lightweight path, not retry this subscribe.
-            recordSlowSnapshotBypass(chatUri, definitiveRelayDrop = true)
-            throw ChatSnapshotTooLargeException(
-                "该会话实时快照超出宿主机 32MB 传输上限（${msg.ifBlank { "中继通道关闭" }}）"
-            )
+            // An oversized snapshot drops the relay while the host stays up, so the bypass reconnect succeeds.
+            // When the bypass fails too, the host itself went away (restart, crash, network): that says nothing
+            // about the chat's size, and marking it oversized (plus "too large", which stops auto-reconnect)
+            // turned a small chat into a history-only one. Rethrow as a transient failure instead.
+            Log.w("AhpClient", "Delta-replay bypass unavailable (relayDrop=$definitiveRelayDrop); rethrowing for transient reconnect")
+            throw t
         }
         val chatSnapObj = chatSnapResp["snapshot"] as? JsonObject
         updateServerSeq(chatSnapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull)
@@ -1680,7 +1676,7 @@ suspend fun AhpSessionClient.attachToSession(
             it.copy(
                 phase = ConnectionPhase.ERROR,
                 connectionProgress = ConnectionProgress(),
-                errorMessage = if (t is ChatSnapshotTooLargeException || t is SessionNotFoundOnHostException) {
+                errorMessage = if (t is SessionNotFoundOnHostException) {
                     t.message
                 } else {
                     "订阅会话失败: ${t.message ?: "网络异常"}"

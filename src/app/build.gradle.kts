@@ -111,4 +111,5 @@ dependencies {
     implementation("com.google.crypto.tink:tink-android:1.24.0")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:5.5.1")
 }

@@ -1726,26 +1726,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(toastMessage = "宿主机上已找不到这个会话（可能已在电脑上删除或数据丢失）。可在会话卡片菜单里选「从列表移除」。")
                     }
                 }
-            } catch (e: ChatSnapshotTooLargeException) {
-                Log.w(CONN_LOG_TAG, "openSession(${session.id}) chat snapshot too large: ${e.message}", e)
-                autoReconnectJob?.cancel()
-                autoReconnectAttempts = AUTO_RECONNECT_MAX_ATTEMPTS
-                if (!session.taskId.isNullOrBlank()) {
-                    try {
-                        ahpClient.loadHistoricalSession(
-                            token = token,
-                            taskId = session.taskId,
-                            title = session.displayTitle,
-                            noticeMessage = "该会话实时快照超出宿主机 32MB 传输上限，已自动切换为云端只读回看（最近 80 轮）。如需继续远控，建议新建远程会话或在电脑端使用 /compact 精简会话。"
-                        )
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (histErr: Exception) {
-                        _uiState.update { it.copy(toastMessage = "云端记录加载失败: ${histErr.message}") }
-                    }
-                } else {
-                    _uiState.update { it.copy(toastMessage = e.message ?: "会话实时快照超过 32MB 上限") }
-                }
             } catch (e: Exception) {
                 Log.w(
                     CONN_LOG_TAG,
