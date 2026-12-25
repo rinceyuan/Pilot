@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -154,14 +155,52 @@ fun SessionListScreen(
     onAddQuickPhrase: (String) -> Unit = {},
     onRemoveQuickPhrase: (String) -> Unit = {},
     onResetQuickPhrases: () -> Unit = {},
+    liveState: io.github.rinceyuan.pilot.network.LiveSessionState = io.github.rinceyuan.pilot.network.LiveSessionState(),
+    onOpenAutomations: (targetEnvId: String?) -> Unit = {},
+    onCloseAutomations: () -> Unit = {},
+    onRunAutomation: (String) -> Unit = {},
+    onToggleAutomation: (String, Boolean) -> Unit = { _, _ -> },
+    onRemoveAutomation: (String) -> Unit = {},
+    onLoadAutomationRuns: (String) -> Unit = {},
+    onCreateAutomation: (String, String, String, String, String) -> Unit = { _, _, _, _, _ -> },
+    onOpenAutomationSession: (String, String?) -> Unit = { _, _ -> },
     onLogout: () -> Unit
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
+    var showAutomationSheet by remember { mutableStateOf(false) }
+    var automationHostId by remember { mutableStateOf<String?>(null) }
     var showAccountSheet by remember { mutableStateOf(false) }
     var showLogoutConfirm by remember { mutableStateOf(false) }
     var showQuickPhrasesDialog by remember { mutableStateOf(false) }
     var showParkingDialog by remember { mutableStateOf(false) }
     var pendingDeleteSession by remember { mutableStateOf<SessionSummary?>(null) }
+
+    if (showAutomationSheet) {
+        val activeHostId = automationHostId ?: state.selectedHostFilterId ?: state.onlineHosts.firstOrNull()?.id
+        val recentDirsForHost = remember(state.recentDirectoriesByHost, state.sessions, activeHostId) {
+            val fromHistory = activeHostId?.let { state.recentDirectoriesByHost[it] }.orEmpty()
+            val fromSessions = state.sessions
+                .filter { activeHostId == null || it.environmentId == activeHostId }
+                .mapNotNull { it.workingDirectory?.takeIf { d -> d.isNotBlank() } }
+            (fromHistory + fromSessions).distinct().take(6)
+        }
+        io.github.rinceyuan.pilot.ui.chat.AutomationBottomSheet(
+            liveState = liveState,
+            onOpen = { onOpenAutomations(activeHostId) },
+            onClose = onCloseAutomations,
+            onRun = onRunAutomation,
+            onToggleEnabled = onToggleAutomation,
+            onRemove = onRemoveAutomation,
+            onLoadRuns = onLoadAutomationRuns,
+            onCreate = onCreateAutomation,
+            onDismiss = { showAutomationSheet = false },
+            onlineHosts = state.onlineHosts,
+            selectedHostId = activeHostId,
+            onSelectHost = { hostId -> automationHostId = hostId },
+            recentDirectories = recentDirsForHost,
+            onOpenRunSession = { sessionUri -> onOpenAutomationSession(sessionUri, activeHostId) }
+        )
+    }
 
     if (showCreateDialog) {
         CreateSessionDialog(
@@ -459,6 +498,18 @@ fun SessionListScreen(
                                     modifier = Modifier
                                         .size(32.dp)
                                         .clip(CircleShape)
+                                        .clickable {
+                                            automationHostId = state.selectedHostFilterId ?: onlineHosts.firstOrNull()?.id
+                                            showAutomationSheet = true
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Default.Schedule, contentDescription = "定时任务", tint = GhColors.Primary, modifier = Modifier.size(18.dp))
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
                                         .clickable { showCreateDialog = true },
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -521,6 +572,16 @@ fun SessionListScreen(
                         titleContentColor = GhColors.TextPrimary
                     ),
                     actions = {
+                        if (onlineHosts.isNotEmpty()) {
+                            IconButton(
+                                onClick = {
+                                    automationHostId = state.selectedHostFilterId ?: onlineHosts.firstOrNull()?.id
+                                    showAutomationSheet = true
+                                }
+                            ) {
+                                Icon(Icons.Default.Schedule, contentDescription = "定时任务", tint = GhColors.Primary)
+                            }
+                        }
                         IconButton(onClick = onRefresh, enabled = !state.isLoadingSessions) {
                             Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = GhColors.TextPrimary)
                         }

@@ -161,6 +161,15 @@ class MainActivity : ComponentActivity() {
                             onAddQuickPhrase = vm::addQuickPhrase,
                             onRemoveQuickPhrase = vm::removeQuickPhrase,
                             onResetQuickPhrases = vm::resetQuickPhrases,
+                            liveState = liveState,
+                            onOpenAutomations = vm::openAutomations,
+                            onCloseAutomations = vm::closeAutomations,
+                            onRunAutomation = vm::runAutomationNow,
+                            onToggleAutomation = vm::setAutomationEnabled,
+                            onRemoveAutomation = vm::removeAutomation,
+                            onLoadAutomationRuns = vm::loadAutomationRuns,
+                            onCreateAutomation = vm::createAutomation,
+                            onOpenAutomationSession = vm::openSessionByUri,
                             onLogout = vm::logout
                         )
                     }

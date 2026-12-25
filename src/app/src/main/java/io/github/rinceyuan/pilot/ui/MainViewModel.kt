@@ -2461,8 +2461,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Automations (AHP ahp-automations://) ---
 
-    fun openAutomations() {
-        viewModelScope.launch { ahpClient.openAutomations() }
+    fun openAutomations(targetEnvId: String? = null) {
+        viewModelScope.launch {
+            val token = tokenStore.token
+            val onlineHosts = _uiState.value.environments.filter { it.kind == "user-local" && it.status == "online" }
+            val desiredHost = targetEnvId?.let { id -> onlineHosts.firstOrNull { it.id == id } }
+                ?: _uiState.value.selectedHostFilterId?.let { id -> onlineHosts.firstOrNull { it.id == id } }
+                ?: onlineHosts.firstOrNull()
+            if (!token.isNullOrBlank() && desiredHost != null) {
+                val hostWithKey = if (desiredHost.findAuthHpkeKey() != null) {
+                    desiredHost
+                } else {
+                    val refreshed = runCatchingActive { api.listEnvironments(token) }.getOrNull()
+                    if (refreshed != null) _uiState.update { it.copy(environments = refreshed) }
+                    refreshed?.firstOrNull { it.id == desiredHost.id && it.status == "online" } ?: desiredHost
+                }
+                if (!ahpClient.isConnectedToHost(hostWithKey.id)) {
+                    runCatchingActive {
+                        ahpClient.ensureConnected(
+                            token = token,
+                            env = hostWithKey,
+                            forceReconnect = false,
+                            keepConnectingPhase = false
+                        )
+                    }.onFailure { e ->
+                        toast("连接宿主机失败：${e.message ?: e.javaClass.simpleName}")
+                        return@launch
+                    }
+                }
+            }
+            ahpClient.openAutomations()
+        }
+    }
+
+    fun openSessionByUri(sessionUri: String, hostEnvId: String? = null) {
+        val normalized = sessionUri.trim()
+        if (normalized.isEmpty()) return
+        val sessionId = normalized.removePrefix("ahp-session:/")
+        val existing = _uiState.value.sessions.firstOrNull {
+            it.ahpResourceUri == normalized || it.id == sessionId
+        }
+        if (existing != null) {
+            openSession(existing)
+            return
+        }
+        val envId = hostEnvId
+            ?: _uiState.value.selectedHostFilterId
+            ?: _uiState.value.environments.firstOrNull { it.kind == "user-local" && it.status == "online" }?.id
+        openSession(
+            SessionSummary(
+                id = sessionId,
+                name = "定时任务运行记录",
+                state = "idle",
+                environmentId = envId,
+                ahpResourceUri = normalized
+            )
+        )
     }
 
     fun closeAutomations() = ahpClient.closeAutomations()

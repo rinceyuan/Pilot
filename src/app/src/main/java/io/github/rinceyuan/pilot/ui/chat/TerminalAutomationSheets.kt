@@ -336,6 +336,22 @@ private fun TerminalView(
     }
 }
 
+internal data class CronPreset(
+    val label: String,
+    val cron: String
+)
+
+internal val DefaultCronPresets: List<CronPreset> = listOf(
+    CronPreset("每天 9:00", "0 9 * * *"),
+    CronPreset("工作日 9:00", "0 9 * * 1-5"),
+    CronPreset("每小时", "0 * * * *"),
+    CronPreset("每 30 分钟", "*/30 * * * *"),
+    CronPreset("每天 18:00", "0 18 * * *")
+)
+
+internal fun isValidFiveFieldCron(cron: String): Boolean =
+    cron.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.size == 5
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AutomationBottomSheet(
@@ -347,9 +363,14 @@ internal fun AutomationBottomSheet(
     onRemove: (String) -> Unit,
     onLoadRuns: (String) -> Unit,
     onCreate: (title: String, prompt: String, cron: String, timeZone: String, workingDirectory: String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onlineHosts: List<io.github.rinceyuan.pilot.data.EnvironmentInfo> = emptyList(),
+    selectedHostId: String? = null,
+    onSelectHost: (String) -> Unit = {},
+    recentDirectories: List<String> = emptyList(),
+    onOpenRunSession: (String) -> Unit = {}
 ) {
-    LaunchedEffect(Unit) { onOpen() }
+    LaunchedEffect(selectedHostId) { onOpen() }
     DisposableEffect(Unit) { onDispose { onClose() } }
     val state = liveState.automations
     var showCreate by remember { mutableStateOf(false) }
@@ -381,20 +402,53 @@ internal fun AutomationBottomSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "自动化任务",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = GhColors.TextPrimary,
-                    modifier = Modifier.weight(1f)
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "定时自动化任务（Cronjob）",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = GhColors.TextPrimary
+                    )
+                    Text(
+                        "宿主机级定时任务，与交互会话分离管理",
+                        fontSize = 11.sp,
+                        color = GhColors.TextSecondary
+                    )
+                }
                 if (!state.unsupported) {
                     OutlinedButton(onClick = { showCreate = !showCreate }) { Text(if (showCreate) "收起" else "新建") }
                 }
             }
+            if (onlineHosts.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    onlineHosts.forEach { host ->
+                        val selected = host.id == (selectedHostId ?: onlineHosts.first().id)
+                        Surface(
+                            color = if (selected) GhColors.Primary.copy(alpha = 0.16f) else GhColors.Bg,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (selected) GhColors.Primary else GhColors.Border),
+                            modifier = Modifier.clickable { onSelectHost(host.id) }
+                        ) {
+                            Text(
+                                text = host.shortHostName,
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) GhColors.Primary else GhColors.TextSecondary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
             if (showCreate) {
                 AutomationCreateForm(
-                    defaultDirectory = liveState.workingDirectory,
+                    defaultDirectory = liveState.workingDirectory.ifBlank { liveState.defaultDirectory },
+                    recentDirectories = recentDirectories,
                     onSubmit = { t, p, c, tz, d ->
                         onCreate(t, p, c, tz, d)
                         showCreate = false
@@ -424,7 +478,11 @@ internal fun AutomationBottomSheet(
                     },
                     onRun = { onRun(a.uri) },
                     onToggleEnabled = { onToggleEnabled(a.uri, it) },
-                    onRemove = { pendingRemove = a }
+                    onRemove = { pendingRemove = a },
+                    onOpenRunSession = { sessionUri ->
+                        onDismiss()
+                        onOpenRunSession(sessionUri)
+                    }
                 )
             }
         }
@@ -438,9 +496,11 @@ private fun AutomationRow(
     onToggleExpand: () -> Unit,
     onRun: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
-    onRemove: () -> Unit
+    onRemove: () -> Unit,
+    onOpenRunSession: (String) -> Unit
 ) {
     val canUpdate = a.operations.isEmpty() || "update" in a.operations
+    val latestRun = a.runs.firstOrNull()
     Surface(
         color = GhColors.Bg,
         shape = RoundedCornerShape(10.dp),
@@ -458,7 +518,8 @@ private fun AutomationRow(
                     val meta = listOfNotNull(
                         a.triggerSummary.ifBlank { "仅手动" },
                         a.nextRunAt?.let { "下次 ${formatIsoShort(it)}" },
-                        a.runCount?.let { "已运行 $it 次" }
+                        a.runCount?.let { "已运行 $it 次" },
+                        latestRun?.let { "最近 ${runStatusLabel(it.status)}" }
                     ).joinToString(" · ")
                     Text(meta, color = GhColors.TextSecondary, fontSize = 11.sp, maxLines = 2)
                 }
@@ -478,12 +539,34 @@ private fun AutomationRow(
                             "running", "pending" -> GhColors.Primary
                             else -> GhColors.TextSecondary
                         }
-                        Text(
-                            "• ${runStatusLabel(r.status)}  ${r.createdAt?.let(::formatIsoShort).orEmpty()}" +
-                                if (r.origin == "manual") "（手动）" else "",
-                            color = color,
-                            fontSize = 11.sp
-                        )
+                        val sessionUri = r.primarySession?.takeIf { it.isNotBlank() }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (sessionUri != null) {
+                                        Modifier.clickable { onOpenRunSession(sessionUri) }
+                                    } else Modifier
+                                )
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "• ${runStatusLabel(r.status)}  ${r.createdAt?.let(::formatIsoShort).orEmpty()}" +
+                                    if (r.origin == "manual") "（手动）" else "",
+                                color = color,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (sessionUri != null) {
+                                Text(
+                                    text = "查看会话 ›",
+                                    color = GhColors.Primary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -505,6 +588,7 @@ private fun AutomationRow(
 @Composable
 private fun AutomationCreateForm(
     defaultDirectory: String,
+    recentDirectories: List<String>,
     onSubmit: (String, String, String, String, String) -> Unit
 ) {
     var title by remember { mutableStateOf("") }
@@ -512,7 +596,7 @@ private fun AutomationCreateForm(
     var cron by remember { mutableStateOf("0 9 * * 1-5") }
     var timeZone by remember { mutableStateOf(TimeZone.getDefault().id) }
     var dir by remember { mutableStateOf(defaultDirectory) }
-    val cronValid = cron.trim().split(Regex("\\s+")).size == 5
+    val cronValid = isValidFiveFieldCron(cron)
     Surface(
         color = GhColors.Bg,
         shape = RoundedCornerShape(10.dp),
@@ -522,6 +606,29 @@ private fun AutomationCreateForm(
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             OutlinedTextField(title, { title = it }, label = { Text("名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(prompt, { prompt = it }, label = { Text("每次运行发送的指令") }, minLines = 2, modifier = Modifier.fillMaxWidth())
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                DefaultCronPresets.forEach { preset ->
+                    val selected = cron.trim() == preset.cron
+                    Surface(
+                        color = if (selected) GhColors.Primary.copy(alpha = 0.16f) else GhColors.Surface,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, if (selected) GhColors.Primary else GhColors.Border),
+                        modifier = Modifier.clickable { cron = preset.cron }
+                    ) {
+                        Text(
+                            text = preset.label,
+                            fontSize = 11.sp,
+                            color = if (selected) GhColors.Primary else GhColors.TextSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
             OutlinedTextField(
                 cron, { cron = it },
                 label = { Text("Cron（分 时 日 月 周）") },
@@ -532,6 +639,33 @@ private fun AutomationCreateForm(
             )
             OutlinedTextField(timeZone, { timeZone = it }, label = { Text("时区") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(dir, { dir = it }, label = { Text("工作目录（可空）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            if (recentDirectories.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    recentDirectories.take(6).forEach { path ->
+                        val shortLabel = path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { path }
+                        val selected = dir.trim().equals(path.trim(), ignoreCase = true)
+                        Surface(
+                            color = if (selected) GhColors.Primary.copy(alpha = 0.16f) else GhColors.Surface,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (selected) GhColors.Primary else GhColors.Border),
+                            modifier = Modifier.clickable { dir = path }
+                        ) {
+                            Text(
+                                text = shortLabel,
+                                fontSize = 11.sp,
+                                color = if (selected) GhColors.Primary else GhColors.TextSecondary,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
             OutlinedButton(
                 onClick = { onSubmit(title.trim(), prompt.trim(), cron.trim(), timeZone.trim(), dir.trim()) },
                 enabled = title.isNotBlank() && prompt.isNotBlank() && cronValid && timeZone.isNotBlank(),
