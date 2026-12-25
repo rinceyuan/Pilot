@@ -38,16 +38,32 @@ import java.util.concurrent.atomic.AtomicInteger
  * so the real [io.github.rinceyuan.pilot.network.AhpSessionClient] can be driven through connect, subscribe,
  * streaming, send and resume paths with injected faults.
  */
-class FakeAhpHost : Closeable {
+class FakeAhpHost(val name: String = "fake") : Closeable {
     val json = Json { ignoreUnknownKeys = true }
     val server = MockWebServer()
 
-    val sessionUri = "ahp-session:/fake-1"
-    val chatUri = "ahp-chat:/fake-1"
+    /** A host session and its chat; [turns] is the chat snapshot (AHP wire shape). */
+    class Session(val sessionUri: String, val chatUri: String, val title: String) {
+        val turns = CopyOnWriteArrayList<JsonObject>()
+    }
+
+    val sessions = ConcurrentHashMap<String, Session>()
+    private val defaultSession = addSession("$name-1")
+    val sessionUri get() = defaultSession.sessionUri
+    val chatUri get() = defaultSession.chatUri
     val hostGroup = "to-host"
 
-    /** Turns of the chat snapshot (AHP wire shape). */
-    val snapshotTurns = CopyOnWriteArrayList<JsonObject>()
+    /** Turns of the default chat snapshot (AHP wire shape). */
+    val snapshotTurns get() = defaultSession.turns
+
+    fun addSession(id: String, title: String = "Session $id") =
+        Session("ahp-session:/$id", "ahp-chat:/$id", title).also { sessions[it.sessionUri] = it }
+
+    /**
+     * Answer to `reconnect`: "replay" (missed actions of the subscribed channels), "missingChat" (the chat channel
+     * is reported missing and must be re-subscribed) or "snapshot" (fresh snapshots instead of a replay).
+     */
+    @Volatile var reconnectMode = "replay"
     @Volatile var serverSeq = 100L
         private set
 
@@ -57,6 +73,8 @@ class FakeAhpHost : Closeable {
     // --- fault knobs ---
     /** Relay acks for client `sendToGroup` frames are withheld (the frame is still delivered to the host). */
     @Volatile var withholdAcks = false
+    /** The relay refuses client `sendToGroup` frames (`success: false`) and does not forward them. */
+    @Volatile var rejectSends = false
     /** Responses larger than this are split into chunk envelopes. */
     @Volatile var chunkBytes: Int? = null
     @Volatile var shuffleChunks = false
@@ -67,11 +85,15 @@ class FakeAhpHost : Closeable {
     /** Every action the host delivered (dispatchAction params), for `reconnect` replay. */
     val actionLog = CopyOnWriteArrayList<JsonObject>()
     private val sentFrames = CopyOnWriteArrayList<String>()
+    /** Delay (ms) before answering a request, or null to answer at once. */
+    @Volatile var answerDelay: ((method: String, params: JsonObject) -> Long?)? = null
     /** Rejects client dispatchActions of these action types instead of echoing them. */
     val rejectActionTypes = ConcurrentHashMap.newKeySet<String>()
 
     inner class Conn(val connectionId: String) {
         @Volatile var socket: WebSocket? = null
+        /** AHP channels the client subscribed to on this connection. */
+        val subscribed = ConcurrentHashMap.newKeySet<String>()
         var nextSeq = 1L
         val unacked = TreeMap<Long, String>()
         var reconnectionToken = "rt-$connectionId-0"
@@ -87,8 +109,8 @@ class FakeAhpHost : Closeable {
     val resumeCount = AtomicInteger(0)
 
     val env: EnvironmentInfo = EnvironmentInfo(
-        id = "env-fake",
-        name = "Fake host",
+        id = "env-$name",
+        name = "Fake host $name",
         kind = "user-local",
         status = "online",
         encryptionKeys = listOf(
@@ -181,6 +203,14 @@ class FakeAhpHost : Closeable {
                 }
                 "joinGroup" -> ack(webSocket, frame)
                 "sendToGroup" -> {
+                    if (rejectSends) {
+                        val ackId = frame["ackId"]?.jsonPrimitive?.intOrNull ?: return
+                        webSocket.send(buildJsonObject {
+                            put("type", "ack"); put("ackId", ackId); put("success", false)
+                            putJsonObject("error") { put("name", "Forbidden"); put("message", "group send denied") }
+                        }.toString())
+                        return
+                    }
                     if (!withholdAcks) ack(webSocket, frame)
                     val data = frame["data"] as? JsonObject ?: return
                     when (data["kind"]?.jsonPrimitive?.contentOrNull) {
@@ -213,6 +243,8 @@ class FakeAhpHost : Closeable {
         val method = rpc["method"]?.jsonPrimitive?.contentOrNull ?: return
         val params = rpc["params"] as? JsonObject ?: JsonObject(emptyMap())
         val id = rpc["id"]?.jsonPrimitive?.intOrNull
+        // The host registers a subscription before it builds the snapshot, so later actions reach the client.
+        if (method == "subscribe") params["channel"]?.jsonPrimitive?.contentOrNull?.let { conn.subscribed += it }
         if (beforeAnswer?.invoke(method, params) == true) return
         if (method == "dispatchAction") {
             handleClientAction(params)
@@ -229,52 +261,100 @@ class FakeAhpHost : Closeable {
                     put("copilot.keepAliveTimeoutMs", 900_000)
                 }
             }
-            "subscribe" -> subscribeResult(params["channel"]?.jsonPrimitive?.contentOrNull)
+            "subscribe" -> {
+                val channel = params["channel"]?.jsonPrimitive?.contentOrNull
+                channel?.let { conn.subscribed += it }
+                subscribeResult(channel)
+            }
+            "createSession" -> {
+                val uri = params["channel"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                addSession(uri.removePrefix("ahp-session:/"), "New session")
+                buildJsonObject {}
+            }
             "reconnect" -> {
                 val last = params["lastSeenServerSeq"]?.jsonPrimitive?.longOrNull ?: 0L
+                val subs = (params["subscriptions"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+                conn.subscribed.clear()
+                conn.subscribed += subs
+                val chats = subs.filter { it.startsWith("ahp-chat:") }.toSet()
                 buildJsonObject {
-                    put("type", "replay")
                     put("serverSeq", serverSeq)
-                    put("actions", JsonArray(actionLog.filter {
-                        (it["serverSeq"]?.jsonPrimitive?.longOrNull ?: 0L) > last
-                    }))
-                    putJsonArray("missing") {}
                     putJsonObject("_meta") {
                         putJsonObject("copilot.authChallenge") { put("challenge", "challenge-2") }
                     }
+                    when (reconnectMode) {
+                        "snapshot" -> {
+                            put("type", "snapshot")
+                            putJsonArray("snapshots") {
+                                for (ch in subs) {
+                                    val snap = (subscribeResult(ch)["snapshot"] as? JsonObject) ?: continue
+                                    add(buildJsonObject {
+                                        put("resource", ch)
+                                        snap.forEach { (k, v) -> put(k, v) }
+                                    })
+                                }
+                            }
+                        }
+                        else -> {
+                            put("type", "replay")
+                            val missing = if (reconnectMode == "missingChat") chats else emptySet()
+                            put("actions", JsonArray(actionLog.filter {
+                                val ch = it["channel"]?.jsonPrimitive?.contentOrNull
+                                ch in subs && ch !in missing && (it["serverSeq"]?.jsonPrimitive?.longOrNull ?: 0L) > last
+                            }))
+                            putJsonArray("missing") { missing.forEach { add(JsonPrimitive(it)) } }
+                        }
+                    }
                 }
+            }
+            "unsubscribe" -> {
+                params["channel"]?.jsonPrimitive?.contentOrNull?.let { conn.subscribed -= it }
+                buildJsonObject {}
             }
             "listSessions" -> buildJsonObject {
                 putJsonArray("items") { add(buildJsonObject { put("resource", sessionUri) }) }
             }
             else -> buildJsonObject {}
         }
-        sendRpc(conn, buildJsonObject {
+        val answer = buildJsonObject {
             put("jsonrpc", "2.0")
             put("id", id)
             put("result", result)
-        })
+        }
+        val delay = answerDelay?.invoke(method, params)
+        if (delay == null) {
+            sendRpc(conn, answer)
+        } else {
+            Thread {
+                Thread.sleep(delay)
+                sendRpc(conn, answer)
+            }.apply { isDaemon = true }.start()
+        }
     }
 
-    private fun subscribeResult(channel: String?): JsonObject = when (channel) {
-        sessionUri -> buildJsonObject {
-            putJsonObject("snapshot") {
-                put("fromSeq", serverSeq)
-                putJsonObject("state") {
-                    put("title", "Fake session")
-                    putJsonArray("chats") { add(buildJsonObject { put("resource", chatUri) }) }
+    private fun subscribeResult(channel: String?): JsonObject {
+        val bySession = sessions[channel]
+        val byChat = sessions.values.firstOrNull { it.chatUri == channel }
+        return when {
+            bySession != null -> buildJsonObject {
+                putJsonObject("snapshot") {
+                    put("fromSeq", serverSeq)
+                    putJsonObject("state") {
+                        put("title", bySession.title)
+                        putJsonArray("chats") { add(buildJsonObject { put("resource", bySession.chatUri) }) }
+                    }
                 }
             }
-        }
-        chatUri -> buildJsonObject {
-            putJsonObject("snapshot") {
-                put("fromSeq", serverSeq - chatFromSeqLag)
-                putJsonObject("state") {
-                    put("turns", JsonArray(snapshotTurns.toList()))
+            byChat != null -> buildJsonObject {
+                putJsonObject("snapshot") {
+                    put("fromSeq", serverSeq - chatFromSeqLag)
+                    putJsonObject("state") {
+                        put("turns", JsonArray(byChat.turns.toList()))
+                    }
                 }
             }
+            else -> buildJsonObject {}
         }
-        else -> buildJsonObject {}
     }
 
     private fun handleClientAction(params: JsonObject) {
@@ -308,7 +388,7 @@ class FakeAhpHost : Closeable {
             if (origin != null) put("origin", origin)
         }
         actionLog += params
-        notify("dispatchAction", params)
+        if (current?.subscribed?.contains(channel) == true) notify("dispatchAction", params)
     }
 
     /** Several host actions in one AHP batch envelope. */

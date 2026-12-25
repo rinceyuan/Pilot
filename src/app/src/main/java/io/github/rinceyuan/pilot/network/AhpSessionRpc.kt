@@ -297,9 +297,16 @@ fun AhpSessionClient.sendUserMessage(
         }
     }
 
+    // Bounded: entries are removed by awaitUserMessageAck, which every caller runs.
+    if (awaitingSendIds.size > 32) {
+        awaitingSendIds.clear()
+        hostConfirmedSendIds.clear()
+    }
+    awaitingSendIds += msgId
     val ackEntries = rpcNotifyWithAck("dispatchAction", params)
     if (ackEntries == null) {
         dispatchedSeqs.remove(seq)
+        awaitingSendIds.remove(msgId)
         _state.update { s ->
             val rolledBackPending = if (shouldPending) {
                 val withoutThis = s.pendingMessages.filterNot { it.id == msgId }
@@ -382,8 +389,10 @@ suspend fun AhpSessionClient.awaitUserMessageAck(
         } == true
         // The relay ack can lag behind the host itself; the host echoing our clientSeq proves it got the message,
         // and rolling back then made the user resend a prompt that was already running.
-        fun hostEchoed() = tracked.clientSeq != null && tracked.socket != null &&
-            webSocket === tracked.socket && tracked.clientSeq !in dispatchedSeqs
+        fun hostEchoed() = tracked.msgId in hostConfirmedSendIds || (
+            tracked.clientSeq != null && tracked.socket != null &&
+                webSocket === tracked.socket && tracked.clientSeq !in dispatchedSeqs
+            )
         if (ok || hostEchoed()) {
             null
         } else {
@@ -415,22 +424,60 @@ suspend fun AhpSessionClient.awaitUserMessageAck(
     } catch (ce: kotlinx.coroutines.CancellationException) {
         throw ce
     } catch (t: Throwable) {
-        val reason = t.message?.takeIf { it.isNotBlank() } ?: "AWPS 拒绝转发"
-        rollbackUnackedUserMessage(tracked, "消息未被中继确认: $reason")
-        "消息送达失败（$reason），已恢复输入框内容"
+        if (t is RelayAckRejectedException) {
+            val reason = t.message?.takeIf { it.isNotBlank() } ?: "AWPS 拒绝转发"
+            rollbackUnackedUserMessage(tracked, "消息未被中继确认: $reason")
+            return "消息送达失败（$reason），已恢复输入框内容"
+        }
+        // The connection dropped before the ack: the host may well have the message already. Rolling back at once
+        // restored it into the composer while the reconnect then showed the turn running, inviting a duplicate.
+        // Wait for the reconnect to show (echo or snapshot) whether the host got it.
+        if (awaitHostConfirmationAfterDrop(tracked)) return null
+        // The pending list now comes from the host's post-reconnect state; a replaced steering message missing
+        // from it was consumed meanwhile, and restoring it would show a steering entry the host never runs.
+        rollbackUnackedUserMessage(tracked, "连接中断，未能确认消息是否送达", restoreReplacedSteering = false)
+        "连接中断，未能确认消息已送达，已恢复输入框内容（若对话中已出现该消息，无需重发）"
     } finally {
         for ((ackId, _) in tracked.acks) {
             pendingAcks.remove(ackId)
         }
+        awaitingSendIds.remove(tracked.msgId)
+        hostConfirmedSendIds.remove(tracked.msgId)
     }
 }
 
-internal fun AhpSessionClient.rollbackUnackedUserMessage(tracked: PendingSendAck, errorBanner: String) {
+/** Waits for a reconnect to show the host's copy of [tracked]; false when it never appears or the chat changed. */
+private suspend fun AhpSessionClient.awaitHostConfirmationAfterDrop(tracked: PendingSendAck): Boolean {
+    val deadline = System.currentTimeMillis() + SEND_CONFIRM_AFTER_DROP_MS
+    var connectedSinceMs = 0L
+    while (System.currentTimeMillis() < deadline) {
+        if (tracked.msgId in hostConfirmedSendIds) return true
+        val s = _state.value
+        if (s.chatUri != null && s.chatUri != tracked.chatUri) return false
+        if (s.phase == ConnectionPhase.CONNECTED && s.chatUri == tracked.chatUri) {
+            if (connectedSinceMs == 0L) connectedSinceMs = System.currentTimeMillis()
+            // Reconnected and caught up (replay or snapshot) without the message: the host never got it.
+            if (System.currentTimeMillis() - connectedSinceMs > 2_000L) return false
+        } else {
+            connectedSinceMs = 0L
+        }
+        kotlinx.coroutines.delay(200L)
+    }
+    return tracked.msgId in hostConfirmedSendIds
+}
+
+internal const val SEND_CONFIRM_AFTER_DROP_MS = 25_000L
+
+internal fun AhpSessionClient.rollbackUnackedUserMessage(
+    tracked: PendingSendAck,
+    errorBanner: String,
+    restoreReplacedSteering: Boolean = true
+) {
     _state.update { s ->
         if (s.chatUri != tracked.chatUri) return@update s
         val rolledBackPending = if (tracked.wasPending) {
             val withoutThis = s.pendingMessages.filterNot { it.id == tracked.msgId }
-            val prevSteering = tracked.replacedSteering
+            val prevSteering = tracked.replacedSteering?.takeIf { restoreReplacedSteering }
             if (prevSteering != null && withoutThis.none { it.kind == "steering" }) {
                 listOf(prevSteering) + withoutThis
             } else {

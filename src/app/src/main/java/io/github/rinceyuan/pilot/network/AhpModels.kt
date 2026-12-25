@@ -95,6 +95,12 @@ class RelayClosedException(message: String) : IllegalStateException(message)
 
 class SessionNotFoundOnHostException(message: String) : IllegalStateException(message)
 
+/**
+ * The frame definitely did not reach the host: the relay answered `success: false`, or a send held during a
+ * reconnect's auth gap was dropped before being written to any socket.
+ */
+class RelayAckRejectedException(message: String) : IllegalStateException(message)
+
 internal fun isSessionNotFoundRpcError(message: String?): Boolean {
     val msg = message.orEmpty()
     return msg.contains("-32008") ||

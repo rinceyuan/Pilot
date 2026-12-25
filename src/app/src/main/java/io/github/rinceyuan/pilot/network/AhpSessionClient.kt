@@ -120,6 +120,18 @@ class AhpSessionClient(
     internal val pendingAcks = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
     internal val dispatchedSeqs = ConcurrentHashMap.newKeySet<Long>()
 
+    /**
+     * Sends whose delivery is not confirmed yet, and the ones the host has since shown back (its echo or a chat
+     * snapshot containing them). Unlike [dispatchedSeqs] this survives a reconnect, where the echo may arrive late.
+     */
+    internal val awaitingSendIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    internal val hostConfirmedSendIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    internal fun noteHostSeenIds(ids: Iterable<String>) {
+        if (awaitingSendIds.isEmpty()) return
+        for (id in ids) if (id in awaitingSendIds) hostConfirmedSendIds += id
+    }
+
     /** Terminal/automation actions received while their subscribe snapshot is still in flight (serverSeq to action). */
     internal val pendingExtraActions = ConcurrentHashMap<String, MutableList<Pair<Long?, JsonObject>>>()
 
@@ -1640,7 +1652,7 @@ class AhpSessionClient(
                         if (placeholder.isCompleted) return@send
                         val real = sendNotifyWithAckNow(method, params)
                         if (real == null) {
-                            placeholder.completeExceptionally(IllegalStateException("实时连接已中断"))
+                            placeholder.completeExceptionally(RelayAckRejectedException("实时连接已中断"))
                         } else {
                             backfillScope.launch {
                                 runCatching { real.forEach { it.second.await() } }
@@ -1649,7 +1661,7 @@ class AhpSessionClient(
                             }
                         }
                     },
-                    fail = { placeholder.completeExceptionally(IllegalStateException("重连失败，消息未发出")) }
+                    fail = { placeholder.completeExceptionally(RelayAckRejectedException("重连失败，消息未发出")) }
                 )
             )
             if (queued) return listOf(-1 to placeholder)
@@ -1710,7 +1722,7 @@ class AhpSessionClient(
                         } else {
                             val errMsg = (frame["error"] as? JsonObject)?.get("message")?.jsonPrimitive?.contentOrNull
                                 ?: "AWPS 分组订阅被拒绝"
-                            deferred.completeExceptionally(IllegalStateException(errMsg))
+                            deferred.completeExceptionally(RelayAckRejectedException(errMsg))
                         }
                     }
                 }
@@ -1928,6 +1940,21 @@ class AhpSessionClient(
     private fun applyChatActionsBatch(batch: List<Pair<JsonObject, JsonObject>>) {
         if (batch.isEmpty()) return
         val actions = batch.map { it.second }
+        if (awaitingSendIds.isNotEmpty()) {
+            noteHostSeenIds(actions.mapNotNull { a ->
+                when (a["type"]?.jsonPrimitive?.contentOrNull) {
+                    // A turn started from a queued / steering message names it; consumed pending sends never
+                    // show up as their own turn or pending entry afterwards.
+                    "chat/turnStarted" -> listOfNotNull(
+                        a["turnId"]?.jsonPrimitive?.contentOrNull,
+                        a["queuedMessageId"]?.jsonPrimitive?.contentOrNull,
+                        a["steeringMessageId"]?.jsonPrimitive?.contentOrNull
+                    )
+                    "chat/pendingMessageSet" -> listOfNotNull(a["id"]?.jsonPrimitive?.contentOrNull)
+                    else -> emptyList()
+                }
+            }.flatten())
+        }
         if (retryableSends.isNotEmpty()) actions.forEach(::detectCredentialPinFailure)
         _state.update { s ->
             var nextTurns = reduceTurnsInOrder(s.turns, actions)
@@ -2276,6 +2303,9 @@ class AhpSessionClient(
                     val (hasCheckpoints, checkpointsEl) = AhpParser.extractMetaValue(action, "copilot.checkpoints")
                     val (hasGithubRefs, githubRefsEl) = AhpParser.extractMetaValue(action, "copilot.githubReferences")
                     val (hasConsumedSteering, consumedSteeringEl) = AhpParser.extractMetaValue(action, "copilot.consumedSteeringId")
+                    if (hasConsumedSteering) {
+                        (consumedSteeringEl as? JsonPrimitive)?.contentOrNull?.let { noteHostSeenIds(listOf(it)) }
+                    }
                     val (hasBgHint, bgHintEl) = AhpParser.extractMetaValue(action, "copilot.backgroundTasksHint")
                     _state.update { s ->
                         var nextUsage = s.usageInfo

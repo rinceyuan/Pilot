@@ -1008,6 +1008,7 @@ internal fun AhpSessionClient.withdrawActiveClient(sessionUri: String) {
 
 internal fun AhpSessionClient.applyChatSnapshot(chatUri: String, chatState: JsonObject) {
     val turns = AhpParser.parseChatSnapshot(chatState)
+    noteHostSeenIds(turns.map { it.id } + AhpParser.parsePendingMessages(chatState).map { it.id })
     val chatChangesets = AhpParser.parseChangesetDescriptors(chatState["changesets"] as? JsonArray)
     if (chatChangesets.isNotEmpty() || chatState.containsKey("changesets")) {
         chatChangesetDescriptors = chatChangesets
@@ -1573,6 +1574,7 @@ suspend fun AhpSessionClient.attachToSession(
             !io.github.rinceyuan.pilot.data.isPlaceholderSessionTitle(chatTitle)
         ) chatTitle else title
         val turns = AhpParser.parseChatSnapshot(chatState)
+        noteHostSeenIds(turns.map { it.id } + AhpParser.parsePendingMessages(chatState).map { it.id })
         val chatChangesets = AhpParser.parseChangesetDescriptors(chatState["changesets"] as? JsonArray)
         sessionChangesetDescriptors = initialChangesets
         chatChangesetDescriptors = chatChangesets

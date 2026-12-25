@@ -6,8 +6,12 @@ import io.github.rinceyuan.pilot.network.AhpSessionClient
 import io.github.rinceyuan.pilot.network.CmcApiClient
 import io.github.rinceyuan.pilot.network.LiveSessionState
 import io.github.rinceyuan.pilot.network.attachToSession
+import io.github.rinceyuan.pilot.network.createAndAttachSession
+import io.github.rinceyuan.pilot.network.ensureConnected
 import io.github.rinceyuan.pilot.network.awaitUserMessageAck
 import io.github.rinceyuan.pilot.network.sendUserMessage
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
@@ -29,23 +33,40 @@ class FakeHostConnectionTest {
 
     private lateinit var host: FakeAhpHost
     private lateinit var client: AhpSessionClient
+    private val extraHosts = mutableListOf<FakeAhpHost>()
+
+    /** Host that GitHub API calls currently reach (the REST endpoints carry no usable host id in JVM tests). */
+    @Volatile private var routeTo: FakeAhpHost? = null
 
     @Before
     fun setUp() {
-        host = FakeAhpHost()
+        host = FakeAhpHost("a")
         host.snapshotTurns += host.turn("t1", "hello", "t1-m" to "hi there")
-        val http = host.httpClient()
+        routeTo = host
+        val http = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val target = routeTo
+                if (req.url.host == "api.github.com" && target != null) {
+                    val url = req.url.newBuilder().scheme("http").host(target.server.hostName).port(target.server.port).build()
+                    chain.proceed(req.newBuilder().url(url).build())
+                } else chain.proceed(req)
+            }
+            .build()
         client = AhpSessionClient(http, CmcApiClient(http))
     }
 
     @After
     fun tearDown() {
+        runCatching { client.closeAllParkedConnections("test end") }
         runCatching { client.closeSocketInternal() }
         host.close()
+        extraHosts.forEach { it.close() }
     }
 
-    private fun attach() = runBlocking {
-        withTimeout(25_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Fake session") }
+    private fun attach(target: FakeAhpHost = host, sessionUri: String = target.sessionUri) = runBlocking {
+        routeTo = target
+        withTimeout(25_000) { client.attachToSession("gh-token", target.env, sessionUri, "Fake session") }
     }
 
     private fun awaitState(what: String, timeoutMs: Long = 6_000, cond: (LiveSessionState) -> Boolean): LiveSessionState {
@@ -258,6 +279,260 @@ class FakeHostConnectionTest {
         val s = awaitState("recovered") { it.phase == ConnectionPhase.CONNECTED && it.turns.isNotEmpty() }
         assertEquals("hi there", text(s, "t1-m"))
     }
+
+    @Test
+    fun hostSwitch_parksSocketAndCatchesUpOnReturn() {
+        val hostB = FakeAhpHost("b").also { extraHosts += it }
+        hostB.snapshotTurns += hostB.turn("b1", "on b", "b1-m" to "from b")
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, part("t2", "t2-m", "a"))
+        awaitState("streaming on A") { text(it, "t2-m") == "a" }
+
+        attach(hostB)
+        val onB = awaitState("on host B") { it.phase == ConnectionPhase.CONNECTED && text(it, "b1-m") == "from b" }
+        assertTrue("A parked", client.hasParkedConnection(host.env.id))
+        assertTrue("B's view has no A turns", onB.turns.none { it.id == "t2" })
+
+        // Host A keeps working while the phone looks at B.
+        host.emit(host.chatUri, delta("t2", "t2-m", "b"))
+        host.emit(host.chatUri, complete("t2"))
+
+        attach(host)
+        val back = awaitState("back on A") { st ->
+            st.phase == ConnectionPhase.CONNECTED && st.sessionUri == host.sessionUri && st.turns.any { it.id == "t2" && !it.isActive }
+        }
+        assertEquals("ab", text(back, "t2-m"))
+        assertTrue("no B turns leak into A", back.turns.none { it.id == "b1" })
+        assertEquals("parked socket reused, no new connect", 1, host.connectCount.get())
+        host.emit(host.chatUri, turnStarted("t3", "more"))
+        host.emit(host.chatUri, part("t3", "t3-m", "z"))
+        awaitState("live again on A") { text(it, "t3-m") == "z" }
+    }
+
+    @Test
+    fun sameHostSessionSwitch_backReplaysMissedActions() {
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, part("t2", "t2-m", "a"))
+        awaitState("streaming") { text(it, "t2-m") == "a" }
+
+        attach(sessionUri = second.sessionUri)
+        awaitState("on session 2") { it.phase == ConnectionPhase.CONNECTED && text(it, "s2-m") == "second" }
+        host.emit(host.chatUri, delta("t2", "t2-m", "b"))
+        host.emit(host.chatUri, complete("t2"))
+        host.emit(second.chatUri, turnStarted("s3", "x"))
+
+        attach()
+        val back = awaitState("back on session 1") { st ->
+            st.sessionUri == host.sessionUri && st.phase == ConnectionPhase.CONNECTED && st.turns.any { it.id == "t2" && !it.isActive }
+        }
+        assertEquals("ab", text(back, "t2-m"))
+        assertTrue("session 2 turns stay out", back.turns.none { it.id == "s2" || it.id == "s3" })
+        assertEquals(1, host.connectCount.get())
+    }
+
+    private fun dropWhileStreamingThenCatchUp(mode: String): LiveSessionState {
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, part("t2", "t2-m", "a"))
+        awaitState("first part") { text(it, "t2-m") == "a" }
+        host.dropConnection()
+        host.forgetRelayConnections()
+        awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+        host.emit(host.chatUri, delta("t2", "t2-m", "b"))
+        host.emit(host.chatUri, complete("t2"))
+        // The host's current truth, used by snapshot-style answers.
+        host.snapshotTurns.clear()
+        host.snapshotTurns += host.turn("t1", "hello", "t1-m" to "hi there")
+        host.snapshotTurns += host.turn("t2", "go", "t2-m" to "ab")
+        host.reconnectMode = mode
+        attach()
+        val s = awaitState("caught up ($mode)") { st ->
+            st.phase == ConnectionPhase.CONNECTED && st.turns.any { it.id == "t2" && !it.isActive }
+        }
+        host.emit(host.chatUri, turnStarted("t3", "more"))
+        host.emit(host.chatUri, part("t3", "t3-m", "z"))
+        awaitState("live after $mode") { text(it, "t3-m") == "z" }
+        return s
+    }
+
+    @Test
+    fun reconnectReportingChatMissing_resubscribesWithoutDuplicates() {
+        val s = dropWhileStreamingThenCatchUp("missingChat")
+        assertEquals("ab", text(s, "t2-m"))
+        assertEquals(listOf("t1", "t2"), s.turns.map { it.id })
+    }
+
+    @Test
+    fun reconnectAnsweringWithSnapshots_appliesHostTruth() {
+        val s = dropWhileStreamingThenCatchUp("snapshot")
+        assertEquals("ab", text(s, "t2-m"))
+        assertEquals(listOf("t1", "t2"), s.turns.map { it.id })
+    }
+
+    @Test
+    fun screenOffSuspend_resumeReplaysWhatStreamedMeanwhile() {
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, part("t2", "t2-m", "a"))
+        awaitState("streaming") { text(it, "t2-m") == "a" }
+        client.suspendForScreenOff()
+        awaitState("suspended") { it.phase == ConnectionPhase.DISCONNECTED }
+        host.emit(host.chatUri, delta("t2", "t2-m", "b"))
+        host.emit(host.chatUri, delta("t2", "t2-m", "c"))
+        host.emit(host.chatUri, complete("t2"))
+        attach()
+        val s = awaitState("resumed") { st -> st.phase == ConnectionPhase.CONNECTED && st.turns.any { it.id == "t2" && !it.isActive } }
+        assertEquals("abc", text(s, "t2-m"))
+    }
+
+    @Test
+    fun createSession_attachFailure_reportsCreatedSessionAndRecovers() {
+        routeTo = host
+        runBlocking { withTimeout(20_000) { client.ensureConnectedForTest() } }
+        var failOnce = true
+        host.beforeAnswer = { method, params ->
+            val ch = params["channel"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            if (failOnce && method == "subscribe" && ch.startsWith("ahp-session:/") && ch != host.sessionUri) {
+                failOnce = false
+                host.dropConnection()
+                true
+            } else false
+        }
+        val error = runCatching {
+            runBlocking { withTimeout(30_000) { client.createAndAttachSession("gh-token", host.env) } }
+        }.exceptionOrNull()
+        val created = error as? io.github.rinceyuan.pilot.network.SessionCreatedAttachFailedException
+            ?: fail("expected SessionCreatedAttachFailedException, got $error") as Nothing
+        assertTrue("host has the session", created.sessionUri in host.sessions.keys)
+        attach(sessionUri = created.sessionUri)
+        awaitState("attached to created session") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == created.sessionUri }
+    }
+
+    @Test
+    fun connectionLostRightAfterSend_messageThatReachedHostIsNotReportedAsFailed() {
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
+        host.withholdAcks = true
+        host.beforeAnswer = { method, params ->
+            val type = ((params["action"] as? JsonObject)?.get("type"))?.jsonPrimitive?.contentOrNull
+            // The host takes the message, then the phone's network dies before the ack and echo arrive.
+            if (method == "dispatchAction" && type == "chat/turnStarted") host.dropConnection()
+            false
+        }
+        val result = client.sendUserMessage("run it")
+        val ackResult = kotlinx.coroutines.runBlocking {
+            kotlinx.coroutines.coroutineScope {
+                val ack = async { client.awaitUserMessageAck(result.pendingAck, timeoutMs = 5_000) }
+                awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+                host.beforeAnswer = null
+                host.withholdAcks = false
+                withTimeout(25_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Fake session") }
+                ack.await()
+            }
+        }
+        val turnId = host.receivedActions("chat/turnStarted").single()["turnId"]!!.jsonPrimitive.content
+        val s = awaitState("echo applied after resume") { st -> st.turns.any { it.id == turnId } }
+        println("ack after drop: $ackResult; turns=${s.turns.map { it.id }}; error=${s.errorMessage}")
+        assertEquals("message is on the host exactly once", 1, s.turns.count { it.id == turnId })
+        assertNull("the host has the message, so the composer must not be restored for a resend: $ackResult", ackResult)
+    }
+
+    @Test
+    fun connectionLostBeforeHostGotMessage_isRolledBackAfterReconnect() {
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
+        host.withholdAcks = true
+        host.beforeAnswer = { method, params ->
+            val type = ((params["action"] as? JsonObject)?.get("type"))?.jsonPrimitive?.contentOrNull
+            if (method == "dispatchAction" && type == "chat/turnStarted") {
+                host.dropConnection()
+                true // lost on the way: the host never sees it
+            } else false
+        }
+        val result = client.sendUserMessage("run it")
+        val started = System.currentTimeMillis()
+        val ackResult = runBlocking {
+            kotlinx.coroutines.coroutineScope {
+                val ack = async { client.awaitUserMessageAck(result.pendingAck, timeoutMs = 5_000) }
+                awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+                host.beforeAnswer = null
+                host.withholdAcks = false
+                withTimeout(25_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Fake session") }
+                ack.await()
+            }
+        }
+        val elapsed = System.currentTimeMillis() - started
+        println("lost-before-host: $ackResult after ${elapsed}ms")
+        assertTrue("composer restored with an honest reason: $ackResult", ackResult.orEmpty().contains("未能确认"))
+        assertTrue("decided soon after reconnecting (${elapsed}ms)", elapsed < 10_000)
+        assertTrue(client.state.value.turns.none { it.userText == "run it" })
+    }
+
+    @Test
+    fun relayRefusesSend_rollsBackAtOnceAsRejected() {
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
+        host.rejectSends = true
+        val result = client.sendUserMessage("run it")
+        val started = System.currentTimeMillis()
+        val ackResult = runBlocking { client.awaitUserMessageAck(result.pendingAck, timeoutMs = 5_000) }
+        assertTrue("got $ackResult", ackResult.orEmpty().contains("group send denied"))
+        assertTrue("no waiting for a reconnect", System.currentTimeMillis() - started < 2_000)
+        assertTrue(client.state.value.turns.none { it.userText == "run it" })
+    }
+
+    @Test
+    fun quickSessionSwitch_lateSnapshotOfAbandonedSessionIsIgnored() {
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
+        host.snapshotTurns += host.turn("t9", "late", "t9-m" to "stale")
+        // Session 1's chat snapshot is slow; the user leaves before it arrives.
+        host.answerDelay = { method, params ->
+            if (method == "subscribe" && params["channel"]?.jsonPrimitive?.contentOrNull == host.chatUri) 1_500L else null
+        }
+        runBlocking {
+            val first = launch { runCatching { client.attachToSession("gh-token", host.env, host.sessionUri, "S1", forceReconnect = false, reloadFullHistory = true) } }
+            Thread.sleep(300)
+            first.cancel()
+            first.join()
+            host.answerDelay = null
+            withTimeout(20_000) { client.attachToSession("gh-token", host.env, second.sessionUri, "S2") }
+        }
+        awaitState("on session 2") { it.sessionUri == second.sessionUri && text(it, "s2-m") == "second" }
+        Thread.sleep(2_000)
+        val s = client.state.value
+        assertEquals(second.sessionUri, s.sessionUri)
+        assertTrue("late session-1 snapshot leaked: ${s.turns.map { it.id }}", s.turns.none { it.id == "t1" || it.id == "t9" })
+        host.emit(second.chatUri, turnStarted("s3", "new"))
+        awaitState("session 2 still live") { st -> st.turns.any { it.id == "s3" } }
+    }
+
+    @Test
+    fun parkedSocketDiesWhileAway_returnConnectsAfresh() {
+        val hostB = FakeAhpHost("b").also { extraHosts += it }
+        hostB.snapshotTurns += hostB.turn("b1", "on b", "b1-m" to "from b")
+        attach()
+        attach(hostB)
+        awaitState("on B") { it.phase == ConnectionPhase.CONNECTED && text(it, "b1-m") == "from b" }
+        host.dropConnection()
+        host.forgetRelayConnections()
+        Thread.sleep(300)
+        // The host keeps working while the phone is away (every change is an action, also in its snapshot).
+        host.emit(host.chatUri, turnStarted("t2", "later"))
+        host.emit(host.chatUri, part("t2", "t2-m", "done while away"))
+        host.emit(host.chatUri, complete("t2"))
+        host.snapshotTurns += host.turn("t2", "later", "t2-m" to "done while away")
+        attach(host)
+        val s = awaitState("back on A") { st -> st.phase == ConnectionPhase.CONNECTED && st.sessionUri == host.sessionUri && text(st, "t2-m") != null }
+        assertEquals("done while away", text(s, "t2-m"))
+        assertTrue(s.turns.none { it.id == "b1" })
+    }
+
+    private suspend fun AhpSessionClient.ensureConnectedForTest() = ensureConnected("gh-token", host.env)
 
     @Suppress("unused")
     private fun JsonObject.str(key: String) = this[key]?.jsonPrimitive?.contentOrNull
