@@ -99,6 +99,11 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     /** Answers the legacy cloud history request (`tasks/{id}/events`) by attempt number (1-based); null = 404. */
     @Volatile var historyEvents: ((attempt: Int) -> MockResponse)? = null
     val historyRequests = AtomicInteger(0)
+    /** Files written through `resourceWrite`, by file URI. */
+    val writtenFiles = ConcurrentHashMap<String, java.io.ByteArrayOutputStream>()
+    /** File system access is denied (-32009) until the client `resourceRequest`s a covering directory. */
+    @Volatile var fsNeedsGrant = false
+    private val grantedUris = ConcurrentHashMap.newKeySet<String>()
 
     inner class Conn(val connectionId: String) {
         @Volatile var socket: WebSocket? = null
@@ -270,6 +275,30 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         // The client sends unsubscribe as a notification (no id).
         if (method == "unsubscribe") params["channel"]?.jsonPrimitive?.contentOrNull?.let { conn.subscribed -= it }
         if (id == null) return
+        if (method == "resourceRequest") params["uri"]?.jsonPrimitive?.contentOrNull?.let { grantedUris += it }
+        if (method == "resourceMkdir" || method == "resourceWrite") {
+            val uri = params["uri"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            if (fsNeedsGrant && grantedUris.none { uri.startsWith(it) }) {
+                val dir = if (method == "resourceMkdir") uri else uri.substringBeforeLast('/')
+                sendRpc(conn, buildJsonObject {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    putJsonObject("error") {
+                        put("code", -32009)
+                        put("message", "permission denied")
+                        putJsonObject("data") { putJsonObject("request") { put("uri", dir); put("write", true) } }
+                    }
+                })
+                return
+            }
+            if (method == "resourceWrite") {
+                val bytes = Base64.getDecoder().decode(params["data"]?.jsonPrimitive?.contentOrNull.orEmpty())
+                val append = params["mode"]?.jsonPrimitive?.contentOrNull == "append"
+                val file = if (append) writtenFiles.getOrPut(uri) { java.io.ByteArrayOutputStream() }
+                else java.io.ByteArrayOutputStream().also { writtenFiles[uri] = it }
+                synchronized(file) { file.write(bytes) }
+            }
+        }
         val result: JsonElement = when (method) {
             "initialize" -> buildJsonObject {
                 put("serverSeq", serverSeq)

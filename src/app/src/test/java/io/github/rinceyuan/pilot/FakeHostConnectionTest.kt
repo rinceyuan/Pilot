@@ -16,6 +16,7 @@ import io.github.rinceyuan.pilot.network.openChangeset
 import io.github.rinceyuan.pilot.network.updateSessionConfig
 import io.github.rinceyuan.pilot.network.sendUserMessage
 import io.github.rinceyuan.pilot.network.retryCloudHistoryBackfill
+import io.github.rinceyuan.pilot.network.writeHostTextFile
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -960,6 +961,26 @@ class FakeHostConnectionTest {
         val s = awaitState("backfill finished", timeoutMs = 15_000) { it.phase == ConnectionPhase.CONNECTED && !it.isLoadingOlderTurns }
         assertTrue(!s.historyBackfillMissing)
         assertEquals("the re-attach joined the running download instead of starting over", 1, host.historyRequests.get())
+    }
+
+    @Test
+    fun hostTextFile_isWrittenInChunksAfterTheUserGrantsAccess() {
+        host.fsNeedsGrant = true
+        val text = buildString { repeat(25_000) { append("line $it 诊断\n") } }
+        val asked = mutableListOf<String>()
+        val path = runBlocking {
+            withTimeout(20_000) {
+                client.writeHostTextFile("gh-token", host.env, "C:\\work\\proj", "pilot-diagnostics", "d.log", text) { grant ->
+                    asked += grant.uri
+                    true
+                }
+            }
+        }
+        assertEquals("C:\\work\\proj\\pilot-diagnostics\\d.log", path)
+        assertEquals(listOf("file:///C:/work/proj/pilot-diagnostics"), asked)
+        val written = host.writtenFiles["file:///C:/work/proj/pilot-diagnostics/d.log"]?.toByteArray()
+        assertEquals(text, written?.toString(Charsets.UTF_8))
+        assertTrue("written in several chunks", host.receivedMethods().count { it == "resourceWrite" } >= 2)
     }
 
     private suspend fun AhpSessionClient.ensureConnectedForTest() = ensureConnected("gh-token", host.env)

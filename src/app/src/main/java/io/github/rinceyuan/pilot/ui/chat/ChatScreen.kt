@@ -194,6 +194,8 @@ fun ChatScreen(
     onBack: () -> Unit,
     onReconnect: () -> Unit,
     onSendReply: (String, Boolean) -> Boolean,
+    /** Default for a message sent while Copilot is running: steer (true) or queue; the chip flips one message. */
+    steerByDefault: Boolean = true,
     onCancelTurn: () -> Unit,
     onResumeTurn: (String) -> Unit = {},
     onRetryTurnWithModel: (String, String) -> Unit = { _, _ -> },
@@ -247,7 +249,7 @@ fun ChatScreen(
     var showDisposeConfirm by remember(sheetSessionKey) { mutableStateOf(false) }
     var showQuickPhrasesDialog by remember { mutableStateOf(false) }
     var showSessionSwitcherSheet by remember { mutableStateOf(false) }
-    var sendAsSteering by remember { mutableStateOf(false) }
+    var sendAsSteering by remember(steerByDefault) { mutableStateOf(steerByDefault) }
     val haptic = LocalHapticFeedback.current
     // Bumped on every successful send so the transcript re-attaches to the bottom and shows the new message
     var sendTick by remember { mutableIntStateOf(0) }
@@ -910,7 +912,7 @@ fun ChatScreen(
                     val canSend = isLiveConnected || cloudSteerable
                     val canEditInput = liveState.phase != ConnectionPhase.READ_ONLY_HISTORY || cloudSteerable
                     LaunchedEffect(hasActiveTurn) {
-                        if (!hasActiveTurn) sendAsSteering = false
+                        if (!hasActiveTurn) sendAsSteering = steerByDefault
                     }
                     val onQuickPhrase: (String) -> Unit = { phrase ->
                         if (phrase == "暂停" && canSend && hasActiveTurn) {
@@ -1222,7 +1224,7 @@ fun ChatScreen(
                                             val toSend = inputText.trim()
                                             if (hasLandscapePayload && hapticSendReply(toSend, hasActiveTurn && sendAsSteering)) {
                                                 onInputTextChange("")
-                                                if (sendAsSteering) sendAsSteering = false
+                                                sendAsSteering = steerByDefault
                                             }
                                         },
                                     contentAlignment = Alignment.Center
@@ -1406,7 +1408,7 @@ fun ChatScreen(
                                         val toSend = inputText.trim()
                                         if (hasPayloadToSend && hapticSendReply(toSend, hasActiveTurn && sendAsSteering)) {
                                             onInputTextChange("")
-                                            if (sendAsSteering) sendAsSteering = false
+                                            sendAsSteering = steerByDefault
                                         }
                                     },
                                     enabled = canSend && hasPayloadToSend,

@@ -152,6 +152,8 @@ fun SessionListScreen(
     onClearLocalCache: () -> Unit = {},
     onSetParkedConnectionConfig: (Int, Int) -> Unit = { _, _ -> },
     onExportDiagnosticLogs: () -> Unit = {},
+    onSendDiagnosticLogsToHost: () -> Unit = {},
+    onToggleSteerByDefault: () -> Unit = {},
     onAddQuickPhrase: (String) -> Unit = {},
     onRemoveQuickPhrase: (String) -> Unit = {},
     onResetQuickPhrases: () -> Unit = {},
@@ -292,6 +294,11 @@ fun SessionListScreen(
                 showAccountSheet = false
                 onExportDiagnosticLogs()
             },
+            onSendDiagnosticLogsToHost = {
+                showAccountSheet = false
+                onSendDiagnosticLogsToHost()
+            },
+            onToggleSteerByDefault = onToggleSteerByDefault,
             onForceRefresh = {
                 showAccountSheet = false
                 onRefresh()
@@ -2094,6 +2101,8 @@ private fun AccountMenuBottomSheet(
     onOpenParkingSettings: () -> Unit,
     onClearLocalCache: () -> Unit,
     onExportDiagnosticLogs: () -> Unit,
+    onSendDiagnosticLogsToHost: () -> Unit,
+    onToggleSteerByDefault: () -> Unit,
     onForceRefresh: () -> Unit,
     onRequestLogout: () -> Unit,
     onDismiss: () -> Unit
@@ -2269,6 +2278,19 @@ private fun AccountMenuBottomSheet(
                     AccountMenuRow(
                         icon = Icons.Default.SwapHoriz,
                         iconTint = GhColors.Primary,
+                        title = "执行中发送：" + if (state.steerByDefault) "插队引导优先" else "排队优先",
+                        subtitle = if (state.steerByDefault) {
+                            "默认插队，Copilot 在下一工具节点读取；点此改为排队。聊天里可单条切换"
+                        } else {
+                            "默认排队，当前轮次结束后发送；点此改为插队引导。聊天里可单条切换"
+                        },
+                        showChevron = false,
+                        onClick = onToggleSteerByDefault
+                    )
+                    HorizontalDivider(color = GhColors.Border.copy(alpha = 0.6f))
+                    AccountMenuRow(
+                        icon = Icons.Default.SwapHoriz,
+                        iconTint = GhColors.Primary,
                         title = "宿主机连接暂存",
                         subtitle = if (state.parkedConnectionLimit == 0) {
                             "已关闭 · 切换宿主机时每次重新建立连接"
@@ -2284,6 +2306,14 @@ private fun AccountMenuBottomSheet(
                         title = "导出诊断日志",
                         subtitle = "导出脱敏的连接/网络日志（不含对话内容）",
                         onClick = onExportDiagnosticLogs
+                    )
+                    HorizontalDivider(color = GhColors.Border.copy(alpha = 0.6f))
+                    AccountMenuRow(
+                        icon = Icons.Default.Description,
+                        iconTint = GhColors.Primary,
+                        title = "发送诊断日志到电脑",
+                        subtitle = "通过实时通道直接写到在线电脑的 pilot-diagnostics 文件夹",
+                        onClick = onSendDiagnosticLogsToHost
                     )
                     HorizontalDivider(color = GhColors.Border.copy(alpha = 0.6f))
                     AccountMenuRow(

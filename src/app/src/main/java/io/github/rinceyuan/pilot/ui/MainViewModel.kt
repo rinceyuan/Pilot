@@ -93,6 +93,8 @@ data class MainUiState(
     val quickPhrases: List<String> = TokenStore.DEFAULT_QUICK_PHRASES,
     val parkedConnectionLimit: Int = TokenStore.DEFAULT_PARKED_CONNECTION_LIMIT,
     val parkedConnectionMinutes: Int = TokenStore.DEFAULT_PARKED_CONNECTION_MINUTES,
+    /** A message sent while Copilot is running steers the turn instead of queueing (toggle per message in chat). */
+    val steerByDefault: Boolean = true,
     val completions: List<ChatCompletionItem> = emptyList(),
     val directoryEntries: List<RemoteResourceEntry> = emptyList(),
     val directoryError: String? = null,
@@ -100,6 +102,8 @@ data class MainUiState(
     val recentDirectoriesByHost: Map<String, List<String>> = emptyMap(),
     /** Host asked for a workspace grant while creating a session; the user must allow or deny. */
     val workspaceGrantPrompt: io.github.rinceyuan.pilot.network.ResourceGrant? = null,
+    /** What the grant in [workspaceGrantPrompt] is for, completing "…权限后才能…". */
+    val workspaceGrantPurpose: String = "",
     val branchOptions: List<io.github.rinceyuan.pilot.data.ConfigCompletionItem> = emptyList(),
     val isLoadingBranches: Boolean = false,
     /** Non-null while a project add/clone/remove is running (label for the progress text). */
@@ -508,6 +512,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 quickPhrases = tokenStore.getQuickPhrases(),
                 parkedConnectionLimit = tokenStore.getParkedConnectionLimit(),
                 parkedConnectionMinutes = tokenStore.getParkedConnectionMinutes(),
+                steerByDefault = tokenStore.isSteerByDefault(),
                 localPinnedSessionIds = tokenStore.getLocalPinnedSessionIds(),
                 recentDirectoriesByHost = tokenStore.getRecentDirectories(),
                 batteryPromptDismissed = tokenStore.isBatteryPromptDismissed(),
@@ -1127,6 +1132,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     toastMessage = result.fold(
                         onSuccess = { "诊断日志已导出（已自动脱敏）" },
                         onFailure = { err -> "导出诊断日志失败: ${err.message ?: "写入异常"}" }
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * Writes the (redacted) diagnostics log straight onto a host computer over the live connection, for users
+     * who cannot move a file off the phone. It goes to `pilot-diagnostics` in the working directory of the host's
+     * latest session (a directory the host already trusts), else the host's default directory.
+     */
+    fun sendDiagnosticLogsToHost() {
+        val token = tokenStore.token ?: return
+        val st = _uiState.value
+        val host = resolveHost(st.selectedHostFilterId)
+        if (host == null) {
+            _uiState.update { it.copy(toastMessage = "没有在线的电脑，无法发送诊断日志") }
+            return
+        }
+        val sessionDir = st.sessions
+            .filter { it.environmentId == host.id && !it.workingDirectory.isNullOrBlank() }
+            .maxByOrNull { it.lastUpdatedAt.orEmpty() }
+            ?.workingDirectory
+        val stamp = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
+            .withZone(java.time.ZoneId.systemDefault())
+            .format(java.time.Instant.now())
+        viewModelScope.launch {
+            _uiState.update { it.copy(toastMessage = "正在发送诊断日志到 ${host.name.ifBlank { "电脑" }}…") }
+            val result = try {
+                val content = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { diagnosticsLog.exportText() }
+                Result.success(
+                    ahpClient.writeHostTextFile(token, host, sessionDir, "pilot-diagnostics", "pilot-diag-$stamp.log", content) { grant ->
+                        askWorkspaceGrant(grant.uri, grant.write, purpose = "保存诊断日志")
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            _uiState.update {
+                it.copy(
+                    toastMessage = result.fold(
+                        onSuccess = { path -> "诊断日志已发送到电脑（已脱敏）：$path" },
+                        onFailure = { err -> "发送诊断日志失败: ${err.message ?: "写入异常"}" }
                     )
                 )
             }
@@ -1890,6 +1940,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(parkedConnectionLimit = savedLimit, parkedConnectionMinutes = savedMinutes) }
     }
 
+    fun setSteerByDefault(enabled: Boolean) {
+        tokenStore.setSteerByDefault(enabled)
+        _uiState.update { it.copy(steerByDefault = enabled) }
+    }
+
     fun selectModel(modelId: String?) {
         ahpClient.selectModel(modelId)
     }
@@ -2305,11 +2360,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val attachments = _uiState.value.pendingImages
         val draftKey = _uiState.value.activeSessionSummary?.id
             ?: liveState.value.sessionUri?.removePrefix("ahp-session:/").orEmpty()
+        // The host keeps a single steering message: a second one replaced the first before the model read it.
+        // Queue it instead, so steering by default never loses what was already sent.
+        val steeringOccupied = sendAsSteering && liveState.value.pendingMessages.any { it.kind == "steering" }
+        val steer = sendAsSteering && !steeringOccupied
         return try {
             val sendStartedAtMs = System.currentTimeMillis()
             val sendResult = ahpClient.sendUserMessage(
                 text = text,
-                sendAsSteering = sendAsSteering,
+                sendAsSteering = steer,
                 attachments = attachments
             )
             pendingChatSendAtMs = sendStartedAtMs
@@ -2318,7 +2377,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             diagnosticsLog.record(
                 "ChatPerf",
                 "send session=${liveState.value.sessionUri} outcome=${sendResult.outcome} " +
-                    "steering=$sendAsSteering attachments=${attachments.size}"
+                    "steering=$steer occupied=$steeringOccupied attachments=${attachments.size}"
             )
             if (attachments.isNotEmpty()) {
                 _uiState.update { it.copy(pendingImages = emptyList()) }
@@ -2345,7 +2404,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             when (sendResult.outcome) {
                 SendMessageOutcome.QUEUED ->
-                    _uiState.update { it.copy(toastMessage = "已加入队列，当前轮次完成后将自动发送") }
+                    _uiState.update {
+                        it.copy(
+                            toastMessage = if (steeringOccupied) {
+                                "上一条插队引导还没被读取，本条已加入队列（避免覆盖）"
+                            } else "已加入队列，当前轮次完成后将自动发送"
+                        )
+                    }
                 SendMessageOutcome.STEERING ->
                     _uiState.update { it.copy(toastMessage = "已发送插队引导，Copilot 将在下一工具节点读取") }
                 SendMessageOutcome.STARTED -> Unit
@@ -3004,12 +3069,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var workspaceGrantAnswer: CompletableDeferred<Boolean>? = null
 
-    private suspend fun askWorkspaceGrant(uri: String, write: Boolean): Boolean {
+    private suspend fun askWorkspaceGrant(uri: String, write: Boolean, purpose: String = "在此创建会话"): Boolean {
         workspaceGrantAnswer?.cancel()
         val answer = CompletableDeferred<Boolean>()
         workspaceGrantAnswer = answer
         _uiState.update {
-            it.copy(workspaceGrantPrompt = io.github.rinceyuan.pilot.network.ResourceGrant(uri, read = true, write = write))
+            it.copy(
+                workspaceGrantPrompt = io.github.rinceyuan.pilot.network.ResourceGrant(uri, read = true, write = write),
+                workspaceGrantPurpose = purpose
+            )
         }
         return try {
             answer.await()
@@ -3229,7 +3297,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val attachments = _uiState.value.pendingImages
         if (attachments.isNotEmpty()) _uiState.update { it.copy(pendingImages = emptyList()) }
-        val sent = sendReply(trimmed, sendAsSteering = false)
+        val sent = sendReply(trimmed, sendAsSteering = _uiState.value.steerByDefault)
         if (attachments.isNotEmpty()) _uiState.update { it.copy(pendingImages = attachments) }
         if (!sent) notifyNotificationActionUndelivered("回复未送达", "回复已放进输入框，请打开 Pilot 重发：$trimmed", trimmed)
     }

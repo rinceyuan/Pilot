@@ -48,6 +48,64 @@ suspend fun AhpSessionClient.requestResourceAccess(grant: ResourceGrant) {
     )
 }
 
+/**
+ * Writes [text] as a UTF-8 file [fileName] in [subdirectory] of [baseDirectory] on the host (the host's default
+ * directory when blank), creating the directory. Asks [onGrantRequired] once when the host denies access.
+ * Returns the file path on the host.
+ */
+suspend fun AhpSessionClient.writeHostTextFile(
+    token: String,
+    env: EnvironmentInfo,
+    baseDirectory: String?,
+    subdirectory: String,
+    fileName: String,
+    text: String,
+    onGrantRequired: suspend (ResourceGrant) -> Boolean
+): String {
+    ensureConnected(token, env)
+    val base = AhpParser.normalizeRemoteDirectoryPath(baseDirectory?.takeIf { it.isNotBlank() } ?: _state.value.defaultDirectory)
+        .orEmpty().trim().trimEnd('\\', '/')
+        .let { if (WINDOWS_DRIVE.containsMatchIn(it)) it.replace('/', '\\') else it }
+    require(base.isNotEmpty()) { "电脑未提供可写目录" }
+    val sep = if (base.contains('\\')) "\\" else "/"
+    val dir = base + sep + subdirectory
+    val path = dir + sep + fileName
+    val bytes = text.toByteArray(Charsets.UTF_8)
+    suspend fun write() {
+        rpcCall("resourceMkdir", buildJsonObject { put("channel", "ahp-root://"); put("uri", toFileUri(dir)) }, timeoutMs = 15_000)
+        // Chunked so a frame stays well below the relay's message size limit.
+        var offset = 0
+        do {
+            val end = minOf(bytes.size, offset + HOST_WRITE_CHUNK_BYTES)
+            rpcCall(
+                "resourceWrite",
+                buildJsonObject {
+                    put("channel", "ahp-root://")
+                    put("uri", toFileUri(path))
+                    put("data", java.util.Base64.getEncoder().encodeToString(bytes.copyOfRange(offset, end)))
+                    put("encoding", "base64")
+                    put("contentType", "text/plain")
+                    if (offset > 0) put("mode", "append")
+                },
+                timeoutMs = 30_000
+            )
+            offset = end
+        } while (offset < bytes.size)
+    }
+    try {
+        write()
+    } catch (e: AhpRpcException) {
+        val grant = e.permissionRequest() ?: throw e
+        if (!onGrantRequired(grant)) throw e
+        requestResourceAccess(grant)
+        write()
+    }
+    return path
+}
+
+internal const val HOST_WRITE_CHUNK_BYTES = 192 * 1024
+private val WINDOWS_DRIVE = Regex("^[A-Za-z]:")
+
 /** Branch candidates for `createSession` config `checkoutBranch` in [workingDirectory]. */
 suspend fun AhpSessionClient.fetchCheckoutBranches(
     token: String,

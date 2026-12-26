@@ -97,7 +97,8 @@ class MainActivity : ComponentActivity() {
                         text = {
                             androidx.compose.material3.Text(
                                 "宿主机尚未信任该目录，需要授予" + (if (grant.write) "读写" else "读取") +
-                                    "权限后才能在此创建会话：\n" + grant.uri.removePrefix("file:///")
+                                    "权限后才能" + uiState.workspaceGrantPurpose.ifBlank { "在此创建会话" } + "：\n" +
+                                    grant.uri.removePrefix("file:///")
                             )
                         },
                         confirmButton = {
@@ -158,6 +159,8 @@ class MainActivity : ComponentActivity() {
                                     .format(java.time.Instant.now())
                                 exportLogLauncher.launch("pilot-diag-$stamp.log")
                             },
+                            onSendDiagnosticLogsToHost = vm::sendDiagnosticLogsToHost,
+                            onToggleSteerByDefault = { vm.setSteerByDefault(!uiState.steerByDefault) },
                             onAddQuickPhrase = vm::addQuickPhrase,
                             onRemoveQuickPhrase = vm::removeQuickPhrase,
                             onResetQuickPhrases = vm::resetQuickPhrases,
@@ -226,6 +229,7 @@ class MainActivity : ComponentActivity() {
                                 vm.clearCompletions()
                                 vm.sendReply(msg, steer)
                             },
+                            steerByDefault = uiState.steerByDefault,
                             onCancelTurn = vm::cancelActiveTurn,
                             onResumeTurn = vm::resumeTurn,
                             onRetryTurnWithModel = vm::retryTurnWithModel,

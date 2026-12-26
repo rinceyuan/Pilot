@@ -220,6 +220,13 @@ class TokenStore internal constructor(
         }
     }
 
+    /** Whether a message sent while Copilot is running steers the current turn (default) or waits in the queue. */
+    fun isSteerByDefault(): Boolean = prefs.getBoolean(KEY_STEER_BY_DEFAULT, true)
+
+    fun setSteerByDefault(enabled: Boolean) {
+        prefs.edit { putBoolean(KEY_STEER_BY_DEFAULT, enabled) }
+    }
+
     fun isBatteryPromptDismissed(): Boolean {
         return prefs.getBoolean("battery_prompt_dismissed", false)
     }
@@ -398,6 +405,7 @@ class TokenStore internal constructor(
         internal const val KEY_DEFINITIVE_OVERSIZED_CHAT_URIS = "oversized_chat_uris_definitive_v1"
         internal const val KEY_CLOUD_LOOKUP_BACKOFF = "cloud_lookup_backoff_v1"
         internal const val KEY_PARKED_CONNECTION_LIMIT = "parked_connection_limit_v1"
+        internal const val KEY_STEER_BY_DEFAULT = "steer_by_default_v1"
         internal const val KEY_PARKED_CONNECTION_MINUTES = "parked_connection_minutes_v1"
         /** Defaults chosen by replaying device usage logs (see AhpSessionClient.ParkedConnection). */
         const val DEFAULT_PARKED_CONNECTION_LIMIT = 2
