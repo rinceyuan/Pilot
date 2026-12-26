@@ -507,6 +507,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ahpClient.onModelCatalogMiss = { send ->
             viewModelScope.launch { resendAfterModelCatalogMiss(send) }
         }
+        ahpClient.onTurnAlreadyActive = { send ->
+            viewModelScope.launch { resendIntoRunningTurn(send) }
+        }
         _uiState.update {
             it.copy(
                 quickPhrases = tokenStore.getQuickPhrases(),
@@ -2464,17 +2467,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * The host reopened the session runtime but its model catalog lacked the requested provider/model pair
      * (seen right after a host wakes). Resend once after a short wait without the exact providerId.
      */
-    private suspend fun resendAfterModelCatalogMiss(send: io.github.rinceyuan.pilot.data.RetryableSend) {
+    /** Puts an automatically resent message that did not go out back into its session's composer. */
+    private fun restoreUnsentDraft(send: io.github.rinceyuan.pilot.data.RetryableSend, message: String) {
         val draftKey = send.sessionUri.removePrefix("ahp-session:/")
-        fun restoreDraft(message: String) {
-            _uiState.update { st ->
-                val drafts = if (st.draftFor(draftKey).isBlank()) st.draftMessages + (draftKey to send.text) else st.draftMessages
-                // The composer was emptied on the first send; put its images back with the text.
-                val sameSession = st.screen == AppScreen.CHAT && st.activeSessionSummary?.id == draftKey
-                val images = if (sameSession && st.pendingImages.isEmpty()) send.attachments else st.pendingImages
-                st.copy(draftMessages = drafts, pendingImages = images, toastMessage = message)
+        _uiState.update { st ->
+            val drafts = if (st.draftFor(draftKey).isBlank()) st.draftMessages + (draftKey to send.text) else st.draftMessages
+            // The composer was emptied on the first send; put its images back with the text.
+            val sameSession = st.screen == AppScreen.CHAT && st.activeSessionSummary?.id == draftKey
+            val images = if (sameSession && st.pendingImages.isEmpty()) send.attachments else st.pendingImages
+            st.copy(draftMessages = drafts, pendingImages = images, toastMessage = message)
+        }
+    }
+
+    /**
+     * The host refused a message as a new turn because its previous turn is still running (the phone thought it
+     * had ended). Send it again into that turn, steering or queued as the user's default says.
+     */
+    private suspend fun resendIntoRunningTurn(send: io.github.rinceyuan.pilot.data.RetryableSend) {
+        val live = liveState.value
+        if (live.phase != ConnectionPhase.CONNECTED || live.sessionUri != send.sessionUri || live.activeTurnId == null) {
+            restoreUnsentDraft(send, "Copilot 仍在执行上一轮，消息未能自动重发，已放回输入框")
+            return
+        }
+        val steer = _uiState.value.steerByDefault && live.pendingMessages.none { it.kind == "steering" }
+        val failure = runCatchingActive {
+            val result = ahpClient.sendUserMessage(
+                send.text,
+                sendAsSteering = steer,
+                attachments = send.attachments,
+                autoRetry = true,
+                modelOverride = send.sentModel
+            )
+            ahpClient.awaitUserMessageAck(result.pendingAck, timeoutMs = 5_000L)
+        }.getOrElse { it.message ?: "自动重发未成功" }
+        diagnosticsLog.record("ChatPerf", "resend into running turn session=${send.sessionUri} steering=$steer delivered=${failure == null}")
+        if (failure != null) {
+            restoreUnsentDraft(send, "$failure，消息已放回输入框，请稍后手动重发")
+        } else {
+            _uiState.update {
+                it.copy(
+                    toastMessage = if (steer) "Copilot 仍在执行上一轮，已改为插队引导发送" else "Copilot 仍在执行上一轮，消息已加入队列"
+                )
             }
         }
+    }
+
+    private suspend fun resendAfterModelCatalogMiss(send: io.github.rinceyuan.pilot.data.RetryableSend) {
+        fun restoreDraft(message: String) = restoreUnsentDraft(send, message)
         if (send.isRetry) {
             diagnosticsLog.record("ChatPerf", "model-catalog resend rejected again session=${send.sessionUri}")
             restoreDraft("宿主机仍找不到所选模型，消息已放回输入框；请在模型菜单换一个模型后重发")
@@ -3634,7 +3673,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val MODEL_CATALOG_RETRY_DELAY_MS = 2_000L
         private const val STABLE_CONNECTION_MS = 30_000L
         private const val PREWARM_DISCOVERY_WAIT_MS = 12_000L
-        private const val CLOUD_HYDRATE_MISS_BACKOFF_MS = 15 * 60_000L
+        // A local-only session never gets a cloud record (one created later reaches the list via listSessions).
+        private const val CLOUD_HYDRATE_MISS_BACKOFF_MS = 6 * 60 * 60_000L
         private const val CHAT_FEED_REFRESH_MIN_INTERVAL_MS = 60_000L
     }
 }

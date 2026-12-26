@@ -983,6 +983,49 @@ class FakeHostConnectionTest {
         assertTrue("written in several chunks", host.receivedMethods().count { it == "resourceWrite" } >= 2)
     }
 
+    @Test
+    fun newTurnRefusedWhileHostTurnRuns_marksThatTurnRunningAndHandsTheMessageBack() {
+        host.snapshotTurns += host.turn("host-turn", "long job", "h-m" to "working")
+        attach()
+        host.rejectActionTypes += "chat/turnStarted"
+        host.rejectionReason = "chat/turnStarted rejected: turn 'host-turn' is already active; " +
+            "dispatch chat/pendingMessageSet with kind=queued to enqueue 'x' instead"
+        val handedBack = java.util.concurrent.CompletableFuture<io.github.rinceyuan.pilot.data.RetryableSend>()
+        client.onTurnAlreadyActive = { handedBack.complete(it) }
+
+        val first = runBlocking { client.sendUserMessage("next step") }
+        assertEquals(io.github.rinceyuan.pilot.network.SendMessageOutcome.STARTED, first.outcome)
+        assertEquals("next step", handedBack.get(5, java.util.concurrent.TimeUnit.SECONDS).text)
+        val s = awaitState("host turn running again") { it.activeTurnId == "host-turn" }
+        assertNull(s.errorMessage)
+        assertTrue("optimistic turn rolled back", s.turns.none { it.userText == "next step" })
+        assertNull("no failure reported for the handed-back send", runBlocking { client.awaitUserMessageAck(first.pendingAck) })
+
+        val again = runBlocking { client.sendUserMessage("next step", sendAsSteering = true) }
+        assertEquals(io.github.rinceyuan.pilot.network.SendMessageOutcome.STEERING, again.outcome)
+        assertNull(runBlocking { client.awaitUserMessageAck(again.pendingAck) })
+        assertTrue(host.receivedActions("chat/pendingMessageSet").any { it.toString().contains("next step") })
+    }
+
+    @Test
+    fun liveOnlyAttach_doesNotKeepARestoredTurnRunningThatEndedMeanwhile() {
+        client.seedOversizedChatUris(listOf(host.chatUri), definitive = listOf(host.chatUri))
+        host.historyEvents = { historyOk().setHeadersDelay(2_500, java.util.concurrent.TimeUnit.MILLISECONDS) }
+        // A cached snapshot restored a turn as running; the host finished it while the phone was away.
+        client._state.value = client._state.value.copy(
+            sessionUri = host.sessionUri,
+            chatUri = host.chatUri,
+            turns = listOf(io.github.rinceyuan.pilot.data.ChatTurn(id = "ended-meanwhile", userText = "go", isActive = true))
+        )
+        attach()
+        val s = awaitState("attached live-only") { it.phase == ConnectionPhase.CONNECTED }
+        assertNull("no turn left spinning", s.activeTurnId)
+
+        // A turn that really is still running comes back with its next action.
+        host.emit(host.chatUri, part("ended-meanwhile", "em-m", "more"))
+        awaitState("running again") { it.activeTurnId == "ended-meanwhile" }
+    }
+
     private suspend fun AhpSessionClient.ensureConnectedForTest() = ensureConnected("gh-token", host.env)
 
     @Suppress("unused")

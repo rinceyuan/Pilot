@@ -90,10 +90,29 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** Upper bound for the reconnect-to-authenticate window; a path that never re-authenticates must not stall sends. */
 internal const val AUTH_GAP_MAX_MS = 8_000L
+/** Host refusal of a `chat/turnStarted` while another turn runs; group 1 is the running turn's id. */
+internal val TURN_ALREADY_ACTIVE = Regex("""turn '([^']+)' is already active""")
+
+/** Marks [turnId] as the running turn, adding a placeholder when the transcript does not have it. */
+internal fun markTurnRunning(
+    turns: List<io.github.rinceyuan.pilot.data.ChatTurn>,
+    turnId: String
+): List<io.github.rinceyuan.pilot.data.ChatTurn> {
+    val idx = turns.indexOfFirst { it.id == turnId }
+    if (idx < 0) return turns + io.github.rinceyuan.pilot.data.ChatTurn(id = turnId, isActive = true)
+    return turns.toMutableList().also { it[idx] = it[idx].copy(isActive = true, state = null) }
+}
+
 internal val RESYNC_AFTER_REJECTION_TYPES =
     setOf("chat/toolCallConfirmed", "chat/toolCallResultConfirmed", "chat/inputCompleted", "chat/turnResume")
-/** Upper bound while reconnect itself is still pending (its longest timeout is 30 s). */
-internal const val AUTH_GAP_RECONNECT_MAX_MS = 35_000L
+/**
+ * A `reconnect` whose replay streams in as chunks keeps waiting while they flow, up to this long: a fixed 12 s
+ * gave up on multi-MB replays mid-download (device log: chunk 3/12 at 30 s) and then downloaded everything
+ * again through a full subscribe. Before the first chunk the call's own timeout still applies.
+ */
+internal const val RECONNECT_MAX_STREAMING_MS = 60_000L
+/** Upper bound while reconnect itself is still pending (it may stream for up to [RECONNECT_MAX_STREAMING_MS]). */
+internal const val AUTH_GAP_RECONNECT_MAX_MS = RECONNECT_MAX_STREAMING_MS + 5_000L
 
 /**
  * Real-time Azure Web PubSub + Agent Host Protocol v1.1.0 client.
@@ -217,6 +236,12 @@ class AhpSessionClient(
 
     /** Invoked (on the socket thread) when the host's model catalog lacked the requested provider/model pair. */
     @Volatile var onModelCatalogMiss: ((io.github.rinceyuan.pilot.data.RetryableSend) -> Unit)? = null
+
+    /**
+     * A message sent as a new turn was refused because the host still runs another turn (the local state thought
+     * it had ended). The turn is marked running again; the callback resends the message as a pending message.
+     */
+    @Volatile var onTurnAlreadyActive: ((io.github.rinceyuan.pilot.data.RetryableSend) -> Unit)? = null
 
     /** Host whose projects `remoteProjects` holds, and the host of the latest listProjects request. */
     @Volatile internal var remoteProjectsEnvId: String? = null
@@ -2244,6 +2269,28 @@ class AhpSessionClient(
                     "宿主机认证已过期，正在自动重新认证，完成后请重发…"
                 else ->
                     "宿主机拒绝了该操作: $rejectionReason"
+            }
+            val busyTurnId = if (action["type"]?.jsonPrimitive?.contentOrNull == "chat/turnStarted" && channel == currentChatUri) {
+                TURN_ALREADY_ACTIVE.find(rejectionReason)?.groupValues?.get(1)
+            } else null
+            if (busyTurnId != null) {
+                val send = action["turnId"]?.jsonPrimitive?.contentOrNull?.let { retryableSends.remove(it) }
+                val resend = onTurnAlreadyActive?.takeIf { send != null }
+                _state.update { s ->
+                    s.copy(
+                        turns = markTurnRunning(AhpParser.rollbackRejectedAction(s.turns, action), busyTurnId),
+                        errorMessage = if (resend != null) s.errorMessage else friendlyReason
+                    )
+                }
+                onDiagEvent?.invoke(
+                    "AhpPerf",
+                    "turnStarted refused: host turn $busyTurnId still active -> ${if (resend != null) "resend as pending" else "report"}"
+                )
+                if (resend != null) {
+                    // Not recorded as rejected: the message goes out again, so the composer must stay empty.
+                    resend(send!!)
+                    return
+                }
             }
             // The host saw it and refused: resending would only be refused again.
             interactionKey(action)?.let { unconfirmedInteractions.remove(it) }

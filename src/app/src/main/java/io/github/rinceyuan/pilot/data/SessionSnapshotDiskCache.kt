@@ -193,7 +193,8 @@ class SessionSnapshotDiskCache internal constructor(
                 state = turn.state,
                 durationMs = turn.durationMs,
                 isInternal = turn.isInternal,
-                attachmentLabels = turn.attachmentLabels.take(10)
+                attachmentLabels = turn.attachmentLabels.take(10),
+                isActive = turn.isActive
             )
         }
         return PersistedSessionSnapshotDto(
@@ -258,7 +259,10 @@ class SessionSnapshotDiskCache internal constructor(
                 modelContextTier = t.modelContextTier,
                 modelProviderId = t.modelProviderId,
                 parts = t.parts.mapNotNull { p -> fromDiskPartDto(p) },
-                isActive = false,
+                // A turn running when the snapshot was taken is still running as far as replay from its seq knows:
+                // restoring it as finished made the next message a turnStarted the host refused ("already active").
+                // Preview-only snapshots (seq 0) are replaced by a full snapshot, which carries the truth.
+                isActive = t.isActive && dto.lastServerSeq > 0L,
                 state = t.state,
                 durationMs = t.durationMs,
                 isInternal = t.isInternal,
@@ -386,7 +390,8 @@ internal data class PersistedChatTurnDto(
     val state: String? = null,
     val durationMs: Long? = null,
     val isInternal: Boolean = false,
-    val attachmentLabels: List<String> = emptyList()
+    val attachmentLabels: List<String> = emptyList(),
+    val isActive: Boolean = false
 )
 
 @Serializable

@@ -412,7 +412,7 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
                 add(JsonPrimitive(chatUri))
             })
         }
-        val result = rpcCall("reconnect", reconnectParams, timeoutMs = 15_000).jsonObject
+        val result = rpcCall("reconnect", reconnectParams, timeoutMs = 15_000, maxWhileStreamingMs = RECONNECT_MAX_STREAMING_MS).jsonObject
         val hostRestarted = adoptHostSeqAfterReconnect(result, prevSeq, env.id)
         connectedEnvId = env.id
         lastReconnectEnvId = env.id
@@ -641,7 +641,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                 add(JsonPrimitive(chatUri))
             })
         }
-        val result = rpcCall("reconnect", reconnectParams, timeoutMs = 15_000).jsonObject
+        val result = rpcCall("reconnect", reconnectParams, timeoutMs = 15_000, maxWhileStreamingMs = RECONNECT_MAX_STREAMING_MS).jsonObject
         val resultType = result["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val missing = (result["missing"] as? JsonArray)
             ?.mapNotNull { it.jsonPrimitive.contentOrNull }
@@ -748,6 +748,11 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                     currentStateTurns = s.turns,
                     preReconnectTurnIds = preReconnectTurnIds
                 )
+            }.map { t ->
+                // This replay starts at the host's current seq, so a turn that ended meanwhile never gets its end
+                // action and kept spinning (a cached snapshot restores running turns). One still running is marked
+                // active again by its next action, which the replay gate holds until after this update.
+                if (t.isActive && t.id in preReconnectTurnIds) t.copy(isActive = false) else t
             }
             val resolved = resolveModelSelectionFromTurns(
                 turns = initialHistory.ifEmpty { mergedTurns },
@@ -2180,7 +2185,12 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
         // timing out earlier resets the socket and redoes the whole handshake on top of that wait. Unless the
         // host's active list (unknown right after app start) confirms it is loaded, allow for that start.
         val confirmedLoaded = _state.value.hostActiveSessionUris[env.id]?.let { cached.sessionUri in it } == true
-        val result = rpcCall("reconnect", reconnectParams, timeoutMs = if (confirmedLoaded) 12_000 else 30_000).jsonObject
+        val result = rpcCall(
+            "reconnect",
+            reconnectParams,
+            timeoutMs = if (confirmedLoaded) 12_000 else 30_000,
+            maxWhileStreamingMs = RECONNECT_MAX_STREAMING_MS
+        ).jsonObject
         val resultType = result["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val missing = (result["missing"] as? JsonArray)
             ?.mapNotNull { it.jsonPrimitive.contentOrNull }

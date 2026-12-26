@@ -118,6 +118,22 @@ class SessionSnapshotDiskCacheTest {
     }
 
     @Test
+    fun runningTurn_staysRunningOnlyWhenTheSnapshotCanBeReplayed() {
+        val dir = tempFolder.newFolder("cache-active")
+        val cache = SessionSnapshotDiskCache(cacheDir = dir, cipher = FakeAeadCipher())
+        val turns = listOf(
+            ChatTurn(id = "done", userText = "a", state = "complete"),
+            ChatTurn(id = "running", userText = "b", isActive = true)
+        )
+        cache.save(makeSnapshot("ahp-session:/live", turns, lastServerSeq = 900L))
+        cache.save(makeSnapshot("ahp-session:/preview", turns, lastServerSeq = 0L))
+
+        val live = cache.load("ahp-session:/live")!!
+        assertEquals(listOf(false, true), live.turns.map { it.isActive })
+        assertTrue(cache.load("ahp-session:/preview")!!.turns.none { it.isActive })
+    }
+
+    @Test
     fun failClosed_writesNothingWhenCipherIsUnavailable() {
         val dir = tempFolder.newFolder("cache-no-cipher")
         val cache = SessionSnapshotDiskCache(cacheDir = dir, cipher = null)
