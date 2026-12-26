@@ -234,6 +234,9 @@ fun ChatScreen(
     onSelectAutoTier: (String?) -> Unit = {},
     onDisposeSession: () -> Unit,
     onCreateNewSessionOnSameHost: () -> Unit = {},
+    onHandoffStuckSession: () -> Unit = {},
+    hostRestartStatus: String? = null,
+    onRestartHost: () -> Unit = {},
     onLoadOlderTurns: () -> Unit = {},
     onLoadCloudHistory: () -> Unit = {}
 ) {
@@ -247,6 +250,7 @@ fun ChatScreen(
     var showPlanSheet by remember(sheetSessionKey) { mutableStateOf(false) }
     var showChangesetSheet by remember(sheetSessionKey) { mutableStateOf(false) }
     var showDisposeConfirm by remember(sheetSessionKey) { mutableStateOf(false) }
+    var showRestartHostConfirm by remember(sheetSessionKey) { mutableStateOf(false) }
     var showQuickPhrasesDialog by remember { mutableStateOf(false) }
     var showSessionSwitcherSheet by remember { mutableStateOf(false) }
     var sendAsSteering by remember(steerByDefault) { mutableStateOf(steerByDefault) }
@@ -286,10 +290,10 @@ fun ChatScreen(
     val lastSeenTotalTurns = remember(sessionKey) { intArrayOf(-1) }
     var pendingAnchorIndex by remember(sessionKey) { mutableStateOf<Int?>(null) }
 
-    // Filter internal system-injected turns (`copilot.visibility == "internal"`) to keep mobile chat clean
+    // Internal turns (`copilot.visibility == "internal"`, e.g. autopilot's injected "continue") hide only their
+    // injected prompt: hiding the whole turn hid all of Copilot's work in it, leaving just "Copilot 正在执行".
     val displayTurns = remember(liveState.turns) {
-        liveState.turns.filterNot { it.isInternal && it.parts.isEmpty() }
-            .filterNot { it.isInternal }
+        liveState.turns.filterNot { it.isInternal && it.parts.isEmpty() && !it.isActive }
     }
     val totalTurns = displayTurns.size
     val hiddenCount = (totalTurns - visibleCount).coerceAtLeast(0)
@@ -455,6 +459,10 @@ fun ChatScreen(
                 showChangesetSheet = true
                 onOpenChangeset()
             },
+            onRequestRestartHost = {
+                showSessionSheet = false
+                showRestartHostConfirm = true
+            },
             onRequestDispose = {
                 showSessionSheet = false
                 showDisposeConfirm = true
@@ -590,6 +598,53 @@ fun ChatScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showDisposeConfirm = false }) {
+                    Text("取消", color = GhColors.TextSecondary)
+                }
+            }
+        )
+    }
+
+    if (showRestartHostConfirm) {
+        val currentSessionId = liveState.sessionUri?.removePrefix("ahp-session:/")
+        val currentEnvId = switchableSessions.firstOrNull { it.id == currentSessionId }?.environmentId
+        val hostLabel = currentEnvId
+            ?.let(hostNameForEnv)
+            ?.takeIf { it.isNotBlank() }
+            ?: "当前宿主机"
+        val otherActiveOnSameHost = if (currentEnvId != null) {
+            switchableSessions.count { s ->
+                s.id != currentSessionId && s.environmentId == currentEnvId && s.state == "in_progress"
+            }
+        } else 0
+        val impactNote = if (otherActiveOnSameHost > 0) {
+            "⚠ 注意：「$hostLabel」上当前还有 $otherActiveOnSameHost 个其他运行中的会话，重启会中断它们正在生成的轮次（不丢历史，不影响其他宿主机）。"
+        } else {
+            "当前未检测到「$hostLabel」上有其他正在运行的会话。重启不影响其他宿主机，也不丢历史。"
+        }
+        AlertDialog(
+            onDismissRequest = { showRestartHostConfirm = false },
+            containerColor = GhColors.Surface,
+            title = { Text("重启宿主机以恢复原会话？", color = GhColors.TextPrimary) },
+            text = {
+                Text(
+                    text = "将在「$hostLabel」上重启 Copilot CLI 托管进程并自动重连当前原会话（不新建会话）。\n\n$impactNote",
+                    color = GhColors.TextSecondary,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRestartHostConfirm = false
+                        onRestartHost()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = GhColors.Yellow, contentColor = GhColors.Bg)
+                ) {
+                    Text("确认重启")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRestartHostConfirm = false }) {
                     Text("取消", color = GhColors.TextSecondary)
                 }
             }
@@ -929,7 +984,7 @@ fun ChatScreen(
                         isNetworkOffline && liveState.phase != ConnectionPhase.READ_ONLY_HISTORY ->
                             "当前网络已断开，文字仍可编辑和复制..."
                         liveState.phase == ConnectionPhase.CONNECTED && hasActiveTurn && sendAsSteering ->
-                            "插队引导：Copilot 将在下一节点立即读取..."
+                            "插队：Copilot 将在下一节点立即读取..."
                         liveState.phase == ConnectionPhase.CONNECTED && hasActiveTurn ->
                             "Copilot 执行中，发送将自动排队..."
                         liveState.phase == ConnectionPhase.CONNECTED ->
@@ -952,6 +1007,22 @@ fun ChatScreen(
                         PendingApprovalStickyBar(
                             tool = approvalTool,
                             isLandscape = isLandscape,
+                            onJumpToTool = {
+                                val visibleIdx = visibleTurns.indexOfFirst { it.id == approvalTurnId }
+                                if (visibleIdx >= 0) {
+                                    val listIdx = (if (hasOlderHeader) 1 else 0) + visibleIdx
+                                    uiScope.launch { listState.animateScrollToItem(listIdx) }
+                                } else {
+                                    val displayIdx = displayTurns.indexOfFirst { it.id == approvalTurnId }
+                                    if (displayIdx >= 0) {
+                                        visibleCount = (totalTurns - displayIdx).coerceAtLeast(visibleCount)
+                                        pendingAnchorIndex = if (hasOlderHeader) 1 else 0
+                                    } else {
+                                        val target = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                        uiScope.launch { listState.animateScrollToItem(target) }
+                                    }
+                                }
+                            },
                             onApprove = { optionId ->
                                 if (approvalTool.status == ToolCallStatus.PENDING_RESULT_CONFIRMATION) {
                                     onConfirmToolCallResult(approvalTurnId, approvalTool.id, true)
@@ -1192,24 +1263,6 @@ fun ChatScreen(
                                     )
                                 }
                             } else {
-                                if (canSend && hasActiveTurn) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(34.dp)
-                                            .clip(btnShape)
-                                            .background(GhColors.Red.copy(alpha = 0.85f))
-                                            .clickable(onClick = hapticCancelTurn),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            Icons.Default.Stop,
-                                            contentDescription = "中断当前生成",
-                                            tint = GhColors.TextPrimary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                    Spacer(Modifier.width(4.dp))
-                                }
                                 val sendEnabled = canSend && hasLandscapePayload
                                 Box(
                                     modifier = Modifier
@@ -1258,6 +1311,13 @@ fun ChatScreen(
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
                                 if (canSend && hasActiveTurn) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(18.dp)
+                                            .background(GhColors.Border)
+                                    )
                                     Spacer(Modifier.width(6.dp))
                                     SteeringToggleChip(
                                         sendAsSteering = sendAsSteering,
@@ -1385,24 +1445,6 @@ fun ChatScreen(
                                     )
                                 }
                             } else {
-                                if (canSend && hasActiveTurn) {
-                                    IconButton(
-                                        onClick = hapticCancelTurn,
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .background(
-                                                color = GhColors.Red.copy(alpha = 0.85f),
-                                                shape = RoundedCornerShape(14.dp)
-                                            )
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Stop,
-                                            contentDescription = "中断当前生成",
-                                            tint = GhColors.TextPrimary
-                                        )
-                                    }
-                                    Spacer(Modifier.width(6.dp))
-                                }
                                 IconButton(
                                     onClick = {
                                         val toSend = inputText.trim()
@@ -1559,6 +1601,82 @@ fun ChatScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold
                             )
+                        }
+                    }
+                }
+            }
+
+            if (!hostRestartStatus.isNullOrBlank()) {
+                Surface(
+                    color = GhColors.Primary.copy(alpha = 0.14f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .windowInsetsPadding(horizontalSafeInsets)
+                            .padding(horizontal = 14.dp, vertical = if (isLandscape) 4.dp else 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(15.dp),
+                            strokeWidth = 2.dp,
+                            color = GhColors.Primary
+                        )
+                        Text(
+                            text = hostRestartStatus,
+                            color = GhColors.Primary,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            } else if (isLiveConnected && !liveState.unrecoverableStuckTurnId.isNullOrBlank() && liveState.projectionStoppedReason.isNullOrBlank()) {
+                Surface(
+                    color = GhColors.Yellow.copy(alpha = 0.16f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(horizontalSafeInsets)
+                            .padding(horizontal = 14.dp, vertical = if (isLandscape) 4.dp else 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "⚠ 宿主机卡死在上一轮且无法取消，可重启宿主机原地恢复原会话",
+                            color = GhColors.Yellow,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = onHandoffStuckSession,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text(
+                                    text = "新会话接力",
+                                    color = GhColors.TextSecondary,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { showRestartHostConfirm = true },
+                                border = BorderStroke(1.dp, GhColors.Yellow.copy(alpha = 0.8f)),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text(
+                                    text = "重启宿主机",
+                                    color = GhColors.Yellow,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
@@ -1962,6 +2080,11 @@ fun ChatScreen(
                                 isLiveConnected = isLiveConnected,
                                 canResumeTurn = canResume,
                                 onResumeTurn = { onResumeTurn(turn.id) },
+                                isStuck = turn.isActive && turn.id == liveState.stuckTurnId,
+                                isUnrecoverableStuck = turn.isActive && turn.id == liveState.unrecoverableStuckTurnId,
+                                onEndStuckTurn = hapticCancelTurn,
+                                onRestartHost = { showRestartHostConfirm = true },
+                                onHandoffStuckSession = onHandoffStuckSession,
                                 cloudRetryModelName = cloudRetryModel?.let { it.name.ifBlank { it.id } },
                                 onRetryWithCloudModel = { cloudRetryModel?.let { onRetryTurnWithModel(turn.id, it.id) } },
                                 onConfirmToolCall = { toolCallId, approved, optionId, editedInput, suggestion ->

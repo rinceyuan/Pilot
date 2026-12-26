@@ -587,6 +587,137 @@ object AhpParser {
         }
     }
 
+    /**
+     * The turn's last tool call is a task_complete that did not fail (text or reasoning may follow it): its work is
+     * done, whatever the host still reports.
+     */
+    fun endsWithCompletedTaskComplete(turn: ChatTurn): Boolean {
+        val last = turn.parts.lastOrNull { it is ChatPart.ToolCall } as? ChatPart.ToolCall ?: return false
+        return isTaskCompleteTool(last) && last.status != ToolCallStatus.FAILED && last.status != ToolCallStatus.CANCELLED
+    }
+
+    /** Milliseconds since [turn] started, or null when its start time is unknown. */
+    fun turnAgeMs(turn: ChatTurn, nowMs: Long = System.currentTimeMillis()): Long? =
+        turn.startedAt?.let { runCatching { nowMs - java.time.Instant.parse(it).toEpochMilli() }.getOrNull() }
+
+    /**
+     * A turn with no content at all long after it started: the CLI never ran it (seen on a Mac host: a turn the
+     * host started from a steering message just as the user pressed stop stayed "running" with nothing in it).
+     */
+    fun isEmptyLongAfterStart(turn: ChatTurn, nowMs: Long = System.currentTimeMillis()): Boolean =
+        turn.parts.isEmpty() && (turnAgeMs(turn, nowMs) ?: return false) >= EMPTY_TURN_ABANDONED_MS
+
+    const val EMPTY_TURN_ABANDONED_MS = 2 * 60_000L
+
+    /** Builds a clear continuation title on the same host (avoiding repeated "(续)" suffixes). */
+    fun buildHandoffSessionTitle(sourceTitle: String): String {
+        val base = sourceTitle.trim()
+        if (base.isEmpty() || base == "新远程会话") return "会话接力"
+        return if (base.endsWith("(续)") || base.endsWith("（续）")) base else "$base (续)"
+    }
+
+    /**
+     * Picks a safe cloud model for a phone-created handoff session. Phone-created (`createSession`) SDK sessions do
+     * not load local `providers.json` BYOK models (`provider/model`), so carrying over e.g. `M365/claude-opus-5.5`
+     * caused the initial handoff turn to fail with `send_runtime_open_failed` / `Model is not available`.
+     */
+    fun resolveHandoffModelSelection(
+        selectedModelId: String?,
+        selectedReasoningEffort: String?,
+        selectedContextTier: String?,
+        availableModels: List<io.github.rinceyuan.pilot.data.ModelOption>
+    ): Triple<String?, String?, String?> {
+        val rawId = selectedModelId?.trim()?.takeIf { it.isNotEmpty() && !it.equals("auto", ignoreCase = true) }
+            ?: return Triple(null, null, null)
+        val cloudModels = availableModels.filter { '/' !in it.id }
+        val resolvedOption = if ('/' in rawId) {
+            AhpExtrasParser.cloudFallbackModel(rawId, availableModels)
+        } else {
+            cloudModels.firstOrNull { it.id.equals(rawId, ignoreCase = true) }
+                ?: if (availableModels.isEmpty()) null else AhpExtrasParser.cloudFallbackModel(rawId, availableModels)
+        }
+        val finalId = when {
+            resolvedOption != null -> resolvedOption.id.takeUnless { it.equals("auto", ignoreCase = true) }
+            '/' in rawId -> null // BYOK model with no known cloud catalog: fall back to host default / auto.
+            availableModels.isEmpty() -> rawId
+            else -> null
+        } ?: return Triple(null, null, null)
+        val effort = selectedReasoningEffort?.trim()?.takeIf { e ->
+            e.isNotEmpty() && (resolvedOption == null || resolvedOption.reasoningEfforts.isEmpty() || e in resolvedOption.reasoningEfforts)
+        }
+        val tier = selectedContextTier?.trim()?.takeIf { t ->
+            t.isNotEmpty() && (resolvedOption == null || resolvedOption.contextTiers.isEmpty() || t in resolvedOption.contextTiers)
+        }
+        return Triple(finalId, effort, tier)
+    }
+
+    /**
+     * Builds a self-contained handoff prompt for a fresh session created on the **same host** when the previous
+     * session's AHP projector is wedged on a zombie turn. Works identically on Windows, macOS, and Linux hosts.
+     */
+    fun buildSessionHandoffPrompt(
+        sourceSessionId: String,
+        sourceTitle: String,
+        workingDirectory: String,
+        recentTurns: List<ChatTurn>,
+        pendingUserMessage: String = ""
+    ): String {
+        val cleanId = sourceSessionId.removePrefix("ahp-session:/").trim()
+        val cleanTitle = sourceTitle.trim().ifBlank { cleanId.ifBlank { "原会话" } }
+        val cleanDir = workingDirectory.trim()
+        val recapTurns = recentTurns
+            .filter { t -> t.userText.isNotBlank() || t.parts.isNotEmpty() }
+            .takeLast(3)
+        val recapLines = recapTurns.mapNotNull { turn ->
+            val userSummary = turn.userText
+                .replace(Regex("""<[^>]+>.*?</[^>]+>""", RegexOption.DOT_MATCHES_ALL), " ")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+                .take(180)
+            val assistantSummary = turn.parts.asReversed().firstNotNullOfOrNull { part ->
+                when (part) {
+                    is ChatPart.ToolCall -> if (isTaskCompleteTool(part)) {
+                        extractTaskCompleteSummary(part).ifBlank { part.output }.trim()
+                    } else null
+                    is ChatPart.Markdown -> part.content.trim().takeIf { it.isNotBlank() }
+                    else -> null
+                }
+            }?.replace(Regex("""\s+"""), " ")?.take(260).orEmpty()
+            if (userSummary.isBlank() && assistantSummary.isBlank()) null
+            else buildString {
+                if (userSummary.isNotBlank()) append("- 用户：").append(userSummary)
+                if (assistantSummary.isNotBlank()) {
+                    if (isNotEmpty()) append("\n")
+                    append("  助手结果：").append(assistantSummary)
+                }
+            }
+        }
+        val cleanPending = pendingUserMessage.trim()
+        return buildString {
+            append("原会话「").append(cleanTitle).append("」")
+            if (cleanId.isNotBlank()) append("（session_id: `").append(cleanId).append("`）")
+            append("因宿主机 AHP 投影层卡在已结束的轮次上，已在本宿主机新建此接力会话。")
+            if (cleanDir.isNotBlank()) {
+                append("\n工作目录：`").append(cleanDir).append("`")
+            }
+            if (cleanId.isNotBlank()) {
+                append("\n\n请先通过 `session_store_sql` 直接按 `session_id = '").append(cleanId)
+                    .append("'` 查询原会话最近几轮对话（注意：原会话可能早于 7 天前创建，勿按 created_at 过滤成近 7 天），或读取本机 `~/.copilot/session-state/")
+                    .append(cleanId).append("/events.jsonl` 末尾记录，恢复原会话上下文。")
+            }
+            if (recapLines.isNotEmpty()) {
+                append("\n\n原会话最近几轮摘要：\n")
+                append(recapLines.joinToString("\n"))
+            }
+            if (cleanPending.isNotBlank()) {
+                append("\n\n恢复上下文后，请直接继续处理我刚才要发的消息：\n")
+                append(cleanPending)
+            } else {
+                append("\n\n恢复上下文后，请简短确认当前进度并等待我下一步指示。")
+            }
+        }
+    }
+
     fun isTaskCompleteTool(part: ChatPart.ToolCall): Boolean =
         part.toolName == "task_complete" ||
             part.displayName.equals("Task complete", ignoreCase = true) ||

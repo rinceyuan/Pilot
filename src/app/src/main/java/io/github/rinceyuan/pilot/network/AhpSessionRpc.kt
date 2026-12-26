@@ -196,7 +196,14 @@ fun AhpSessionClient.sendUserMessage(
             }
         }
     }
-    val shouldPending = snapshotState.activeTurnId != null
+    val runningTurnId = snapshotState.activeTurnId
+    // A quiet "running" turn may have ended on the host without the phone noticing; let the host decide.
+    // Automatic resends never probe: a refused probe resends, and that resend probing again looped (device log:
+    // a refusal every second).
+    val probeRunningTurn = !autoRetry && runningTurnId != null && (
+        lastTurnActionId != runningTurnId || System.currentTimeMillis() - lastTurnActionAtMs > STALE_RUNNING_PROBE_MS
+        )
+    val shouldPending = runningTurnId != null && !probeRunningTurn
     val pendingKind = if (sendAsSteering) "steering" else "queued"
     val attachmentJsonArray = if (attachments.isNotEmpty()) {
         buildJsonArray {
@@ -262,7 +269,9 @@ fun AhpSessionClient.sendUserMessage(
         _state.update { state ->
             state.copy(
                 errorMessage = null,
-                turns = state.turns + ChatTurn(
+                // A probe stops showing the quiet turn as running: a refusal marks it running again, and so does
+                // any action it still sends.
+                turns = (if (probeRunningTurn) state.turns.map { if (it.isActive && it.state == null) it.copy(isActive = false) else it } else state.turns) + ChatTurn(
                     id = msgId,
                     startedAt = nowIso,
                     userText = trimmed,
@@ -320,8 +329,15 @@ fun AhpSessionClient.sendUserMessage(
             } else {
                 s.pendingMessages
             }
+            val rolledBackTurns = if (shouldPending) {
+                s.turns
+            } else {
+                val withoutThis = s.turns.filterNot { it.id == msgId }
+                // The probe never left the socket, so restore the quiet turn's local running flag we cleared above.
+                if (probeRunningTurn && runningTurnId != null) markTurnRunning(withoutThis, runningTurnId) else withoutThis
+            }
             s.copy(
-                turns = if (shouldPending) s.turns else s.turns.filterNot { it.id == msgId },
+                turns = rolledBackTurns,
                 pendingMessages = rolledBackPending,
                 phase = ConnectionPhase.ERROR,
                 errorMessage = "实时连接已中断，消息未发出，请点击右上角重连"
@@ -337,7 +353,8 @@ fun AhpSessionClient.sendUserMessage(
             attachments = attachments,
             sentAtMs = System.currentTimeMillis(),
             isRetry = autoRetry,
-            sentModel = sentModel
+            sentModel = sentModel,
+            asSteering = if (probeRunningTurn) sendAsSteering else null
         )
         // Keep only the latest few: each entry may hold image payloads.
         while (retryableSends.size > 3) {
@@ -1023,8 +1040,18 @@ fun AhpSessionClient.cancelPendingMessage(id: String, kind: String = "queued"): 
  * Cancels / aborts the currently active streaming turn on the host.
  */
 fun AhpSessionClient.cancelActiveTurn(): Boolean {
+    val state = _state.value
+    val activeId = state.activeTurnId ?: return false
+    // Ending a turn whose work already finished (the host failed to end it) is shown as the completion it was.
+    if (state.turns.firstOrNull { it.id == activeId }?.let(AhpParser::endsWithCompletedTaskComplete) == true) {
+        silentlyEndedTurnIds += activeId
+    }
+    return cancelTurn(activeId)
+}
+
+/** Dispatches `chat/turnCancelled` for [activeId] in the current chat. */
+fun AhpSessionClient.cancelTurn(activeId: String): Boolean {
     val chatUri = currentChatUri ?: return false
-    val activeId = _state.value.activeTurnId ?: return false
     val seq = nextTrackedClientSeq()
     val params = buildJsonObject {
         put("channel", chatUri)
@@ -1035,7 +1062,8 @@ fun AhpSessionClient.cancelActiveTurn(): Boolean {
         }
     }
     val sent = rpcNotify("dispatchAction", params)
-    if (!sent) dispatchedSeqs.remove(seq)
+    if (!sent) dispatchedSeqs.remove(seq) else cancelAttemptedTurnIds += activeId
+    onDiagEvent?.invoke("AhpPerf", "cancelTurn dispatched turn=$activeId sent=$sent")
     return sent
 }
 
@@ -1263,9 +1291,10 @@ fun AhpSessionClient.updateSessionConfig(key: String, value: String): Boolean {
             putJsonObject("config") { put(key, value) }
         }
     }
-    // Recorded before sending: a fast rejection must find it.
-    val before = _state.value
+    // Recorded and applied optimistically before sending so a fast rejection on the WS thread
+    // cannot run undoRejectedConfig before the optimistic value is written and then get overwritten.
     synchronized(configRollbacks) {
+        val before = _state.value
         configRollbacks[seq] = AhpSessionClient.ConfigRollback(
             key = key,
             value = value,
@@ -1273,18 +1302,19 @@ fun AhpSessionClient.updateSessionConfig(key: String, value: String): Boolean {
             previousEffective = before.effectiveApprovalMode
         )
         while (configRollbacks.size > 8) configRollbacks.remove(configRollbacks.keys.first())
+        _state.update { s ->
+            when (key) {
+                "mode" -> s.copy(sessionMode = value)
+                "approvalMode" -> s.copy(approvalMode = value, effectiveApprovalMode = value)
+                else -> s
+            }
+        }
     }
     if (!rpcNotify("dispatchAction", params)) {
         dispatchedSeqs.remove(seq)
-        synchronized(configRollbacks) { configRollbacks.remove(seq) }
+        val removed = synchronized(configRollbacks) { configRollbacks.remove(seq) }
+        if (removed != null) undoRejectedConfig(removed, recordRejection = false)
         return false
-    }
-    _state.update { s ->
-        when (key) {
-            "mode" -> s.copy(sessionMode = value)
-            "approvalMode" -> s.copy(approvalMode = value, effectiveApprovalMode = value)
-            else -> s
-        }
     }
     return true
 }

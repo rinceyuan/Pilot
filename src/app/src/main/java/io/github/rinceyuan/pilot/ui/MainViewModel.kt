@@ -95,6 +95,8 @@ data class MainUiState(
     val parkedConnectionMinutes: Int = TokenStore.DEFAULT_PARKED_CONNECTION_MINUTES,
     /** A message sent while Copilot is running steers the turn instead of queueing (toggle per message in chat). */
     val steerByDefault: Boolean = true,
+    /** Remembered mode selection for the "New remote session" dialog (`interactive`, `plan`, `autopilot`). */
+    val lastCreateSessionMode: String = "interactive",
     val completions: List<ChatCompletionItem> = emptyList(),
     val directoryEntries: List<RemoteResourceEntry> = emptyList(),
     val directoryError: String? = null,
@@ -108,6 +110,8 @@ data class MainUiState(
     val isLoadingBranches: Boolean = false,
     /** Non-null while a project add/clone/remove is running (label for the progress text). */
     val projectOperation: String? = null,
+    /** Non-null while a user-initiated host restart & original-session recovery is in progress. */
+    val hostRestartStatus: String? = null,
     val toastMessage: String? = null
 ) {
     fun recentDirectoriesForHost(envId: String?): List<String> {
@@ -233,6 +237,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var chatFirstDeltaLogged: Boolean = false
     private var attachJob: Job? = null
     private var autoReconnectJob: Job? = null
+    private var hostRestartJob: Job? = null
     private var probeJob: Job? = null
     private var isOpeningSession = false
     private var lastMarkedReadKey: String? = null
@@ -510,12 +515,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ahpClient.onTurnAlreadyActive = { send ->
             viewModelScope.launch { resendIntoRunningTurn(send) }
         }
+        ahpClient.onFinishedTurnStillActive = { send ->
+            viewModelScope.launch { resendAfterEndingFinishedTurn(send) }
+        }
+        ahpClient.onHostTurnUnrecoverable = { send, _ ->
+            if (send != null) {
+                restoreUnsentDraft(send, "宿主机卡死在上一轮且无法取消，消息已放回输入框，请点「重启宿主机」或「新会话接力」")
+            } else {
+                _uiState.update { it.copy(toastMessage = "宿主机卡死在上一轮且无法取消，请点「重启宿主机」或「新会话接力」") }
+            }
+        }
         _uiState.update {
             it.copy(
                 quickPhrases = tokenStore.getQuickPhrases(),
                 parkedConnectionLimit = tokenStore.getParkedConnectionLimit(),
                 parkedConnectionMinutes = tokenStore.getParkedConnectionMinutes(),
                 steerByDefault = tokenStore.isSteerByDefault(),
+                lastCreateSessionMode = tokenStore.getLastCreateSessionMode(),
                 localPinnedSessionIds = tokenStore.getLocalPinnedSessionIds(),
                 recentDirectoriesByHost = tokenStore.getRecentDirectories(),
                 batteryPromptDismissed = tokenStore.isBatteryPromptDismissed(),
@@ -682,12 +698,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Copilot CLI drops the chat's queued messages when a turn is cancelled; give them back to the user.
+        // Copilot CLI drops the chat's pending (queued or steering) messages when a turn is cancelled; give them
+        // back to the user. A steering message the turn consumed was removed while it still ran, so it is not here.
         viewModelScope.launch {
             var prevSessionUri: String? = null
             var prevQueued: List<PendingChatMessage> = emptyList()
             ahpClient.state.collect { live ->
-                val queued = live.pendingMessages.filter { it.kind == "queued" }
+                val queued = live.pendingMessages
                 if (live.sessionUri == prevSessionUri && prevQueued.isNotEmpty()) {
                     val removed = prevQueued.filter { p -> queued.none { it.id == p.id } && p.id !in userCancelledPendingIds }
                     if (removed.isNotEmpty() && live.activeTurnId == null && live.turns.lastOrNull()?.state == "cancelled") {
@@ -922,8 +939,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun maybeScheduleAutoReconnect(session: SessionSummary, errorMessage: String?) {
-        // While the device has no active network, hold retry budget until ConnectivityManager reports onAvailable
-        if (_uiState.value.isNetworkOffline) return
+        // While the device has no active network or an orchestrated host restart is polling for recovery,
+        // hold retry budget so background reconnect does not race with the restart flow.
+        if (_uiState.value.isNetworkOffline || hostRestartJob?.isActive == true) return
         val err = errorMessage.orEmpty()
         val isNonRetryable = err.contains("HTTP 401") ||
             err.contains("HTTP 403") ||
@@ -1783,9 +1801,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update { it.copy(toastMessage = "云端记录加载失败: ${histErr.message}") }
                     }
                 } else {
-                    _uiState.update {
-                        it.copy(toastMessage = "宿主机上已找不到这个会话（可能已在电脑上删除或数据丢失）。可在会话卡片菜单里选「从列表移除」。")
-                    }
+                    val msg = "宿主机上已找不到这个会话（可能已在电脑上删除或数据丢失）。可在会话卡片菜单里选「从列表移除」。"
+                    ahpClient.failSessionTransition(msg)
+                    _uiState.update { it.copy(toastMessage = msg) }
                 }
             } catch (e: Exception) {
                 Log.w(
@@ -1833,6 +1851,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         contextTier: String? = null,
         extras: io.github.rinceyuan.pilot.data.CreateSessionExtras = io.github.rinceyuan.pilot.data.CreateSessionExtras()
     ) {
+        mode?.takeIf { it.isNotBlank() }?.let { chosen ->
+            tokenStore.setLastCreateSessionMode(chosen)
+            val saved = tokenStore.getLastCreateSessionMode()
+            if (_uiState.value.lastCreateSessionMode != saved) {
+                _uiState.update { it.copy(lastCreateSessionMode = saved) }
+            }
+        }
+        createNewRemoteSessionInternal(
+            targetEnvId = targetEnvId,
+            workingDirectory = workingDirectory,
+            mode = mode,
+            modelId = modelId,
+            reasoningEffort = reasoningEffort,
+            contextTier = contextTier,
+            extras = extras
+        )
+    }
+
+    private fun createNewRemoteSessionInternal(
+        targetEnvId: String? = null,
+        workingDirectory: String? = null,
+        mode: String? = "interactive",
+        modelId: String? = null,
+        reasoningEffort: String? = null,
+        contextTier: String? = null,
+        extras: io.github.rinceyuan.pilot.data.CreateSessionExtras = io.github.rinceyuan.pilot.data.CreateSessionExtras(),
+        initialTitle: String? = null,
+        initialPrompt: String? = null,
+        initialAttachments: List<PendingImageAttachment> = emptyList(),
+        clearSourceDraftKey: String? = null
+    ) {
         val token = tokenStore.token ?: return
         val hosts = _uiState.value.onlineHosts
         val host = if (targetEnvId == null) hosts.firstOrNull() else hosts.firstOrNull { it.id == targetEnvId }
@@ -1842,6 +1891,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val displayTitle = initialTitle?.trim()?.takeIf { it.isNotEmpty() } ?: "新远程会话"
         autoReconnectJob?.cancel()
         probeJob?.cancel()
         ahpSuspendedForScreenOff = false
@@ -1849,7 +1899,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingNewSessionModel = null
         clearTransientChatUi()
         _uiState.update { it.copy(screen = AppScreen.CHAT, activeSessionSummary = null) }
-        ahpClient.prepareSessionTransition(null, "新远程会话")
+        ahpClient.prepareSessionTransition(null, displayTitle)
         attachJob?.cancel()
         creatingRemoteSession = true
         attachJob = viewModelScope.launch {
@@ -1872,6 +1922,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     reasoningEffort = reasoningEffort,
                     contextTier = contextTier,
                     extras = extras,
+                    initialTitle = displayTitle,
                     onWorkspaceGrantRequired = ::askWorkspaceGrant
                 )
                 val cleanDir = TokenStore.normalizeDirectoryForStorage(workingDirectory)
@@ -1879,18 +1930,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     tokenStore.recordRecentDirectory(targetHost.id, cleanDir)
                 } else null
                 val newId = uri.removePrefix("ahp-session:/")
+                if (!initialTitle.isNullOrBlank()) {
+                    liveTitleCache[newId] = displayTitle
+                    runCatching { ahpClient.renameSession(displayTitle) }
+                }
                 _uiState.update {
                     it.copy(
                         activeSessionSummary = SessionSummary(
                             id = newId,
-                            name = "新远程会话",
+                            name = displayTitle,
                             state = "in_progress",
                             environmentId = targetHost.id,
                             ahpResourceUri = uri,
                             workingDirectory = cleanDir
                         ),
+                        pendingImages = initialAttachments,
+                        draftMessages = if (!clearSourceDraftKey.isNullOrBlank()) it.draftMessages - clearSourceDraftKey else it.draftMessages,
                         recentDirectoriesByHost = updatedRecentDirs ?: it.recentDirectoriesByHost
                     )
+                }
+                if (!initialPrompt.isNullOrBlank()) {
+                    val sent = sendReply(initialPrompt, sendAsSteering = false)
+                    if (!sent) {
+                        _uiState.update { st -> st.copy(draftMessages = st.draftMessages + (newId to initialPrompt)) }
+                    } else {
+                        _uiState.update { st -> st.copy(toastMessage = "已在同一宿主机创建接力会话并发送上下文恢复提示") }
+                        // Guard against initial handoff turn failing on the host (e.g. model unavailable): if the
+                        // session ends up with only error turn(s) and no completed context turn, put the handoff
+                        // prompt back in the composer so the user never sends a bare follow-up into a blank session.
+                        viewModelScope.launch {
+                            delay(6_000L)
+                            val cur = liveState.value
+                            if (cur.sessionUri != uri) return@launch
+                            val hasHealthyTurn = cur.turns.any { it.isActive || (it.state != null && it.state != "error") }
+                            val hasErrorTurn = cur.turns.any { it.state == "error" }
+                            if (!hasHealthyTurn && hasErrorTurn) {
+                                _uiState.update { st ->
+                                    val updatedDrafts = if (st.draftFor(newId).isBlank()) {
+                                        st.draftMessages + (newId to initialPrompt)
+                                    } else st.draftMessages
+                                    st.copy(
+                                        draftMessages = updatedDrafts,
+                                        toastMessage = "首条接力上下文发送失败，已放回输入框，请切换可用模型后直接重发"
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 refreshDashboard()
             } catch (e: CancellationException) {
@@ -1900,7 +1986,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val newId = e.sessionUri.removePrefix("ahp-session:/")
                 val newSession = SessionSummary(
                     id = newId,
-                    name = "新远程会话",
+                    name = displayTitle,
                     state = "in_progress",
                     environmentId = host.id,
                     ahpResourceUri = e.sessionUri,
@@ -1909,8 +1995,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // The model picked in the create dialog is normally applied after the first attach.
                 pendingNewSessionModel = PendingNewSessionModel(e.sessionUri, modelId, reasoningEffort, contextTier)
                 _uiState.update {
+                    val updatedDrafts = if (!initialPrompt.isNullOrBlank()) it.draftMessages + (newId to initialPrompt) else it.draftMessages
                     it.copy(
                         activeSessionSummary = newSession,
+                        draftMessages = updatedDrafts,
+                        pendingImages = initialAttachments,
                         toastMessage = "会话已在宿主机创建，但连接失败（${e.message}），正在重试连接"
                     )
                 }
@@ -1965,10 +2054,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelActiveTurn() {
+        val live = liveState.value
+        val turnId = live.activeTurnId
+        val chatUri = live.chatUri
         val sent = runCatching { ahpClient.cancelActiveTurn() }.getOrDefault(false)
         _uiState.update {
             // Copilot CLI only stops the turn once the running tool call returns (a long build can take minutes).
             it.copy(toastMessage = if (sent) "已发送中断指令，宿主机会在当前命令结束后停止" else "当前没有正在执行的轮次")
+        }
+        if (!sent || turnId == null || chatUri == null) return
+        val targetTurn = live.turns.firstOrNull { it.id == turnId }
+        val looksLikeHostZombie = ahpClient.wasTurnConfirmedActiveByHost(turnId) ||
+            live.stuckTurnId == turnId ||
+            (targetTurn != null && (AhpParser.endsWithCompletedTaskComplete(targetTurn) || AhpParser.isEmptyLongAfterStart(targetTurn)))
+        viewModelScope.launch {
+            delay(UNANSWERED_CANCEL_MS)
+            if (liveState.value.phase != ConnectionPhase.CONNECTED) return@launch
+            val treatAsUnrecoverable = looksLikeHostZombie || ahpClient.wasTurnConfirmedActiveByHost(turnId)
+            val held = if (treatAsUnrecoverable) {
+                ahpClient.markTurnUnrecoverableStuck(chatUri, turnId)
+            } else {
+                ahpClient.settleUnansweredCancel(chatUri, turnId)
+            } ?: return@launch
+            diagnosticsLog.record(
+                "ChatPerf",
+                "stop got no answer for turn=$turnId treatAsUnrecoverable=$treatAsUnrecoverable heldSteering=${held.size}"
+            )
+            // Steering sent while the host projector is wedged or idle is never read by the model.
+            held.forEach { msg ->
+                userCancelledPendingIds += msg.id
+                runCatching { ahpClient.cancelPendingMessage(msg.id, kind = "steering") }
+            }
+            val key = _uiState.value.activeSessionSummary?.id ?: liveState.value.sessionUri?.removePrefix("ahp-session:/")
+            _uiState.update { st ->
+                val restored = held.joinToString("\n") { it.text }.trim()
+                val updatedDrafts = if (restored.isNotEmpty() && !key.isNullOrBlank()) {
+                    val existing = st.draftFor(key)
+                    st.draftMessages + (key to if (existing.isBlank()) restored else "$existing\n$restored")
+                } else st.draftMessages
+                val toast = if (treatAsUnrecoverable) {
+                    if (restored.isNotEmpty()) {
+                        "宿主机无法结束该僵尸轮次，未读消息已放回输入框，请点「重启宿主机」或「新会话接力」"
+                    } else {
+                        "宿主机无法结束该僵尸轮次，请点「重启宿主机」原地恢复原会话，或「新会话接力」"
+                    }
+                } else if (restored.isEmpty() || key.isNullOrBlank()) {
+                    "宿主机上这一轮其实已经结束，已更新状态"
+                } else {
+                    "宿主机上这一轮其实已经结束，未被读取的插队消息已放回输入框（如有图片需重新添加）"
+                }
+                st.copy(draftMessages = updatedDrafts, toastMessage = toast)
+            }
         }
     }
 
@@ -1979,7 +2115,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val now = liveState.value
             if (now.sessionUri != sessionUri) return@launch
             val dropped = removed.filter { r ->
-                now.turns.none { it.userText.trim() == r.text.trim() } && now.pendingMessages.none { it.id == r.id }
+                now.turns.none { io.github.rinceyuan.pilot.ui.chat.splitSystemNotices(it.userText).text.trim() == r.text.trim() } &&
+                    now.pendingMessages.none { it.id == r.id }
             }
             if (dropped.isEmpty()) return@launch
             val key = _uiState.value.activeSessionSummary?.id
@@ -1992,7 +2129,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val merged = if (existing.isBlank()) restored else "$existing\n$restored"
                 st.copy(
                     draftMessages = st.draftMessages + (key to merged),
-                    toastMessage = "中断后宿主机丢弃了 ${dropped.size} 条排队消息，已放回输入框"
+                    toastMessage = "中断后宿主机丢弃了 ${dropped.size} 条待发送消息，已放回输入框"
                 )
             }
         }
@@ -2001,7 +2138,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** Resends a failed turn's prompt after switching to [modelId] (used when a providers.json model is unavailable). */
     fun retryTurnWithModel(turnId: String, modelId: String) {
         val turn = liveState.value.turns.firstOrNull { it.id == turnId }
-        val text = turn?.userText?.takeIf { it.isNotBlank() }
+        val text = turn?.userText?.let { io.github.rinceyuan.pilot.ui.chat.splitSystemNotices(it).text }?.takeIf { it.isNotBlank() }
         if (text == null) {
             _uiState.update { it.copy(toastMessage = "找不到这一轮的原始消息，请手动重发") }
             return
@@ -2084,15 +2221,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ahpClient.evictSessionSnapshot(activeSummary?.ahpResourceUri ?: liveState.value.sessionUri)
                 if (!targetId.isNullOrBlank()) {
                     tokenStore.markSessionDisposed(targetId, targetUpdatedAt)
+                    dropSessionAttention(targetId)
+                    // Drop the disposed session from host-discovery cache so refreshDashboard() during the
+                    // discovery cooldown never resurrects it and triggers a failed resumeSession on tap.
+                    discoveredHostSessions.replaceAll { _, list -> list.filterNot { it.id == targetId } }
                 }
                 _uiState.update { st ->
                     val (normalized, _) = applyDisposedSessionState(
                         st.sessions,
                         tokenStore.getDisposedSessions()
                     )
+                    val withoutHostOnlyDisposed = if (!targetId.isNullOrBlank()) {
+                        normalized.filterNot { it.id == targetId && it.taskId.isNullOrBlank() }
+                    } else normalized
+                    tokenStore.saveDashboardSnapshot(st.environments, withoutHostOnlyDisposed, st.pinnedTaskIds)
                     st.copy(
                         screen = AppScreen.SESSIONS,
-                        sessions = normalized,
+                        sessions = withoutHostOnlyDisposed,
                         activeSessionSummary = null,
                         toastMessage = "已关闭并销毁该远程会话"
                     )
@@ -2119,17 +2264,208 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    /**
+     * Smooth one-tap recovery for a session whose host AHP projector is wedged on an unrecoverable zombie turn:
+     * opens a fresh session on the **exact same host** (e.g. Mac stays on Mac, Windows stays on Windows) with the
+     * same working directory, mode, and model, renames it `<title> (续)`, and sends a context-restoration prompt
+     * carrying any unsent composer draft.
+     */
+    fun handoffStuckSessionToNewSession() {
+        val st = _uiState.value
+        val live = liveState.value
+        val hostId = st.activeSessionSummary?.environmentId?.takeIf { it.isNotBlank() }
+            ?: ahpClient.activeEnvironmentId
+        if (hostId == null) {
+            _uiState.update { it.copy(toastMessage = "当前宿主机不可用，请从会话列表选择对应宿主机新建会话") }
+            return
+        }
+        val sourceSessionId = live.sessionUri?.removePrefix("ahp-session:/")?.takeIf { it.isNotBlank() }
+            ?: st.activeSessionSummary?.id.orEmpty()
+        val sourceTitle = st.activeSessionSummary?.name?.takeIf { it.isNotBlank() }
+            ?: live.sessionTitle
+        val cwd = live.workingDirectory.takeIf { it.isNotBlank() }
+            ?: st.activeSessionSummary?.workingDirectory
+        val mode = live.sessionMode.takeIf { it.isNotBlank() } ?: "interactive"
+        val draftText = if (sourceSessionId.isNotBlank()) st.draftFor(sourceSessionId).trim() else ""
+        val handoffTitle = AhpParser.buildHandoffSessionTitle(sourceTitle)
+        val handoffPrompt = AhpParser.buildSessionHandoffPrompt(
+            sourceSessionId = sourceSessionId,
+            sourceTitle = sourceTitle,
+            workingDirectory = cwd.orEmpty(),
+            recentTurns = live.turns,
+            pendingUserMessage = draftText
+        )
+        val (safeModelId, safeEffort, safeTier) = AhpParser.resolveHandoffModelSelection(
+            selectedModelId = live.selectedModelId,
+            selectedReasoningEffort = live.selectedReasoningEffort,
+            selectedContextTier = live.selectedContextTier,
+            availableModels = live.availableModels
+        )
+        diagnosticsLog.record(
+            "ChatPerf",
+            "handoff stuck session=$sourceSessionId host=$hostId cwd=${cwd.orEmpty()} model=${live.selectedModelId}->${safeModelId ?: "auto"} draftLen=${draftText.length}"
+        )
+        createNewRemoteSessionInternal(
+            targetEnvId = hostId,
+            workingDirectory = cwd,
+            mode = mode,
+            modelId = safeModelId,
+            reasoningEffort = safeEffort,
+            contextTier = safeTier,
+            initialTitle = handoffTitle,
+            initialPrompt = handoffPrompt,
+            initialAttachments = st.pendingImages,
+            clearSourceDraftKey = sourceSessionId.takeIf { it.isNotBlank() }
+        )
+    }
+
+    /**
+     * Restarts the active session's AHP host process via a detached shell command (`createTerminal`) and
+     * automatically re-attaches the **original** session once the host comes back online, clearing any
+     * in-memory zombie turn without creating a new cloned session.
+     */
+    fun restartCurrentHostToRecoverSession() {
+        if (hostRestartJob?.isActive == true) {
+            toast("宿主机正在重启中，请稍候…")
+            return
+        }
+        val st = _uiState.value
+        val live = liveState.value
+        val session = st.activeSessionSummary
+        val hostId = session?.environmentId?.takeIf { it.isNotBlank() }
+            ?: ahpClient.activeEnvironmentId
+        val token = tokenStore.token
+        if (session == null || hostId == null || token.isNullOrBlank()) {
+            toast("当前会话或宿主机不可用，无法执行重启")
+            return
+        }
+        val hostInfo = st.environments.firstOrNull { it.id == hostId }
+        val hostName = hostInfo?.shortHostName ?: hostId.take(8)
+        val sessionId = live.sessionUri?.removePrefix("ahp-session:/")?.takeIf { it.isNotBlank() }
+            ?: session.id
+        val cwd = live.workingDirectory.takeIf { it.isNotBlank() } ?: session.workingDirectory
+
+        autoReconnectJob?.cancel()
+        diagnosticsLog.record("ChatPerf", "hostRestart start host=$hostId ($hostName) session=$sessionId")
+        _uiState.update { it.copy(hostRestartStatus = "正在通知宿主机「$hostName」重启…") }
+
+        hostRestartJob = viewModelScope.launch {
+            try {
+                val dispatchResult = ahpClient.triggerHostRestartViaTerminal(
+                    targetSessionId = sessionId,
+                    workingDirectory = cwd,
+                    platformHint = hostInfo?.platform
+                )
+                if (dispatchResult.isFailure) {
+                    val errMsg = dispatchResult.exceptionOrNull()?.message ?: "触发重启失败"
+                    diagnosticsLog.record("ChatPerf", "hostRestart dispatch failed: $errMsg")
+                    _uiState.update { it.copy(hostRestartStatus = null, toastMessage = "宿主机重启失败：$errMsg") }
+                    return@launch
+                }
+
+                _uiState.update { it.copy(hostRestartStatus = "宿主机「$hostName」正在重启，等待原会话恢复…") }
+
+                // Give the old host process a window to drop its WebSocket and release .attached-host.lock
+                // so we never accidentally re-attach to the dying process.
+                val dropDeadline = System.currentTimeMillis() + 6_000L
+                while (System.currentTimeMillis() < dropDeadline && liveState.value.phase == ConnectionPhase.CONNECTED) {
+                    delay(300L)
+                }
+                ahpClient.prepareForHostRestart(live.sessionUri ?: "ahp-session:/$sessionId")
+                delay(3_000L)
+
+                var recovered = false
+                for (attempt in 1..14) {
+                    if (_uiState.value.screen != AppScreen.CHAT || _uiState.value.activeSessionSummary?.id != session.id) {
+                        return@launch
+                    }
+                    _uiState.update {
+                        it.copy(hostRestartStatus = "等待宿主机「$hostName」重新上线（第 $attempt 次检测）…")
+                    }
+                    val freshEnvs = runCatchingActive { api.listEnvironments(token) }.getOrNull()
+                    if (freshEnvs != null) {
+                        _uiState.update { it.copy(environments = freshEnvs) }
+                    }
+                    val candidateEnvs = freshEnvs ?: _uiState.value.environments
+                    val targetEnv = candidateEnvs.firstOrNull { it.id == hostId }
+                        ?: candidateEnvs.firstOrNull {
+                            it.kind == "user-local" && it.status == "online" && it.shortHostName == hostName
+                        }
+                    if (targetEnv != null && targetEnv.status == "online") {
+                        _uiState.update { it.copy(hostRestartStatus = "宿主机已上线，正在恢复原会话…") }
+                        val heavy = isCurrentChatHeavy()
+                        if (heavy) ahpClient.clearLocalRunningTurns()
+                        openSession(
+                            session = session.copy(environmentId = targetEnv.id),
+                            forceReconnect = true,
+                            reloadFullHistory = !heavy
+                        )
+                        val joinResult = withTimeoutOrNull(14_000L) { attachJob?.join() }
+                        if (joinResult != null && liveState.value.phase == ConnectionPhase.CONNECTED) {
+                            recovered = true
+                            break
+                        }
+                        // Host may still be finishing startup or session catalog hydration; reset and retry.
+                        ahpClient.prepareForHostRestart("ahp-session:/$sessionId")
+                    }
+                    delay(2_500L)
+                }
+
+                if (recovered) {
+                    diagnosticsLog.record("ChatPerf", "hostRestart recovered original session=$sessionId")
+                    _uiState.update {
+                        it.copy(
+                            hostRestartStatus = null,
+                            toastMessage = "宿主机「$hostName」已重启，原会话已恢复"
+                        )
+                    }
+                    refreshDashboard(forceHostDiscovery = false)
+                } else {
+                    diagnosticsLog.record("ChatPerf", "hostRestart timed out waiting for host=$hostId")
+                    _uiState.update {
+                        it.copy(
+                            hostRestartStatus = null,
+                            toastMessage = "宿主机重启指令已发送，请稍后点右上角刷新重连原会话"
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                diagnosticsLog.record("ChatPerf", "hostRestart error: ${e.message}")
+                _uiState.update {
+                    it.copy(
+                        hostRestartStatus = null,
+                        toastMessage = "宿主机重启异常：${e.message ?: e.javaClass.simpleName}"
+                    )
+                }
+            } finally {
+                // Always clear the progress banner, including when the user switches to another session mid-restart.
+                _uiState.update { if (it.hostRestartStatus != null) it.copy(hostRestartStatus = null) else it }
+            }
+        }
+    }
+
     fun reconnectActiveSession() {
         ahpSuspendedForScreenOff = false
         autoReconnectAttempts = 0
         autoReconnectJob?.cancel()
+        if (hostRestartJob?.isActive == true) {
+            hostRestartJob?.cancel()
+            hostRestartJob = null
+            _uiState.update { if (it.hostRestartStatus != null) it.copy(hostRestartStatus = null) else it }
+        }
         val session = _uiState.value.activeSessionSummary ?: return
-        // In the live-only "history not synced" state a fast resume would keep the empty history;
-        // the reload button / header refresh must fetch the full chat snapshot instead.
+        // A manual refresh is how users repair a wrong local state (e.g. "Copilot 正在执行" after the reply
+        // ended); fast resume and incremental replay only add to the local transcript and never correct it.
+        // A normal chat reloads its full snapshot; a heavy one cannot, so its running flags are dropped and a
+        // turn that really runs comes back with its next action.
+        val heavy = isCurrentChatHeavy()
+        if (heavy) ahpClient.clearLocalRunningTurns()
         openSession(
             session,
             forceReconnect = true,
-            reloadFullHistory = liveState.value.isOversizedWithoutHistory
+            reloadFullHistory = liveState.value.isOversizedWithoutHistory || !heavy
         )
     }
 
@@ -2291,9 +2627,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         autoReconnectAttempts = 0
         clearTransientChatUi()
         CopilotIslandService.stop(getApplication())
+        hostRestartJob?.cancel()
+        hostRestartJob = null
         ahpClient.unsubscribeCurrent()
         ahpClient.cancelCloudHistoryDownload()
-        _uiState.update { it.copy(screen = AppScreen.SESSIONS) }
+        _uiState.update { it.copy(screen = AppScreen.SESSIONS, hostRestartStatus = null) }
         refreshDashboard()
     }
 
@@ -2363,6 +2701,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val attachments = _uiState.value.pendingImages
         val draftKey = _uiState.value.activeSessionSummary?.id
             ?: liveState.value.sessionUri?.removePrefix("ahp-session:/").orEmpty()
+        val unrecoverableTurn = liveState.value.unrecoverableStuckTurnId
+        if (!unrecoverableTurn.isNullOrBlank()) {
+            _uiState.update { st ->
+                val keptDraft = if (draftKey.isNotBlank() && text.isNotBlank()) st.draftMessages + (draftKey to text) else st.draftMessages
+                st.copy(
+                    draftMessages = keptDraft,
+                    toastMessage = "宿主机卡死在上一轮，请点「重启宿主机」原地恢复原会话，或点「新会话接力」继续"
+                )
+            }
+            return false
+        }
         // The host keeps a single steering message: a second one replaced the first before the model read it.
         // Queue it instead, so steering by default never loses what was already sent.
         val steeringOccupied = sendAsSteering && liveState.value.pendingMessages.any { it.kind == "steering" }
@@ -2389,6 +2738,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             viewModelScope.launch {
                 val ackErr = ahpClient.awaitUserMessageAck(sendResult.pendingAck, timeoutMs = 5_000L)
                 if (ackErr != null) {
+                    val isUnrecoverable = liveState.value.unrecoverableStuckTurnId != null &&
+                        ackErr.contains("宿主机卡死在上一轮")
                     _uiState.update { st ->
                         val updatedDrafts = if (draftKey.isNotBlank() && st.draftFor(draftKey).isBlank()) {
                             st.draftMessages + (draftKey to text)
@@ -2400,7 +2751,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         st.copy(
                             draftMessages = updatedDrafts,
                             pendingImages = if (sameSession && st.pendingImages.isEmpty()) attachments else st.pendingImages,
-                            toastMessage = ackErr
+                            toastMessage = if (isUnrecoverable) {
+                                "宿主机卡死在上一轮且无法取消，消息已放回输入框，请点「重启宿主机」或「新会话接力」"
+                            } else ackErr
                         )
                     }
                 }
@@ -2410,12 +2763,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(
                             toastMessage = if (steeringOccupied) {
-                                "上一条插队引导还没被读取，本条已加入队列（避免覆盖）"
+                                "上一条插队消息还没被读取，本条已加入队列（避免覆盖）"
                             } else "已加入队列，当前轮次完成后将自动发送"
                         )
                     }
                 SendMessageOutcome.STEERING ->
-                    _uiState.update { it.copy(toastMessage = "已发送插队引导，Copilot 将在下一工具节点读取") }
+                    _uiState.update { it.copy(toastMessage = "已插队发送，Copilot 将在下一工具节点读取") }
                 SendMessageOutcome.STARTED -> Unit
             }
             true
@@ -2468,7 +2821,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * (seen right after a host wakes). Resend once after a short wait without the exact providerId.
      */
     /** Puts an automatically resent message that did not go out back into its session's composer. */
-    private fun restoreUnsentDraft(send: io.github.rinceyuan.pilot.data.RetryableSend, message: String) {
+    private fun restoreUnsentDraft(send: io.github.rinceyuan.pilot.data.RetryableSend, rawMessage: String) {
+        // A host refusal already says the message went back to the composer.
+        val message = rawMessage.replace("，消息已放回输入框，消息已放回输入框", "，消息已放回输入框")
         val draftKey = send.sessionUri.removePrefix("ahp-session:/")
         _uiState.update { st ->
             val drafts = if (st.draftFor(draftKey).isBlank()) st.draftMessages + (draftKey to send.text) else st.draftMessages
@@ -2489,7 +2844,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             restoreUnsentDraft(send, "Copilot 仍在执行上一轮，消息未能自动重发，已放回输入框")
             return
         }
-        val steer = _uiState.value.steerByDefault && live.pendingMessages.none { it.kind == "steering" }
+        val steer = (send.asSteering ?: _uiState.value.steerByDefault) && live.pendingMessages.none { it.kind == "steering" }
         val failure = runCatchingActive {
             val result = ahpClient.sendUserMessage(
                 send.text,
@@ -2506,9 +2861,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             _uiState.update {
                 it.copy(
-                    toastMessage = if (steer) "Copilot 仍在执行上一轮，已改为插队引导发送" else "Copilot 仍在执行上一轮，消息已加入队列"
+                    toastMessage = if (steer) "Copilot 仍在执行上一轮，已改为插队发送" else "Copilot 仍在执行上一轮，消息已加入队列"
                 )
             }
+        }
+    }
+
+    /**
+     * The host still held a turn that had already ended with task_complete (CLI host bug) and the phone asked it to
+     * end that turn; once it has, send the message again as a new turn.
+     */
+    private suspend fun resendAfterEndingFinishedTurn(send: io.github.rinceyuan.pilot.data.RetryableSend) {
+        delay(FINISHED_TURN_RESEND_DELAY_MS)
+        val live = liveState.value
+        if (live.phase != ConnectionPhase.CONNECTED || live.sessionUri != send.sessionUri) {
+            restoreUnsentDraft(send, "上一轮在宿主机上没有正常结束，消息未能自动重发，已放回输入框")
+            return
+        }
+        // Clear any leftover local running flag from the finished zombie turn so autoRetry=true actually sends
+        // a fresh `chat/turnStarted` instead of silently downgrading to `steering` into the dead turn.
+        ahpClient.clearLocalRunningTurns()
+        val failure = runCatchingActive {
+            val result = ahpClient.sendUserMessage(
+                send.text,
+                sendAsSteering = send.asSteering ?: _uiState.value.steerByDefault,
+                attachments = send.attachments,
+                autoRetry = true,
+                modelOverride = send.sentModel
+            )
+            ahpClient.awaitUserMessageAck(result.pendingAck, timeoutMs = 5_000L)
+        }.getOrElse { it.message ?: "自动重发未成功" }
+        diagnosticsLog.record("ChatPerf", "resend after ending finished turn session=${send.sessionUri} delivered=${failure == null}")
+        if (liveState.value.unrecoverableStuckTurnId != null) {
+            // Already surfaced and draft restored by onHostTurnUnrecoverable; avoid a duplicate or misleading toast.
+            return
+        }
+        if (failure != null) {
+            restoreUnsentDraft(send, "$failure，消息已放回输入框，请稍后手动重发")
+        } else {
+            _uiState.update { it.copy(toastMessage = "宿主机没有结束已完成的上一轮，已帮它结束并重新发送") }
         }
     }
 
@@ -3671,6 +4062,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val HOST_DISCOVERY_COOLDOWN_MS = 180_000L
         private const val HOST_DISCOVERY_STAGGER_MS = 700L
         private const val MODEL_CATALOG_RETRY_DELAY_MS = 2_000L
+        /** A stop the host neither confirms nor refuses within this long means the turn was not running there. */
+        private const val UNANSWERED_CANCEL_MS = 6_000L
+        /** Time for the host to process the cancel of a turn it failed to end before the message is resent. */
+        private const val FINISHED_TURN_RESEND_DELAY_MS = 1_500L
         private const val STABLE_CONNECTION_MS = 30_000L
         private const val PREWARM_DISCOVERY_WAIT_MS = 12_000L
         // A local-only session never gets a cloud record (one created later reaches the list via listSessions).

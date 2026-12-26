@@ -209,6 +209,7 @@ fun SessionListScreen(
             onlineHosts = state.onlineHosts,
             initialHostId = state.selectedHostFilterId ?: state.onlineHosts.firstOrNull()?.id,
             initialDir = defaultDirectory,
+            initialMode = state.lastCreateSessionMode,
             remoteProjects = remoteProjects,
             availableModels = availableModels,
             recentDirectoriesForHost = state::recentDirectoriesForHost,
@@ -1410,6 +1411,7 @@ private fun CreateSessionDialog(
     onlineHosts: List<EnvironmentInfo>,
     initialHostId: String?,
     initialDir: String,
+    initialMode: String = "interactive",
     remoteProjects: List<RemoteProjectInfo>,
     availableModels: List<ModelOption>,
     recentDirectoriesForHost: (String?) -> List<String>,
@@ -1458,7 +1460,7 @@ private fun CreateSessionDialog(
         filterSelectableCreateModels(availableModels)
     }
     var dir by remember { mutableStateOf(normalizeRemotePath(initialDir)) }
-    var selectedMode by remember { mutableStateOf("interactive") }
+    var selectedMode by remember { mutableStateOf(initialMode) }
     var selectedModelId by remember(selectableModels) { mutableStateOf<String?>(null) }
     var selectedEffort by remember { mutableStateOf<String?>(null) }
     var selectedContextTier by remember { mutableStateOf<String?>(null) }
@@ -2035,6 +2037,7 @@ private fun ParkedConnectionSettingsDialog(
 ) {
     var selLimit by remember { mutableStateOf(limit) }
     var selMinutes by remember { mutableStateOf(minutes) }
+    val limitOptions = (listOf(0, 1, 2, 4, 8) + limit).distinct().sorted()
     val minuteOptions = (listOf(10, 30, 60, 120) + minutes).distinct().sorted()
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2050,7 +2053,7 @@ private fun ParkedConnectionSettingsDialog(
                 )
                 Text("暂存连接数", style = MaterialTheme.typography.labelLarge, color = GhColors.TextPrimary)
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    (0..io.github.rinceyuan.pilot.data.TokenStore.MAX_PARKED_CONNECTION_LIMIT).forEach { n ->
+                    limitOptions.forEach { n ->
                         FilterChip(
                             selected = selLimit == n,
                             onClick = { selLimit = n },
@@ -2278,11 +2281,11 @@ private fun AccountMenuBottomSheet(
                     AccountMenuRow(
                         icon = Icons.Default.SwapHoriz,
                         iconTint = GhColors.Primary,
-                        title = "执行中发送：" + if (state.steerByDefault) "插队引导优先" else "排队优先",
+                        title = "执行中发送：" + if (state.steerByDefault) "插队优先" else "排队优先",
                         subtitle = if (state.steerByDefault) {
                             "默认插队，Copilot 在下一工具节点读取；点此改为排队。聊天里可单条切换"
                         } else {
-                            "默认排队，当前轮次结束后发送；点此改为插队引导。聊天里可单条切换"
+                            "默认排队，当前轮次结束后发送；点此改为插队。聊天里可单条切换"
                         },
                         showChevron = false,
                         onClick = onToggleSteerByDefault

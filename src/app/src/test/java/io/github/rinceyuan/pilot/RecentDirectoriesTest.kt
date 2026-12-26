@@ -91,7 +91,11 @@ class RecentDirectoriesTest {
         assertEquals(0, store.getParkedConnectionLimit())
         assertEquals(60, store.getParkedConnectionMinutes())
 
-        store.setParkedConnectionConfig(limit = 9, minutes = 999)
+        store.setParkedConnectionConfig(limit = 8, minutes = 60)
+        assertEquals(8, store.getParkedConnectionLimit())
+        assertEquals(60, store.getParkedConnectionMinutes())
+
+        store.setParkedConnectionConfig(limit = 16, minutes = 999)
         val reloaded = TokenStore(prefs = prefs, cipher = null)
         assertEquals(TokenStore.MAX_PARKED_CONNECTION_LIMIT, reloaded.getParkedConnectionLimit())
         assertEquals(TokenStore.MAX_PARKED_CONNECTION_MINUTES, reloaded.getParkedConnectionMinutes())

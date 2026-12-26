@@ -7,6 +7,7 @@ import io.github.rinceyuan.pilot.data.SessionSummary
 import io.github.rinceyuan.pilot.data.TokenStore
 import io.github.rinceyuan.pilot.data.ToolCallStatus
 import io.github.rinceyuan.pilot.network.ActiveTasksSummary
+import io.github.rinceyuan.pilot.network.AhpHostRestart
 import io.github.rinceyuan.pilot.network.AhpParser
 import io.github.rinceyuan.pilot.network.mergeDeltaBypassTurns
 import io.github.rinceyuan.pilot.network.reduceAction
@@ -505,5 +506,253 @@ class ContextTierAndSessionFilterTest {
             completed
         )
         assertTrue(afterEnd.none { it.isActive })
+    }
+
+    private fun act(json: String) = Json.parseToJsonElement(json).jsonObject
+    private fun List<ChatTurn>.reduce(vararg actions: String) = actions.fold(this) { t, a -> AhpParser.reduceAction(t, act(a)) }
+
+    @Test
+    fun endedTurn_staysEndedWhenLateUpdatesArrive() {
+        val done = emptyList<ChatTurn>().reduce(
+            """{"type":"chat/turnStarted","turnId":"t1","message":{"text":"go"}}""",
+            """{"type":"chat/toolCallStart","turnId":"t1","toolCallId":"c1","toolName":"task_complete"}""",
+            """{"type":"chat/turnComplete","turnId":"t1"}""",
+            // Stragglers after the end action: they must not leave the chat "running" for good.
+            """{"type":"chat/toolCallComplete","turnId":"t1","toolCallId":"c1","success":true}""",
+            """{"type":"chat/responsePart","turnId":"t1","part":{"kind":"markdown","id":"m9","content":"late"}}""",
+            """{"type":"chat/delta","turnId":"t1","partId":"m9","content":" text"}"""
+        )
+        assertNull(done.lastOrNull { it.isActive })
+        assertEquals("t1", done.single().id)
+    }
+
+    @Test
+    fun updateForAnUnknownTurn_addsNoInvisibleRunningTurn() {
+        val turns = listOf(ChatTurn(id = "t1", userText = "go", state = "completed"))
+            .reduce("""{"type":"chat/toolCallComplete","turnId":"gone","toolCallId":"c7","success":true}""")
+        assertEquals(listOf("t1"), turns.map { it.id })
+        assertNull(turns.lastOrNull { it.isActive })
+    }
+
+    @Test
+    fun endOfATurnHeldUnderAnotherId_endsTheTurnRunningHere() {
+        val turns = listOf(ChatTurn(id = "local-id", userText = "go", isActive = true))
+            .reduce("""{"type":"chat/turnComplete","turnId":"host-id"}""")
+        assertNull(turns.lastOrNull { it.isActive })
+        // A turn that really still runs comes back with its next action.
+        val revived = turns.reduce("""{"type":"chat/delta","turnId":"local-id","content":"more"}""")
+        assertEquals("local-id", revived.lastOrNull { it.isActive }?.id)
+    }
+
+    @Test
+    fun handoffTitleAvoidsDuplicateSuffixAndHandlesPlaceholders() {
+        assertEquals("[M] MacOS Enviroment (续)", AhpParser.buildHandoffSessionTitle("[M] MacOS Enviroment"))
+        assertEquals("[M] MacOS Enviroment (续)", AhpParser.buildHandoffSessionTitle("[M] MacOS Enviroment (续)"))
+        assertEquals("会话接力", AhpParser.buildHandoffSessionTitle(""))
+        assertEquals("会话接力", AhpParser.buildHandoffSessionTitle("新远程会话"))
+    }
+
+    @Test
+    fun handoffPromptIncludesSessionIdCwdRecapAndPendingMessage() {
+        val turns = listOf(
+            ChatTurn(
+                id = "t-done",
+                userText = "5也可以做",
+                parts = listOf(
+                    ChatPart.ToolCall(
+                        id = "tc1",
+                        toolName = "task_complete",
+                        displayName = "Task complete",
+                        output = "第 5 项完成：MySQL 二进制日志已关闭",
+                        status = ToolCallStatus.COMPLETED
+                    )
+                )
+            )
+        )
+        val withDraft = AhpParser.buildSessionHandoffPrompt(
+            sourceSessionId = "ahp-session:/31d60365-f4d8-4ced-bfc0-1d1ff2b0c5bb",
+            sourceTitle = "[M] MacOS Enviroment",
+            workingDirectory = "/Users/work",
+            recentTurns = turns,
+            pendingUserMessage = "继续检查 Battery Monitor"
+        )
+        assertTrue(withDraft.contains("31d60365-f4d8-4ced-bfc0-1d1ff2b0c5bb"))
+        assertTrue(withDraft.contains("/Users/work"))
+        assertTrue(withDraft.contains("session_store_sql"))
+        assertTrue(withDraft.contains("events.jsonl"))
+        assertTrue(withDraft.contains("第 5 项完成：MySQL 二进制日志已关闭"))
+        assertTrue(withDraft.contains("继续检查 Battery Monitor"))
+
+        val withoutDraft = AhpParser.buildSessionHandoffPrompt(
+            sourceSessionId = "5e6ca488-7b1d-4926-9815-3325ebd536a2",
+            sourceTitle = "[P] NAS Security",
+            workingDirectory = "C:\\Users\\j-zhangyiyuan",
+            recentTurns = emptyList(),
+            pendingUserMessage = "   "
+        )
+        assertTrue(withoutDraft.contains("5e6ca488-7b1d-4926-9815-3325ebd536a2"))
+        assertTrue(withoutDraft.contains("等待我下一步指示"))
+    }
+
+    @Test
+    fun handoffModelSelectionFallsBackFromByokToSafeCloudModelOrAuto() {
+        val catalog = listOf(
+            ModelOption(id = "auto", name = "Auto"),
+            ModelOption(
+                id = "claude-opus-5.5",
+                name = "Claude Opus 5.5",
+                reasoningEfforts = listOf("medium", "high"),
+                contextTiers = listOf("default", "long_context")
+            ),
+            ModelOption(id = "M365/claude-opus-5.5", name = "M365 Claude Opus 5.5")
+        )
+        // BYOK model maps to matching bare cloud model when offered
+        val mapped = AhpParser.resolveHandoffModelSelection(
+            selectedModelId = "M365/claude-opus-5.5",
+            selectedReasoningEffort = "high",
+            selectedContextTier = "long_context",
+            availableModels = catalog
+        )
+        assertEquals(Triple("claude-opus-5.5", "high", "long_context"), mapped)
+
+        // BYOK model without a bare cloud match falls back to host default / auto (null)
+        val noBareMatch = AhpParser.resolveHandoffModelSelection(
+            selectedModelId = "M365/internal-only-model",
+            selectedReasoningEffort = "high",
+            selectedContextTier = "long_context",
+            availableModels = catalog
+        )
+        assertEquals(Triple(null, null, null), noBareMatch)
+
+        // BYOK model with empty catalog never passes the provider-qualified id into createSession
+        val emptyCatalog = AhpParser.resolveHandoffModelSelection(
+            selectedModelId = "M365/claude-opus-5.5",
+            selectedReasoningEffort = "high",
+            selectedContextTier = "long_context",
+            availableModels = emptyList()
+        )
+        assertEquals(Triple(null, null, null), emptyCatalog)
+    }
+
+    @Test
+    fun systemNoticeFailureCheckIgnoresKeywordsInCommandOrAgentName() {
+        val okShell = io.github.rinceyuan.pilot.ui.chat.describeSystemNotice(
+            """Shell command "Check error and fail logs" (shellId: 99) completed successfully with exit code 0."""
+        )
+        assertFalse(okShell.isFailure)
+        assertEquals("后台命令「Check error and fail logs」已完成", okShell.summary)
+
+        val failShell = io.github.rinceyuan.pilot.ui.chat.describeSystemNotice(
+            """Shell command "Build APK" (shellId: 100) exited with exit code 1."""
+        )
+        assertTrue(failShell.isFailure)
+        assertEquals("后台命令「Build APK」失败", failShell.summary)
+
+        val okAgent = io.github.rinceyuan.pilot.ui.chat.describeSystemNotice(
+            """Agent "fix-error-handler" (explore) finished."""
+        )
+        assertFalse(okAgent.isFailure)
+        assertEquals("子 agent「fix-error-handler」已完成", okAgent.summary)
+    }
+
+    @Test
+    fun hostRestartDetectsWindowsVsPosixAcrossHints() {
+        assertTrue(AhpHostRestart.isWindowsHost("win32", null))
+        assertTrue(AhpHostRestart.isWindowsHost(null, """\\?\C:\Users\alice\Downloads"""))
+        assertTrue(AhpHostRestart.isWindowsHost(null, null, terminalTitle = "C:\\Windows\\system32\\cmd.exe"))
+        assertFalse(AhpHostRestart.isWindowsHost("darwin", "/Users/work"))
+        assertFalse(AhpHostRestart.isWindowsHost("linux", "/root"))
+        assertFalse(AhpHostRestart.isWindowsHost(null, "/Users/work"))
+        assertEquals("""C:\Users\alice\Downloads""", AhpHostRestart.sanitizeWorkingDirectory("""\\?\C:\Users\alice\Downloads"""))
+    }
+
+    @Test
+    fun hostRestartWindowsCommandFitsCmdLimitAndDecompressesCleanly() {
+        val sid = "5e6ca488-7b1d-4926-9815-3325ebd536a2"
+        val cmd = AhpHostRestart.buildLauncherCommand(
+            isWindows = true,
+            targetSessionId = sid,
+            workingDirectory = """\\?\C:\Users\O'Brien\Downloads"""
+        )
+        // Must stay comfortably below cmd.exe's 8,191-character command-line limit and have zero $/%.
+        assertTrue("cmd length=${cmd.length} must fit cmd.exe limit", cmd.length < 5000)
+        assertTrue(cmd.startsWith("powershell -NoProfile -ExecutionPolicy Bypass -Command \""))
+        assertFalse(cmd.contains('$'))
+        assertFalse(cmd.contains('%'))
+        // Typed command must not contain literal markers that PTY echo could mistake for runtime output.
+        assertFalse(cmd.contains(AhpHostRestart.DISPATCHED_MARKER))
+        assertFalse(cmd.contains(AhpHostRestart.ERROR_MARKER_PREFIX))
+
+        val gzB64 = Regex("""FromBase64String\('([^']+)'\)""").find(cmd)!!.groupValues[1]
+        val decompressed = java.util.zip.GZIPInputStream(
+            java.io.ByteArrayInputStream(java.util.Base64.getDecoder().decode(gzB64))
+        ).use { it.readBytes().toString(Charsets.UTF_8) }
+        assertTrue(decompressed.contains(sid))
+        assertTrue(decompressed.contains("""C:\Users\O''Brien\Downloads"""))
+        assertTrue(decompressed.contains("wt.exe"))
+        assertTrue(decompressed.contains("Wait-Ready"))
+        assertTrue(decompressed.contains("acceptRemoteConnections"))
+        assertTrue(decompressed.contains("Read-Owner"))
+        assertTrue(decompressed.contains("plain-host"))
+        assertTrue(decompressed.contains("path-fallback"))
+        assertTrue(decompressed.contains("pilot-restart-host.log"))
+        assertTrue(decompressed.contains(AhpHostRestart.DISPATCHED_MARKER))
+        assertTrue(decompressed.contains("${AhpHostRestart.ERROR_MARKER_PREFIX}no_live_owner"))
+        assertTrue(decompressed.contains("${AhpHostRestart.ERROR_MARKER_PREFIX}unsupported_host_process"))
+        assertTrue(decompressed.contains("${AhpHostRestart.ERROR_MARKER_PREFIX}exe_not_found"))
+        assertTrue(decompressed.contains("${AhpHostRestart.ERROR_MARKER_PREFIX}remote_not_persisted"))
+        assertTrue(decompressed.contains("${AhpHostRestart.ERROR_MARKER_PREFIX}worker_start_failed"))
+    }
+
+    @Test
+    fun hostRestartPosixCommandDecodesAndValidatesSessionId() {
+        assertTrue(AhpHostRestart.isSafeSessionId("31d60365-f4d8-4ced-bfc0-1d1ff2b0c5bb"))
+        assertFalse(AhpHostRestart.isSafeSessionId("abc; rm -rf /"))
+        assertFalse(AhpHostRestart.isSafeSessionId("abc$(whoami)"))
+
+        val sid = "31d60365-f4d8-4ced-bfc0-1d1ff2b0c5bb"
+        val cmd = AhpHostRestart.buildLauncherCommand(
+            isWindows = false,
+            targetSessionId = sid,
+            workingDirectory = "/Users/work/my'dir"
+        )
+        assertTrue(cmd.startsWith("sh -c '"))
+        assertFalse(cmd.contains(AhpHostRestart.DISPATCHED_MARKER))
+        assertFalse(cmd.contains(AhpHostRestart.ERROR_MARKER_PREFIX))
+
+        val b64 = Regex("""printf "%s" "([^"]+)"""").find(cmd)!!.groupValues[1]
+        val script = String(java.util.Base64.getDecoder().decode(b64), Charsets.UTF_8)
+        assertTrue(script.contains("SID='$sid'"))
+        assertTrue(script.contains("""PREF_CWD='/Users/work/my'"'"'dir'"""))
+        assertTrue(script.contains("screen"))
+        assertTrue(script.contains("tmux"))
+        assertTrue(script.contains("pty.openpty()"))
+        assertTrue(script.contains("comm="))
+        assertTrue(script.contains("xcode-select -p"))
+        assertTrue(script.contains("is_copilot_cli_owner"))
+        assertTrue(script.contains("acceptRemoteConnections"))
+        assertTrue(script.contains("read_live_owner"))
+        assertTrue(script.contains("plain-host"))
+        assertTrue(script.contains("path-fallback"))
+        assertTrue(script.contains("${AhpHostRestart.ERROR_MARKER_PREFIX}unsupported_host_process"))
+        assertTrue(script.contains("${AhpHostRestart.ERROR_MARKER_PREFIX}exe_not_found"))
+        assertTrue(script.contains("${AhpHostRestart.ERROR_MARKER_PREFIX}remote_not_persisted"))
+        assertTrue(script.contains("${AhpHostRestart.ERROR_MARKER_PREFIX}worker_start_failed"))
+        assertTrue(script.contains("stop_candidate"))
+        assertTrue(script.contains(AhpHostRestart.DISPATCHED_MARKER))
+    }
+
+    @Test
+    fun hostRestartMarkerParserStripsAnsiEscapes() {
+        val ansiErr = "\u001B[0m\u001B[?25l${AhpHostRestart.ERROR_MARKER_PREFIX}remote_not_persisted\u001B[?25h\r\n"
+        val errResult = AhpHostRestart.parseMarkerOutcome(ansiErr)!!
+        assertTrue(errResult.isFailure)
+        assertTrue(errResult.exceptionOrNull()!!.message!!.contains("acceptRemoteConnections"))
+
+        val ansiOk = "C:\\Users\\demo>\u001B[32m${AhpHostRestart.DISPATCHED_MARKER}\u001B[0m\r\n"
+        val okResult = AhpHostRestart.parseMarkerOutcome(ansiOk)!!
+        assertTrue(okResult.isSuccess)
+
+        assertNull(AhpHostRestart.parseMarkerOutcome("\u001B[2Jnormal shell prompt> "))
     }
 }

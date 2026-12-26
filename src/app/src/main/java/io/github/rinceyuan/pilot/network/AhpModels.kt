@@ -196,6 +196,16 @@ data class LiveSessionState(
     val activeClients: List<ActiveClientInfo> = emptyList(),
     val localClientId: String? = null,
     val hostActiveSessionUris: Map<String, Set<String>> = emptyMap(),
+    /**
+     * A turn the host still reports as running (it refused a new turn because of it) that has shown no progress
+     * for [io.github.rinceyuan.pilot.network.STUCK_TURN_QUIET_MS]: the host may have lost track of its end.
+     */
+    val stuckTurnId: String? = null,
+    /**
+     * A stuck turn that the host failed to release even after `chat/turnCancelled` (CLI 1.0.129 host projector
+     * wedged on an idle CLI). Retrying or steering into it cannot succeed; offer same-host new-session handoff.
+     */
+    val unrecoverableStuckTurnId: String? = null,
     val errorMessage: String? = null
 ) {
     val activeTurnId: String?

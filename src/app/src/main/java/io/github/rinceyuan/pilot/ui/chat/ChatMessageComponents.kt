@@ -171,6 +171,11 @@ internal fun TurnItem(
     isLiveConnected: Boolean = false,
     canResumeTurn: Boolean = false,
     onResumeTurn: () -> Unit = {},
+    isStuck: Boolean = false,
+    isUnrecoverableStuck: Boolean = false,
+    onEndStuckTurn: () -> Unit = {},
+    onRestartHost: () -> Unit = {},
+    onHandoffStuckSession: () -> Unit = {},
     cloudRetryModelName: String? = null,
     onRetryWithCloudModel: () -> Unit = {},
     onConfirmToolCall: (String, Boolean, String?, String?, String?) -> Unit = { _, _, _, _, _ -> },
@@ -180,8 +185,18 @@ internal fun TurnItem(
     onRejectPlanWithFeedback: (String, String) -> Unit = { _, _ -> }
 ) {
     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (isLandscape) 6.dp else 8.dp)) {
+        if (turn.isInternal) {
+            // The prompt was injected by the CLI (autopilot continuing on its own), not typed by the user.
+            Text(
+                text = "⟳ 自动继续",
+                style = MaterialTheme.typography.labelSmall,
+                color = GhColors.TextSecondary
+            )
+        }
+        val userMessage = remember(turn.userText) { splitSystemNotices(turn.userText) }
+        if (!turn.isInternal) SystemNoticesRow(userMessage.notices)
         // User bubble (right-aligned)
-        if (turn.userText.isNotBlank() || turn.attachmentLabels.isNotEmpty()) {
+        if (!turn.isInternal && (userMessage.text.isNotBlank() || turn.attachmentLabels.isNotEmpty())) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End
@@ -198,10 +213,10 @@ internal fun TurnItem(
                         ),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        if (turn.userText.isNotBlank()) {
+                        if (userMessage.text.isNotBlank()) {
                             SelectionContainer {
                                 Text(
-                                    text = turn.userText,
+                                    text = userMessage.text,
                                     color = GhColors.TextPrimary,
                                     style = MaterialTheme.typography.bodyMedium
                                 )
@@ -278,6 +293,28 @@ internal fun TurnItem(
             }
         }
 
+        // Done (task_complete succeeded) yet still running: wait generously before showing the hint so normal
+        // post-task_complete wrap-up / streaming never flashes buttons right above the composer.
+        val finishedButHeld = turn.isActive && remember(turn.parts) { AhpParser.endsWithCompletedTaskComplete(turn) }
+        var heldLongAfterFinish by remember(turn.id, turn.parts) { mutableStateOf(false) }
+        if (finishedButHeld) {
+            LaunchedEffect(turn.id, turn.parts) {
+                kotlinx.coroutines.delay(45_000L)
+                heldLongAfterFinish = true
+            }
+        }
+        // An empty turn long after it started never ran in the CLI (the host started it, then nothing happened).
+        val emptyTurnAgeMs = if (turn.isActive && turn.parts.isEmpty()) AhpParser.turnAgeMs(turn) else null
+        var emptyLongAfterStart by remember(turn.id, turn.parts.size) {
+            mutableStateOf(emptyTurnAgeMs != null && emptyTurnAgeMs >= AhpParser.EMPTY_TURN_ABANDONED_MS)
+        }
+        if (emptyTurnAgeMs != null && !emptyLongAfterStart) {
+            LaunchedEffect(turn.id, turn.parts.size) {
+                kotlinx.coroutines.delay(AhpParser.EMPTY_TURN_ABANDONED_MS - emptyTurnAgeMs)
+                emptyLongAfterStart = true
+            }
+        }
+        val showStuck = isUnrecoverableStuck || isStuck || (finishedButHeld && heldLongAfterFinish) || emptyLongAfterStart
         if (turn.isActive) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -294,6 +331,63 @@ internal fun TurnItem(
                     style = MaterialTheme.typography.labelSmall,
                     color = if (isCompacting) GhColors.Yellow else GhColors.Primary
                 )
+            }
+            if (showStuck) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+                ) {
+                    Text(
+                        text = when {
+                            isUnrecoverableStuck -> "宿主机卡死在这一轮且无法取消，可重启宿主机原地恢复原会话"
+                            finishedButHeld -> "任务已完成，但宿主机仍把这一轮当作在执行（宿主机没有正常结束它）"
+                            turn.parts.isEmpty() -> "这一轮一直没有任何内容，可能没有真正开始执行（宿主机没有正常结束它）"
+                            else -> "宿主机仍报告这一轮在执行，但一直没有任何进展，可能已卡住"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = GhColors.Yellow
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (isUnrecoverableStuck) {
+                            OutlinedButton(
+                                onClick = onRestartHost,
+                                border = BorderStroke(1.dp, GhColors.Yellow.copy(alpha = 0.75f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text(
+                                    text = "重启宿主机恢复",
+                                    fontSize = 11.5.sp,
+                                    color = GhColors.Yellow
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onHandoffStuckSession,
+                                border = BorderStroke(1.dp, GhColors.Primary.copy(alpha = 0.75f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text(
+                                    text = "新会话接力",
+                                    fontSize = 11.5.sp,
+                                    color = GhColors.Primary
+                                )
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onEndStuckTurn,
+                                border = BorderStroke(1.dp, GhColors.Yellow.copy(alpha = 0.65f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text("结束这一轮", fontSize = 11.5.sp, color = GhColors.Yellow)
+                            }
+                        }
+                    }
+                }
             }
         } else if (canResumeTurn) {
             Row(
@@ -1262,8 +1356,9 @@ private fun AnnotatedString.Builder.appendInlineFormatted(
                     append(" ")
                     pop()
                 } else {
+                    // Parsed again so a link inside bold (e.g. a download link) stays tappable.
                     pushStyle(SpanStyle(fontWeight = FontWeight.Bold, color = GhColors.TextPrimary))
-                    append(inner.replace("`", ""))
+                    appendInlineFormatted(inner, linkListener)
                     pop()
                 }
             }

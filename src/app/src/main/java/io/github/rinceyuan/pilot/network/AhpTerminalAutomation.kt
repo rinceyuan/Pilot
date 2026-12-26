@@ -50,7 +50,12 @@ internal fun AhpSessionClient.handleExtraChannelAction(channel: String, action: 
             return true
         }
         channel.startsWith("ahp-terminal:") -> {
-            applyTerminalAction(channel, action)
+            val internalSink = internalTerminalActionSinks[channel]
+            if (internalSink != null) {
+                internalSink(action)
+            } else {
+                applyTerminalAction(channel, action)
+            }
             return true
         }
         channel == AUTOMATIONS_CHANNEL -> {
@@ -205,7 +210,7 @@ fun AhpSessionClient.takeOverTerminal(): Boolean {
  * ConPTY / PSReadLine send a cursor-position query (`ESC[6n`) and block until the terminal answers
  * `ESC[row;colR`. Real terminal emulators answer automatically; without it the shell never shows a prompt.
  */
-private fun AhpSessionClient.answerCursorQuery(channel: String) {
+internal fun AhpSessionClient.answerCursorQuery(channel: String) {
     lastCursorReplyMs[channel] = System.currentTimeMillis()
     dispatchClientAction(channel, "terminal/input") { put("data", "\u001B[1;1R") }
 }

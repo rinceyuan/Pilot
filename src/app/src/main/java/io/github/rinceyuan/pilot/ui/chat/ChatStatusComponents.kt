@@ -527,7 +527,7 @@ internal fun PendingMessagesStrip(
     ) {
         pendingMessages.forEach { pm ->
             val isSteering = pm.kind == "steering"
-            val label = if (isSteering) "插队引导" else "排队中"
+            val label = if (isSteering) "插队" else "排队中"
             val accent = if (isSteering) GhColors.Yellow else GhColors.Primary
             val qIdx = if (isSteering) -1 else queuedIds.indexOf(pm.id)
             val canMoveLeft = !isSteering && qIdx > 0
@@ -551,10 +551,10 @@ internal fun PendingMessagesStrip(
                         overflow = TextOverflow.Ellipsis
                     )
                     if (canMoveLeft) {
-                        Spacer(Modifier.width(2.dp))
+                        Spacer(Modifier.width(4.dp))
                         Box(
                             modifier = Modifier
-                                .size(18.dp)
+                                .size(28.dp)
                                 .clip(CircleShape)
                                 .clickable {
                                     val reordered = queuedIds.toMutableList()
@@ -569,14 +569,14 @@ internal fun PendingMessagesStrip(
                                 imageVector = Icons.Default.ChevronLeft,
                                 contentDescription = "前移排队顺序",
                                 tint = GhColors.TextSecondary,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
                     if (canMoveRight) {
                         Box(
                             modifier = Modifier
-                                .size(18.dp)
+                                .size(28.dp)
                                 .clip(CircleShape)
                                 .clickable {
                                     val reordered = queuedIds.toMutableList()
@@ -591,14 +591,14 @@ internal fun PendingMessagesStrip(
                                 imageVector = Icons.Default.ChevronRight,
                                 contentDescription = "后移排队顺序",
                                 tint = GhColors.TextSecondary,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
-                    Spacer(Modifier.width(2.dp))
+                    Spacer(Modifier.width(6.dp))
                     Box(
                         modifier = Modifier
-                            .size(18.dp)
+                            .size(28.dp)
                             .clip(CircleShape)
                             .clickable { onCancelPending(pm.id, pm.kind) },
                         contentAlignment = Alignment.Center
@@ -607,7 +607,7 @@ internal fun PendingMessagesStrip(
                             imageVector = Icons.Default.Close,
                             contentDescription = "取消排队消息",
                             tint = GhColors.TextSecondary,
-                            modifier = Modifier.size(12.dp)
+                            modifier = Modifier.size(14.dp)
                         )
                     }
                 }
@@ -992,7 +992,7 @@ internal fun SteeringToggleChip(
             )
         ) {
             Text(
-                text = if (sendAsSteering) "插队引导" else "排队",
+                text = if (sendAsSteering) "插队" else "排队",
                 fontSize = if (compact) 11.5.sp else 12.5.sp,
                 lineHeight = if (compact) 15.sp else 16.sp,
                 fontWeight = if (sendAsSteering) FontWeight.SemiBold else FontWeight.Medium,
@@ -1007,6 +1007,7 @@ internal fun SteeringToggleChip(
 internal fun PendingApprovalStickyBar(
     tool: ChatPart.ToolCall,
     isLandscape: Boolean,
+    onJumpToTool: () -> Unit = {},
     onApprove: (String?) -> Unit,
     onDeny: (String?) -> Unit
 ) {
@@ -1022,55 +1023,75 @@ internal fun PendingApprovalStickyBar(
                 .fillMaxWidth()
                 .then(if (isLandscape) Modifier.windowInsetsPadding(horizontalCutout) else Modifier)
                 .padding(horizontal = if (isLandscape) 8.dp else 12.dp, vertical = if (isLandscape) 4.dp else 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                imageVector = Icons.Default.GppMaybe,
-                contentDescription = null,
-                tint = GhColors.Yellow,
-                modifier = Modifier.size(16.dp)
-            )
-            Text(
-                text = "待审批: ${tool.displayName}",
-                fontSize = 12.sp,
-                lineHeight = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = GhColors.Yellow,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Surface(
-                color = GhColors.Green,
-                shape = RoundedCornerShape(6.dp),
+            Row(
                 modifier = Modifier
+                    .weight(1f)
                     .clip(RoundedCornerShape(6.dp))
-                    .clickable { onApprove(firstApproveOption?.id) }
+                    .clickable(onClick = onJumpToTool)
+                    .padding(vertical = 4.dp, horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                Icon(
+                    imageVector = Icons.Default.GppMaybe,
+                    contentDescription = null,
+                    tint = GhColors.Yellow,
+                    modifier = Modifier.size(16.dp)
+                )
                 Text(
-                    text = if (tool.status == ToolCallStatus.PENDING_RESULT_CONFIRMATION) "放行" else "允许",
-                    fontSize = 11.5.sp,
+                    text = "待审批: ${tool.displayName} · 查看",
+                    fontSize = 12.sp,
+                    lineHeight = 15.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = GhColors.Bg,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    color = GhColors.Yellow,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
+            Spacer(Modifier.width(8.dp))
+            Surface(
+                color = GhColors.Green,
+                shape = RoundedCornerShape(7.dp),
+                modifier = Modifier
+                    .heightIn(min = 32.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .clickable { onApprove(firstApproveOption?.id) }
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = if (tool.status == ToolCallStatus.PENDING_RESULT_CONFIRMATION) "放行" else "允许",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = GhColors.Bg
+                    )
+                }
+            }
+            Spacer(Modifier.width(10.dp))
             Surface(
                 color = GhColors.Red.copy(alpha = 0.18f),
-                shape = RoundedCornerShape(6.dp),
+                shape = RoundedCornerShape(7.dp),
                 border = BorderStroke(0.8.dp, GhColors.Red.copy(alpha = 0.6f)),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .heightIn(min = 32.dp)
+                    .clip(RoundedCornerShape(7.dp))
                     .clickable { onDeny(firstDenyOption?.id) }
             ) {
-                Text(
-                    text = "拒绝",
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = GhColors.Red,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "拒绝",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = GhColors.Red
+                    )
+                }
             }
         }
     }

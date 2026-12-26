@@ -227,6 +227,18 @@ class TokenStore internal constructor(
         prefs.edit { putBoolean(KEY_STEER_BY_DEFAULT, enabled) }
     }
 
+    /** Last mode chosen in the "New remote session" dialog (`interactive`, `plan`, or `autopilot`). */
+    fun getLastCreateSessionMode(): String {
+        val saved = prefs.getString(KEY_LAST_CREATE_SESSION_MODE, null)
+        return if (saved in VALID_CREATE_SESSION_MODES) saved!! else "interactive"
+    }
+
+    fun setLastCreateSessionMode(mode: String) {
+        if (mode in VALID_CREATE_SESSION_MODES) {
+            prefs.edit { putString(KEY_LAST_CREATE_SESSION_MODE, mode) }
+        }
+    }
+
     fun isBatteryPromptDismissed(): Boolean {
         return prefs.getBoolean("battery_prompt_dismissed", false)
     }
@@ -406,11 +418,13 @@ class TokenStore internal constructor(
         internal const val KEY_CLOUD_LOOKUP_BACKOFF = "cloud_lookup_backoff_v1"
         internal const val KEY_PARKED_CONNECTION_LIMIT = "parked_connection_limit_v1"
         internal const val KEY_STEER_BY_DEFAULT = "steer_by_default_v1"
+        internal const val KEY_LAST_CREATE_SESSION_MODE = "last_create_session_mode_v1"
+        private val VALID_CREATE_SESSION_MODES = setOf("interactive", "plan", "autopilot")
         internal const val KEY_PARKED_CONNECTION_MINUTES = "parked_connection_minutes_v1"
         /** Defaults chosen by replaying device usage logs (see AhpSessionClient.ParkedConnection). */
         const val DEFAULT_PARKED_CONNECTION_LIMIT = 2
         const val DEFAULT_PARKED_CONNECTION_MINUTES = 30
-        const val MAX_PARKED_CONNECTION_LIMIT = 4
+        const val MAX_PARKED_CONNECTION_LIMIT = 8
         const val MAX_PARKED_CONNECTION_MINUTES = 120
         internal const val KEY_DELETED_SESSION_KEYS = "deleted_session_keys_v1"
         internal const val KEY_REMOVED_SESSION_ENTRIES = "removed_session_entries_v2"

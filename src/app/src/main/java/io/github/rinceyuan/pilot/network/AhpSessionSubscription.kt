@@ -457,6 +457,7 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
             closeAuthGap()
         }
 
+        var appliedChatSnapshot = false
         when (resultType) {
             "replay" -> {
                 val actions = (result["actions"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
@@ -497,7 +498,10 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
                         val fromSeq = snapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull
                         updateServerSeq(fromSeq)
                         if (fromSeq != null) snapshotFromSeq[chatUri] = fromSeq
-                        (snapObj?.get("state") as? JsonObject)?.let { applyChatSnapshot(chatUri, it) }
+                        (snapObj?.get("state") as? JsonObject)?.let {
+                            applyChatSnapshot(chatUri, it)
+                            appliedChatSnapshot = true
+                        }
                     }
                     releaseReplayGate(gateToken) { held ->
                         val channel = held["channel"]?.jsonPrimitive?.contentOrNull
@@ -524,6 +528,7 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
                         chatUri -> {
                             applyChatSnapshot(chatUri, stateObj)
                             gotChat = true
+                            appliedChatSnapshot = true
                         }
                     }
                 }
@@ -546,11 +551,20 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
         } else null
         lastSubscription = Subscription(env.id, sessionUri, chatUri)
         _state.update {
+            val activeTurnId = it.turns.lastOrNull { t -> t.isActive }?.id
+            val knownUnrecoverable = if (appliedChatSnapshot) {
+                resolveUnrecoverableTurnFromSnapshot(sessionUri, it.turns)
+            } else {
+                unrecoverableStuckTurnBySession[sessionUri]
+                    ?: activeTurnId?.takeIf { id -> id in unrecoverableStuckTurnIds }
+            }
             it.copy(
                 phase = ConnectionPhase.CONNECTED,
                 sessionUri = sessionUri,
                 chatUri = chatUri,
                 localClientId = conn.clientId,
+                stuckTurnId = knownUnrecoverable ?: if (appliedChatSnapshot) it.stuckTurnId?.takeIf { id -> id == activeTurnId } else it.stuckTurnId,
+                unrecoverableStuckTurnId = knownUnrecoverable,
                 connectionProgress = ConnectionProgress(),
                 errorMessage = passiveWarning
             )
@@ -763,6 +777,8 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                 fallbackProviderId = s.selectedProviderId,
                 preferFallback = s.modelSelectionPinnedByUser
             )
+            val knownUnrecoverable = unrecoverableStuckTurnBySession[sessionUri]
+                ?: mergedTurns.lastOrNull { it.isActive }?.id?.takeIf { it in unrecoverableStuckTurnIds }
             s.copy(
                 phase = ConnectionPhase.CONNECTED,
                 sessionUri = sessionUri,
@@ -775,6 +791,8 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                 isOversizedWithoutHistory = (quickHistory != null && mergedTurns.isEmpty()),
                 historyBackfillMissing = historyFailed,
                 pendingMessages = emptyList(),
+                stuckTurnId = knownUnrecoverable ?: s.stuckTurnId,
+                unrecoverableStuckTurnId = knownUnrecoverable,
                 selectedModelId = resolved.modelId,
                 selectedReasoningEffort = resolved.reasoningEffort,
                 selectedContextTier = resolved.contextTier,
@@ -1421,7 +1439,11 @@ suspend fun AhpSessionClient.attachToSession(
     }
     val canHotSwitch = !forceReconnect && webSocket != null && connectedEnvId == env.id
     val cachedTarget = loadCachedSessionSnapshot(sessionUri)
-    val canTryHotIncremental = canHotSwitch && !reloadFullHistory && cachedTarget?.canIncrementalReplayFor(env.id) == true
+    val skipReplay = hotReplayRecentlyFailed(sessionUri)
+    if (skipReplay && cachedTarget?.canIncrementalReplayFor(env.id) == true) {
+        onDiagEvent?.invoke("AhpPerf", "skip incremental replay for $sessionUri: it failed recently")
+    }
+    val canTryHotIncremental = canHotSwitch && !reloadFullHistory && !skipReplay && cachedTarget?.canIncrementalReplayFor(env.id) == true
     _state.update { prev ->
         val isSameSession = prev.sessionUri == sessionUri && prev.turns.isNotEmpty()
         val progress = if (preserveProgress && prev.connectionProgress.steps.isNotEmpty()) {
@@ -1487,7 +1509,7 @@ suspend fun AhpSessionClient.attachToSession(
     // the missed actions on top of the cached transcript before falling back to a full chat snapshot.
     // The authenticate inside ensureConnected cannot be skipped even though reconnect drops it again:
     // on an unauthenticated connection reconnect reports the session and chat channels as missing.
-    if (!canTryHotIncremental && !reloadFullHistory && cachedTarget?.canIncrementalReplayFor(env.id) == true) {
+    if (!canTryHotIncremental && !reloadFullHistory && !skipReplay && cachedTarget?.canIncrementalReplayFor(env.id) == true) {
         val replayed = tryHotIncrementalReplay(token, env, cachedTarget, passiveWarning)
         Log.i("AhpClient", "Cold-socket incremental replay for $sessionUri from seq=${cachedTarget.lastServerSeq}: $replayed")
         if (replayed) {
@@ -1747,6 +1769,10 @@ suspend fun AhpSessionClient.attachToSession(
                 fallbackProviderId = s.selectedProviderId,
                 preferFallback = s.modelSelectionPinnedByUser
             )
+            // A full chat snapshot is authoritative: if the host no longer reports the previously stuck
+            // turn as active (e.g. recovered locally via `ping` or host restart), clear stale zombie markers.
+            val activeSnapshotTurnId = turns.lastOrNull { it.isActive }?.id
+            val knownUnrecoverable = resolveUnrecoverableTurnFromSnapshot(sessionUri, turns)
             s.copy(
                 phase = ConnectionPhase.CONNECTED,
                 sessionUri = sessionUri,
@@ -1758,6 +1784,8 @@ suspend fun AhpSessionClient.attachToSession(
                 isLoadingOlderTurns = false,
                 historyBackfillMissing = false,
                 pendingMessages = pendingMessages,
+                stuckTurnId = knownUnrecoverable ?: s.stuckTurnId?.takeIf { it == activeSnapshotTurnId },
+                unrecoverableStuckTurnId = knownUnrecoverable,
                 selectedModelId = resolved.modelId,
                 selectedReasoningEffort = resolved.reasoningEffort,
                 selectedContextTier = resolved.contextTier,
@@ -1949,6 +1977,7 @@ suspend fun AhpSessionClient.createAndAttachSession(
     reasoningEffort: String? = null,
     contextTier: String? = null,
     extras: io.github.rinceyuan.pilot.data.CreateSessionExtras = io.github.rinceyuan.pilot.data.CreateSessionExtras(),
+    initialTitle: String = "新远程会话",
     onWorkspaceGrantRequired: suspend (uri: String, write: Boolean) -> Boolean = { _, _ -> false }
 ): String {
     unsubscribeCurrent()
@@ -1958,12 +1987,13 @@ suspend fun AhpSessionClient.createAndAttachSession(
     } else {
         buildFullAttachProgress(env.shortHostName, includeCreate = true)
     }
+    val displayTitle = initialTitle.trim().ifBlank { "新远程会话" }
     _state.update {
         it.resetForSession(
             phase = ConnectionPhase.CONNECTING,
             environmentName = env.name.ifBlank { env.hostname ?: env.id },
             sessionUri = null,
-            sessionTitle = "新远程会话",
+            sessionTitle = displayTitle,
             workingDirectory = workingDirectory.orEmpty(),
             connectionProgress = progress
         )
@@ -1973,8 +2003,9 @@ suspend fun AhpSessionClient.createAndAttachSession(
     val newId = UUID.randomUUID().toString()
     val sessionUri = "ahp-session:/$newId"
     val normalizedUri = workingDirectory?.trim()?.takeIf { it.isNotEmpty() }?.let { dir ->
-        if (dir.startsWith("file://")) dir
-        else "file:///" + dir.replace('\\', '/').trimStart('/')
+        val clean = dir.removePrefix("\\\\?\\").removePrefix("//?/")
+        if (clean.startsWith("file://")) clean
+        else "file:///" + clean.replace('\\', '/').trimStart('/')
     }
     val params = buildJsonObject {
         put("channel", sessionUri)
@@ -1995,7 +2026,7 @@ suspend fun AhpSessionClient.createAndAttachSession(
         rpcCall("createSession", params)
     }
     try {
-        attachToSession(token, env, sessionUri, "新远程会话", preserveProgress = true)
+        attachToSession(token, env, sessionUri, displayTitle, preserveProgress = true)
     } catch (ce: kotlinx.coroutines.CancellationException) {
         throw ce
     } catch (t: Throwable) {
@@ -2252,11 +2283,15 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
 
         lastSubscription = Subscription(env.id, cached.sessionUri, chatUri)
         _state.update {
+            val knownUnrecoverable = unrecoverableStuckTurnBySession[cached.sessionUri]
+                ?: it.turns.lastOrNull { t -> t.isActive }?.id?.takeIf { id -> id in unrecoverableStuckTurnIds }
             it.copy(
                 phase = ConnectionPhase.CONNECTED,
                 sessionUri = cached.sessionUri,
                 chatUri = chatUri,
                 localClientId = activeClientId,
+                stuckTurnId = knownUnrecoverable ?: it.stuckTurnId,
+                unrecoverableStuckTurnId = knownUnrecoverable,
                 connectionProgress = ConnectionProgress(),
                 errorMessage = passiveWarning
             )
@@ -2267,6 +2302,7 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
         throw ce
     } catch (t: Throwable) {
         Log.w("AhpClient", "Hot incremental replay unavailable (${t.message}), falling back to subscribe")
+        hotReplayFailedAtMs[cached.sessionUri] = System.currentTimeMillis()
         onDiagEvent?.invoke("AhpPerf", "hotIncremental error (${t.message}); resetting socket for clean subscribe")
         // `reconnect` may have reached the host and wiped auth generation before timing out locally.
         // Close the poisoned socket so the caller re-establishes a clean authenticated connection.

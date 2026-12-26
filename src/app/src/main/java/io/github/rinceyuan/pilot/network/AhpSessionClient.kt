@@ -92,6 +92,32 @@ import java.util.concurrent.atomic.AtomicLong
 internal const val AUTH_GAP_MAX_MS = 8_000L
 /** Host refusal of a `chat/turnStarted` while another turn runs; group 1 is the running turn's id. */
 internal val TURN_ALREADY_ACTIVE = Regex("""turn '([^']+)' is already active""")
+/** Host refusal of a `chat/turnCancelled` for a turn that already ended; group 1 is the turn actually running, if any. */
+internal val TURN_NOT_ACTIVE = Regex("""is not active(?:; the active turn is '([^']+)')?""")
+/**
+ * Quiet time after which a turn the phone only learned about from a refusal counts as possibly stuck. Seen on
+ * CLI 1.0.129: a turn started from a queued message ended in the CLI, yet the host kept refusing new turns
+ * because of it for 13 hours.
+ */
+internal const val STUCK_TURN_QUIET_MS = 20_000L
+/**
+ * A turn shown as running that has received nothing for this long may already have ended on the host: a message
+ * is then sent as a new turn, which the host refuses (and the message is resent into the turn) if it still runs.
+ * Seen: steering sent into a turn that had ended 5 minutes earlier was held by the host and never read.
+ */
+internal const val STALE_RUNNING_PROBE_MS = 15_000L
+/**
+ * After an incremental `reconnect` for a session failed (device log: 18 failures, all on large sessions, 12-30 s
+ * without a byte or the host closing the socket, while the plain subscribe fallback then took 2-8 s), attaching
+ * to it skips that replay for this long.
+ */
+internal const val HOT_REPLAY_FAILURE_BACKOFF_MS = 20 * 60_000L
+/**
+ * Quiet time after a turn's successful `task_complete` after which the host still holding that turn as running is
+ * taken as the CLI 1.0.129 bug (an autopilot turn started from a queued message ended in the CLI, but the host never
+ * logged it finished): the phone ends it and sends the new message as a new turn.
+ */
+internal const val FINISHED_TURN_QUIET_MS = 10_000L
 
 /** Marks [turnId] as the running turn, adding a placeholder when the transcript does not have it. */
 internal fun markTurnRunning(
@@ -151,26 +177,37 @@ class AhpSessionClient(
     /** Rejected config values (key to value to the value it had replaced), to skip them when undoing a later one. */
     private val rejectedConfigValues = HashMap<String, LinkedHashMap<String, String>>()
 
-    private fun undoRejectedConfig(rb: ConfigRollback) {
-        val target = synchronized(configRollbacks) {
-            val rejected = rejectedConfigValues.getOrPut(rb.key) { LinkedHashMap() }
-            rejected[rb.value] = rb.previous
-            while (rejected.size > 16) rejected.remove(rejected.keys.first())
-            // m0 -> m1 -> m2 with both rejected: undoing m2 must not land on the rejected m1.
-            var prev = rb.previous
-            val seen = HashSet<String>()
-            while (prev in rejected && seen.add(prev)) prev = rejected.getValue(prev)
-            prev
-        }
-        _state.update { s ->
-            when (rb.key) {
-                // Only while this request's value is still shown: a later change (ours or another client's) stays.
-                "mode" -> if (s.sessionMode == rb.value) s.copy(sessionMode = target) else s
-                "approvalMode" -> if (s.approvalMode == rb.value) {
-                    s.copy(approvalMode = target, effectiveApprovalMode = if (target == rb.previous) rb.previousEffective else target)
-                } else s
-                else -> s
+    internal fun undoRejectedConfig(rb: ConfigRollback, recordRejection: Boolean = true) {
+        synchronized(configRollbacks) {
+            val target = if (recordRejection) {
+                val rejected = rejectedConfigValues.getOrPut(rb.key) { LinkedHashMap() }
+                rejected[rb.value] = rb.previous
+                while (rejected.size > 16) rejected.remove(rejected.keys.first())
+                // m0 -> m1 -> m2 with both rejected: undoing m2 must not land on the rejected m1.
+                var prev = rb.previous
+                val seen = HashSet<String>()
+                while (prev in rejected && seen.add(prev)) prev = rejected.getValue(prev)
+                prev
+            } else {
+                rb.previous
             }
+            _state.update { s ->
+                when (rb.key) {
+                    // Only while this request's value is still shown: a later change (ours or another client's) stays.
+                    "mode" -> if (s.sessionMode == rb.value) s.copy(sessionMode = target) else s
+                    "approvalMode" -> if (s.approvalMode == rb.value) {
+                        s.copy(approvalMode = target, effectiveApprovalMode = if (target == rb.previous) rb.previousEffective else target)
+                    } else s
+                    else -> s
+                }
+            }
+        }
+    }
+
+    internal fun clearConfigRollbacks() {
+        synchronized(configRollbacks) {
+            configRollbacks.clear()
+            rejectedConfigValues.clear()
         }
     }
 
@@ -208,6 +245,8 @@ class AhpSessionClient(
 
     /** Terminal/automation actions received while their subscribe snapshot is still in flight (serverSeq to action). */
     internal val pendingExtraActions = ConcurrentHashMap<String, MutableList<Pair<Long?, JsonObject>>>()
+    /** Silent one-shot terminal action sinks (e.g. host restart helper) that bypass the interactive terminal sheet. */
+    internal val internalTerminalActionSinks = ConcurrentHashMap<String, (JsonObject) -> Unit>()
 
     /** Terminal (uri to title) / automation catalogue the open UI sheet wants; re-subscribed after a reconnect. */
     @Volatile internal var wantedTerminal: Pair<String, String>? = null
@@ -242,6 +281,48 @@ class AhpSessionClient(
      * it had ended). The turn is marked running again; the callback resends the message as a pending message.
      */
     @Volatile var onTurnAlreadyActive: ((io.github.rinceyuan.pilot.data.RetryableSend) -> Unit)? = null
+
+    /**
+     * A message was refused because the host still holds a turn that already ended with `task_complete`; the phone
+     * has asked the host to end that turn. The callback sends the message again as a new turn.
+     */
+    @Volatile var onFinishedTurnStillActive: ((io.github.rinceyuan.pilot.data.RetryableSend) -> Unit)? = null
+
+    /**
+     * A stuck turn refused even after a cancel/retry attempt: the host projector is wedged and will not release it
+     * without a host restart. Stop retrying and offer same-host new-session handoff while preserving the draft.
+     */
+    @Volatile var onHostTurnUnrecoverable: ((io.github.rinceyuan.pilot.data.RetryableSend?, String) -> Unit)? = null
+
+    /** Turns this phone ended only because the host failed to; their cancellation is shown as a completion. */
+    internal val silentlyEndedTurnIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Turns the host explicitly confirmed as active by rejecting a `chat/turnStarted` action. */
+    internal val hostRefusedActiveTurnIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Turns for which we have already dispatched `chat/turnCancelled` in this process. */
+    internal val cancelAttemptedTurnIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Turns proven unrecoverable on the host (still active after `chat/turnCancelled` or retry refusal). */
+    internal val unrecoverableStuckTurnIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Per-session lookup of the known unrecoverable zombie turn so large-chat delta-bypass reconnects restore it. */
+    internal val unrecoverableStuckTurnBySession = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** Sessions whose incremental `reconnect` replay recently failed, with the time of the failure. */
+    internal val hotReplayFailedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    internal fun hotReplayRecentlyFailed(sessionUri: String): Boolean =
+        hotReplayFailedAtMs[sessionUri]?.let { System.currentTimeMillis() - it < HOT_REPLAY_FAILURE_BACKOFF_MS } == true
+
+    /** Last turn of the current chat that received an action, and when. */
+    @Volatile internal var lastTurnActionId: String? = null
+    @Volatile internal var lastTurnActionAtMs = 0L
+    @Volatile private var lastTurnActionBeforeRefusalAtMs = 0L
+
+    /** Turn the phone learned was running only from a refusal, and when it last showed any progress. */
+    @Volatile private var watchedTurnId: String? = null
+    @Volatile private var watchedTurnActivityAtMs = 0L
 
     /** Host whose projects `remoteProjects` holds, and the host of the latest listProjects request. */
     @Volatile internal var remoteProjectsEnvId: String? = null
@@ -576,6 +657,176 @@ class AhpSessionClient(
         proactiveBypassChatUris.remove(chatUri)
         if (oversizedChatUris.remove(chatUri)) {
             onOversizedChatCleared?.invoke(chatUri)
+        }
+    }
+
+    /** Drops every local running flag; the host's next action marks a turn that really runs as running again. */
+    fun clearLocalRunningTurns() {
+        _state.update { s ->
+            if (s.turns.none { it.isActive }) s
+            else s.copy(turns = s.turns.map { if (it.isActive) it.copy(isActive = false) else it })
+        }
+    }
+
+    /** True if the host previously confirmed [turnId] as active by refusing a new turn. */
+    fun wasTurnConfirmedActiveByHost(turnId: String): Boolean = turnId in hostRefusedActiveTurnIds
+
+    /**
+     * Marks [turnId] as an unrecoverable host zombie turn after `chat/turnCancelled` received no response on a turn
+     * the host had confirmed active. Unlike [settleUnansweredCancel], keeps the turn marked active so we never trick
+     * the user into sending again and hitting another refusal loop; returns held steering messages to restore.
+     */
+    fun markTurnUnrecoverableStuck(chatUri: String, turnId: String): List<io.github.rinceyuan.pilot.data.PendingChatMessage>? {
+        var held: List<io.github.rinceyuan.pilot.data.PendingChatMessage>? = null
+        var matchedSessionUri: String? = null
+        _state.update { s ->
+            val turn = s.turns.firstOrNull { it.id == turnId }
+            if (s.chatUri != chatUri || turn == null || !turn.isActive) {
+                s
+            } else {
+                held = s.pendingMessages.filter { it.kind == "steering" }
+                matchedSessionUri = s.sessionUri
+                s.copy(
+                    stuckTurnId = turnId,
+                    unrecoverableStuckTurnId = turnId
+                )
+            }
+        }
+        if (held != null) {
+            unrecoverableStuckTurnIds += turnId
+            matchedSessionUri?.let { unrecoverableStuckTurnBySession[it] = turnId }
+            onDiagEvent?.invoke("AhpPerf", "cancel of host-active turn $turnId got no answer -> marked unrecoverable")
+        }
+        return held
+    }
+
+    /**
+     * Reconciles cached zombie-turn markers against an authoritative full chat snapshot from the host:
+     * if the host no longer reports the previously recorded zombie turn as active (e.g. recovered locally
+     * via `ping` or a host restart), clears the stale markers so no phantom yellow banner lingers.
+     */
+    internal fun resolveUnrecoverableTurnFromSnapshot(
+        sessionUri: String,
+        turns: List<io.github.rinceyuan.pilot.data.ChatTurn>
+    ): String? {
+        val activeTurnId = turns.lastOrNull { it.isActive }?.id
+        val recordedZombie = unrecoverableStuckTurnBySession[sessionUri]
+        return when {
+            activeTurnId == null -> {
+                if (recordedZombie != null) {
+                    unrecoverableStuckTurnBySession.remove(sessionUri)
+                    unrecoverableStuckTurnIds.remove(recordedZombie)
+                    hostRefusedActiveTurnIds.remove(recordedZombie)
+                    cancelAttemptedTurnIds.remove(recordedZombie)
+                }
+                null
+            }
+            activeTurnId == recordedZombie || activeTurnId in unrecoverableStuckTurnIds -> activeTurnId
+            else -> {
+                if (recordedZombie != null) {
+                    unrecoverableStuckTurnBySession.remove(sessionUri)
+                    unrecoverableStuckTurnIds.remove(recordedZombie)
+                }
+                null
+            }
+        }
+    }
+
+    /**
+     * Tears down the stale socket and clears zombie-turn tracking before reconnecting to a freshly restarted host,
+     * while preserving the rendered chat transcript on screen during the transition.
+     */
+    fun prepareForHostRestart(sessionUri: String? = currentSessionUri) {
+        closeAllParkedConnections("host restart")
+        closeSocketInternal()
+        lastReconnectEnvId = null
+        lastReconnectClientId = null
+        awpsConnectionId = null
+        awpsReconnectionToken = null
+        lastSeenServerSeq.set(0L)
+        unrecoverableStuckTurnIds.clear()
+        cancelAttemptedTurnIds.clear()
+        hostRefusedActiveTurnIds.clear()
+        if (sessionUri != null) {
+            unrecoverableStuckTurnBySession.remove(sessionUri)
+        } else {
+            unrecoverableStuckTurnBySession.clear()
+        }
+        _state.update { s ->
+            s.copy(
+                phase = ConnectionPhase.DISCONNECTED,
+                connectionProgress = ConnectionProgress(),
+                stuckTurnId = null,
+                unrecoverableStuckTurnId = null,
+                errorMessage = null
+            )
+        }
+    }
+
+    /**
+     * A cancel of [turnId] the host neither echoed nor refused: the turn was not running there (seen: a turn that
+     * ended on the host stayed "running" on the phone; 16 stop taps did nothing). Drops its local running flag;
+     * its state stays unset, so any real action of that turn marks it running again. Returns the steering messages
+     * the host still holds (with no turn running they are never read), or null when nothing was cleared.
+     */
+    fun settleUnansweredCancel(chatUri: String, turnId: String): List<io.github.rinceyuan.pilot.data.PendingChatMessage>? {
+        var held: List<io.github.rinceyuan.pilot.data.PendingChatMessage>? = null
+        _state.update { s ->
+            val turn = s.turns.firstOrNull { it.id == turnId }
+            if (s.chatUri != chatUri || turn == null || !turn.isActive || turn.state != null) {
+                s
+            } else {
+                held = s.pendingMessages.filter { it.kind == "steering" }
+                s.copy(
+                    turns = s.turns.map { if (it.id == turnId) it.copy(isActive = false) else it },
+                    stuckTurnId = s.stuckTurnId?.takeIf { it != turnId }
+                )
+            }
+        }
+        if (held != null) onDiagEvent?.invoke("AhpPerf", "cancel of $turnId got no answer; cleared its local running flag")
+        return held
+    }
+
+    /** True when [turnId]'s last part is a successful `task_complete` and the turn has been quiet since. */
+    private fun turnEndedWithTaskComplete(turnId: String): Boolean {
+        val turns = _state.value.turns
+        val turn = turns.firstOrNull { it.id == turnId }
+            // On large-chat delta-bypass attach, cloud history uses synthetic turn IDs rather than the host's
+            // `copilot-turn-*` ID: if we saw zero live activity for [turnId] and the latest historical turn
+            // already completed with `task_complete`, treat it as the same stuck post-completion turn.
+            ?: turns.lastOrNull { it.parts.isNotEmpty() }?.takeIf { lastTurnActionBeforeRefusalAtMs == 0L }
+            ?: return false
+        if (!AhpParser.endsWithCompletedTaskComplete(turn)) return false
+        // The refusal itself was just recorded as activity; judge by what happened before it.
+        return lastTurnActionBeforeRefusalAtMs.let { it == 0L || System.currentTimeMillis() - it >= FINISHED_TURN_QUIET_MS }
+    }
+
+    /** The cancellation of a turn the phone ended for the host is shown as the completion it really was. */
+    private fun asCompletionIfSilentlyEnded(action: JsonObject): JsonObject {
+        if (action["type"]?.jsonPrimitive?.contentOrNull != "chat/turnCancelled") return action
+        val id = action["turnId"]?.jsonPrimitive?.contentOrNull ?: return action
+        if (!silentlyEndedTurnIds.remove(id)) return action
+        return JsonObject(action + ("type" to JsonPrimitive("chat/turnComplete")))
+    }
+
+    /**
+     * The host refused a new turn because of [turnId], which the phone did not know was running. If it then shows
+     * no progress for [STUCK_TURN_QUIET_MS], flag it so the user can end it (a real long tool call also goes quiet,
+     * so it is never cancelled automatically).
+     */
+    private fun watchForStuckTurn(chatUri: String, turnId: String) {
+        watchedTurnId = turnId
+        val startedAt = System.currentTimeMillis()
+        watchedTurnActivityAtMs = startedAt
+        backfillScope.launch {
+            kotlinx.coroutines.delay(STUCK_TURN_QUIET_MS)
+            if (watchedTurnId != turnId || watchedTurnActivityAtMs != startedAt || currentChatUri != chatUri) return@launch
+            var flagged = false
+            _state.update { s ->
+                if (s.chatUri != chatUri || s.activeTurnId != turnId) s
+                else s.copy(stuckTurnId = turnId).also { flagged = true }
+            }
+            if (flagged) onDiagEvent?.invoke("AhpPerf", "turn $turnId refused new turns but showed no progress for ${STUCK_TURN_QUIET_MS / 1000}s")
         }
     }
 
@@ -1158,6 +1409,7 @@ class AhpSessionClient(
         awpsConnectionId = null
         awpsReconnectionToken = null
         dispatchedSeqs.clear()
+        clearConfigRollbacks()
         reassembler.clear()
         failAllPending(IllegalStateException("息屏休眠暂停实时通道"))
         runCatching { ws?.close(1000, "screen off sleep") }
@@ -1233,6 +1485,7 @@ class AhpSessionClient(
             awpsReconnectionToken = null
         }
         dispatchedSeqs.clear()
+        clearConfigRollbacks()
         // Chunks already acknowledged are not redelivered after a reliable resume; dropping them here made the
         // rest of a chunked message impossible to reassemble.
         if (!preserveAwpsResume) reassembler.clear()
@@ -1369,6 +1622,7 @@ class AhpSessionClient(
         awpsConnectionId = null
         awpsReconnectionToken = null
         dispatchedSeqs.clear()
+        clearConfigRollbacks()
         reassembler.clear()
         failAllPending(IllegalStateException("连接已切换到其他宿主机"))
         onDiagEvent?.invoke("AhpPerf", "parked socket env=$envId")
@@ -1799,6 +2053,10 @@ class AhpSessionClient(
             handleIncomingFrame(ws, raw)
         } catch (e: Exception) {
             android.util.Log.w("AhpSessionClient", "dropping frame that failed to apply: ${e.message}")
+            // Class and code location only: the message may quote transcript content. The frame was already acked
+            // and its serverSeq recorded, so nothing replays it; a manual refresh reloads the chat state.
+            val at = e.stackTrace.firstOrNull()?.let { "${it.fileName}:${it.lineNumber}" } ?: "?"
+            onDiagEvent?.invoke("AhpPerf", "frame apply failed: ${e.javaClass.simpleName} at $at")
         }
     }
 
@@ -2089,7 +2347,9 @@ class AhpSessionClient(
             // Callers check currentChatUri on the socket thread; a session switch can restore another chat's turns
             // before this update runs, and the action then landed in that chat. The state's own chat decides.
             if (channel != null && s.chatUri != null && s.chatUri != channel) return@update s
-            var nextTurns = reduceTurnsInOrder(s.turns, actions)
+            var nextTurns = reduceTurnsInOrder(s.turns, if (silentlyEndedTurnIds.isEmpty()) actions else actions.map(::asCompletionIfSilentlyEnded))
+            var nextStuckTurnId = s.stuckTurnId
+            var nextUnrecoverableStuckTurnId = s.unrecoverableStuckTurnId
             var nextPending = s.pendingMessages
             var shouldClearStaleError = false
             var nextActivity = s.activityStatus
@@ -2117,7 +2377,32 @@ class AhpSessionClient(
                     shouldClearStaleError = true
                 }
                 when (actionType) {
+                    "chat/turnComplete", "chat/turnCancelled", "chat/turnError", "chat/error" -> {
+                        val endedId = action["turnId"]?.jsonPrimitive?.contentOrNull
+                        if (endedId != null) {
+                            hostRefusedActiveTurnIds.remove(endedId)
+                            cancelAttemptedTurnIds.remove(endedId)
+                            unrecoverableStuckTurnIds.remove(endedId)
+                            s.sessionUri?.let { uri -> unrecoverableStuckTurnBySession.remove(uri, endedId) }
+                            if (nextStuckTurnId == endedId) nextStuckTurnId = null
+                            if (nextUnrecoverableStuckTurnId == endedId) nextUnrecoverableStuckTurnId = null
+                        }
+                    }
                     "chat/turnStarted" -> {
+                        // A brand-new turn started cleanly on this session: any previous zombie turn has settled.
+                        val startedId = action["turnId"]?.jsonPrimitive?.contentOrNull
+                        if (startedId != null && startedId != nextUnrecoverableStuckTurnId) {
+                            val prevZombie = nextUnrecoverableStuckTurnId
+                                ?: s.sessionUri?.let { unrecoverableStuckTurnBySession[it] }
+                            if (prevZombie != null && prevZombie != startedId) {
+                                unrecoverableStuckTurnIds.remove(prevZombie)
+                                hostRefusedActiveTurnIds.remove(prevZombie)
+                                cancelAttemptedTurnIds.remove(prevZombie)
+                            }
+                            s.sessionUri?.let { unrecoverableStuckTurnBySession.remove(it) }
+                            nextUnrecoverableStuckTurnId = null
+                            if (nextStuckTurnId != startedId) nextStuckTurnId = null
+                        }
                         val modelObj = (action["message"] as? JsonObject)?.get("model") as? JsonObject
                         val turnModelId = modelObj?.get("id")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                         if (turnModelId != null && !s.modelSelectionPinnedByUser) {
@@ -2211,6 +2496,8 @@ class AhpSessionClient(
                 selectedContextTier = nextContextTier,
                 selectedProviderId = nextProviderId,
                 selectedAutoTier = nextAutoTier,
+                stuckTurnId = nextStuckTurnId,
+                unrecoverableStuckTurnId = nextUnrecoverableStuckTurnId,
                 errorMessage = if (shouldClearStaleError) null else s.errorMessage
             )
         }
@@ -2274,7 +2561,55 @@ class AhpSessionClient(
                 TURN_ALREADY_ACTIVE.find(rejectionReason)?.groupValues?.get(1)
             } else null
             if (busyTurnId != null) {
+                hostRefusedActiveTurnIds += busyTurnId
+                lastTurnActionBeforeRefusalAtMs = if (lastTurnActionId == busyTurnId) lastTurnActionAtMs else 0L
+                // The host just confirmed the turn runs: count that as its latest sign of life.
+                lastTurnActionId = busyTurnId
+                lastTurnActionAtMs = System.currentTimeMillis()
                 val send = action["turnId"]?.jsonPrimitive?.contentOrNull?.let { retryableSends.remove(it) }
+                // If this turn already survived a cancel/retry (or this send was already a retry), the host's AHP
+                // projector is wedged on a zombie turn: stop all automatic retries / steering and offer handoff.
+                if (busyTurnId in unrecoverableStuckTurnIds || busyTurnId in cancelAttemptedTurnIds || send?.isRetry == true) {
+                    unrecoverableStuckTurnIds += busyTurnId
+                    currentSessionUri?.let { unrecoverableStuckTurnBySession[it] = busyTurnId }
+                    val rejectedTurnId = action["turnId"]?.jsonPrimitive?.contentOrNull
+                    if (rejectedTurnId != null && rejectedTurnId in awaitingSendIds) {
+                        hostRejectedSends[rejectedTurnId] = "宿主机卡死在上一轮且无法取消"
+                    }
+                    _state.update { s ->
+                        s.copy(
+                            turns = markTurnRunning(AhpParser.rollbackRejectedAction(s.turns, action), busyTurnId),
+                            stuckTurnId = busyTurnId,
+                            unrecoverableStuckTurnId = busyTurnId,
+                            errorMessage = null
+                        )
+                    }
+                    onDiagEvent?.invoke(
+                        "AhpPerf",
+                        "turnStarted refused: host turn $busyTurnId unrecoverable (retry=${send?.isRetry}, cancelTried=${busyTurnId in cancelAttemptedTurnIds}) -> stop retry & offer handoff"
+                    )
+                    onHostTurnUnrecoverable?.invoke(send, busyTurnId)
+                    return
+                }
+                // A probe of a turn already shown as running (it was just quiet) is not a sign of a stuck host.
+                val wasProbe = send?.asSteering != null
+                val busyTurn = _state.value.turns.firstOrNull { it.id == busyTurnId }
+                if (busyTurn != null && AhpParser.isEmptyLongAfterStart(busyTurn) && lastTurnActionBeforeRefusalAtMs == 0L) {
+                    // Nothing ever came from this turn: offer to end it right away instead of after the quiet wait.
+                    _state.update { it.copy(stuckTurnId = busyTurnId) }
+                    onDiagEvent?.invoke("AhpPerf", "host holds empty turn $busyTurnId started long ago -> offer to end it")
+                } else if (!wasProbe && _state.value.activeTurnId != busyTurnId) {
+                    watchForStuckTurn(channel, busyTurnId)
+                }
+                val restart = onFinishedTurnStillActive?.takeIf { send != null && !send.isRetry && turnEndedWithTaskComplete(busyTurnId) }
+                if (restart != null) {
+                    silentlyEndedTurnIds += busyTurnId
+                    _state.update { s -> s.copy(turns = AhpParser.rollbackRejectedAction(s.turns, action)) }
+                    onDiagEvent?.invoke("AhpPerf", "host still holds $busyTurnId, which ended with task_complete -> end it and resend as a new turn")
+                    cancelTurn(busyTurnId)
+                    restart(send!!)
+                    return
+                }
                 val resend = onTurnAlreadyActive?.takeIf { send != null }
                 _state.update { s ->
                     s.copy(
@@ -2289,6 +2624,39 @@ class AhpSessionClient(
                 if (resend != null) {
                     // Not recorded as rejected: the message goes out again, so the composer must stay empty.
                     resend(send!!)
+                    return
+                }
+            }
+            if (action["type"]?.jsonPrimitive?.contentOrNull == "chat/turnCancelled" && channel == currentChatUri) {
+                val endedTurnMatch = TURN_NOT_ACTIVE.find(rejectionReason)
+                val endedId = action["turnId"]?.jsonPrimitive?.contentOrNull
+                if (endedTurnMatch != null) {
+                    // The turn the phone showed as running had already ended on the host: stop showing it as running.
+                    val runningId = endedTurnMatch.groupValues[1].takeIf { it.isNotBlank() }
+                    if (endedId != null) {
+                        hostRefusedActiveTurnIds.remove(endedId)
+                        cancelAttemptedTurnIds.remove(endedId)
+                        unrecoverableStuckTurnIds.remove(endedId)
+                        currentSessionUri?.let { uri -> unrecoverableStuckTurnBySession.remove(uri, endedId) }
+                    }
+                    _state.update { s ->
+                        val ended = s.turns.map { if (it.id == endedId && it.isActive) it.copy(isActive = false) else it }
+                        s.copy(
+                            turns = if (runningId != null) markTurnRunning(ended, runningId) else ended,
+                            stuckTurnId = s.stuckTurnId?.takeIf { it != endedId },
+                            unrecoverableStuckTurnId = s.unrecoverableStuckTurnId?.takeIf { it != endedId }
+                        )
+                    }
+                    onDiagEvent?.invoke("AhpPerf", "turnCancelled refused: $endedId already ended on host (running=$runningId)")
+                    return
+                }
+                // Any other turnCancelled rejection (e.g. duration exceeding host max) proves the turn cannot be cancelled.
+                onDiagEvent?.invoke("AhpPerf", "turnCancelled rejected: turn=$endedId reason=$rejectionReason")
+                if (endedId != null && (endedId in hostRefusedActiveTurnIds || endedId in cancelAttemptedTurnIds)) {
+                    unrecoverableStuckTurnIds += endedId
+                    currentSessionUri?.let { unrecoverableStuckTurnBySession[it] = endedId }
+                    _state.update { s -> s.copy(stuckTurnId = endedId, unrecoverableStuckTurnId = endedId, errorMessage = null) }
+                    onHostTurnUnrecoverable?.invoke(null, endedId)
                     return
                 }
             }
@@ -2362,6 +2730,17 @@ class AhpSessionClient(
             trackedClientSeqs = dispatchedSeqs
         )
 
+        val actionTurnId = action["turnId"]?.jsonPrimitive?.contentOrNull
+        if (actionTurnId != null && channel == currentChatUri) {
+            lastTurnActionId = actionTurnId
+            lastTurnActionAtMs = System.currentTimeMillis()
+        }
+        val watched = watchedTurnId
+        if (watched != null && actionTurnId == watched) {
+            watchedTurnActivityAtMs = System.currentTimeMillis()
+            if (_state.value.stuckTurnId == watched) _state.update { it.copy(stuckTurnId = null) }
+        }
+
         if (handleExtraChannelAction(channel, action, params["serverSeq"]?.jsonPrimitive?.longOrNull)) return
 
         val actionType = action["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -2417,6 +2796,10 @@ class AhpSessionClient(
                         val approval = cfgObj["approvalMode"]?.jsonPrimitive?.contentOrNull
                         val effApproval = cfgObj["effectiveApprovalMode"]?.jsonPrimitive?.contentOrNull
                         val effTier = cfgObj["effectiveAutoTier"]?.jsonPrimitive?.contentOrNull
+                        synchronized(configRollbacks) {
+                            if (mode != null) rejectedConfigValues["mode"]?.remove(mode)
+                            if (approval != null) rejectedConfigValues["approvalMode"]?.remove(approval)
+                        }
                         _state.update { s ->
                             s.copy(
                                 sessionMode = mode ?: s.sessionMode,
@@ -2429,6 +2812,9 @@ class AhpSessionClient(
                         val key = action["key"]?.jsonPrimitive?.contentOrNull
                         val value = action["value"]?.jsonPrimitive?.contentOrNull.orEmpty()
                         if (key != null) {
+                            synchronized(configRollbacks) {
+                                rejectedConfigValues[key]?.remove(value)
+                            }
                             _state.update { s ->
                                 when (key) {
                                     "mode" -> s.copy(sessionMode = value)
@@ -2494,7 +2880,7 @@ class AhpSessionClient(
                         } else s.githubReferences
                         val consumedId = if (hasConsumedSteering) (consumedSteeringEl as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } else null
                         val nextPending = if (consumedId != null) s.pendingMessages.filterNot { it.id == consumedId } else s.pendingMessages
-                        val nextSteeringNotice = if (consumedId != null) "插队引导已被模型读取" else s.steeringConsumedNotice
+                        val nextSteeringNotice = if (consumedId != null) "插队消息已被模型读取" else s.steeringConsumedNotice
                         val nextBgHintCount = if (hasBgHint) AhpParser.parseBackgroundTasksHintCount(bgHintEl) else s.backgroundTaskHintCount
 
                         if (hasCompaction) {

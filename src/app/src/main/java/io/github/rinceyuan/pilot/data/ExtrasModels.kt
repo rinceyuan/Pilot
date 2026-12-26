@@ -40,7 +40,12 @@ data class RetryableSend(
     /** This turn already is the automatic resend; another failure is surfaced instead of retried. */
     val isRetry: Boolean = false,
     /** Resends must keep it: the pin is cleared once the first send went out. */
-    val sentModel: SentModelChoice? = null
+    val sentModel: SentModelChoice? = null,
+    /**
+     * Sent as a new turn only to check whether the turn the phone showed as running still runs; if the host
+     * refuses, it is resent into that turn as steering (true) or queued (false), as the user chose.
+     */
+    val asSteering: Boolean? = null
 )
 
 data class AutoTierOption(

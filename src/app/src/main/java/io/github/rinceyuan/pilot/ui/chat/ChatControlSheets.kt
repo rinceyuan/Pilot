@@ -363,6 +363,7 @@ internal fun SessionControlBottomSheet(
     onSelectAutoTier: (String?) -> Unit = {},
     onOpenAutomations: () -> Unit = {},
     onOpenChangeset: () -> Unit,
+    onRequestRestartHost: () -> Unit = {},
     onRequestDispose: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -950,6 +951,20 @@ internal fun SessionControlBottomSheet(
 
             HorizontalDivider(color = GhColors.Border)
 
+            // Host Recovery: Restart AHP host process in place to unstick zombie turns while preserving original session
+            val canRestartHost = liveState.phase == io.github.rinceyuan.pilot.data.ConnectionPhase.CONNECTED
+            OutlinedButton(
+                onClick = onRequestRestartHost,
+                enabled = canRestartHost,
+                border = BorderStroke(1.dp, GhColors.Yellow.copy(alpha = if (canRestartHost) 0.7f else 0.25f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = GhColors.Yellow),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(if (canRestartHost) "重启宿主机以恢复原会话" else "重启宿主机（需实时连接）")
+            }
+
             // Host Emergency Action: Repair Sandbox
             OutlinedButton(
                 onClick = onRepairSandbox,
@@ -961,6 +976,8 @@ internal fun SessionControlBottomSheet(
                 Spacer(Modifier.width(8.dp))
                 Text("修复宿主机沙箱环境")
             }
+
+            Spacer(Modifier.height(4.dp))
 
             // Dispose Remote Session
             OutlinedButton(

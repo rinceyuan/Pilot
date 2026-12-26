@@ -213,6 +213,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                 turns.toMutableList().apply {
                     this[existingIdx] = this[existingIdx].copy(
                         isActive = true,
+                        state = null,
                         userText = text.ifBlank { this[existingIdx].userText },
                         modelId = modelId ?: this[existingIdx].modelId,
                         modelReasoningEffort = modelReasoningEffort ?: this[existingIdx].modelReasoningEffort,
@@ -249,7 +250,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                 } else {
                     turn.parts + parsed
                 }
-                turn.copy(parts = newParts, isActive = true)
+                turn.copy(parts = newParts, isActive = turn.runsOnUpdate())
             }
         }
 
@@ -281,7 +282,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                 } else {
                     parts.add(ChatPart.Markdown(id = partId ?: "delta-${System.nanoTime()}", content = chunk))
                 }
-                turn.copy(parts = parts, isActive = true)
+                turn.copy(parts = parts, isActive = turn.runsOnUpdate())
             }
         }
 
@@ -333,7 +334,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                 else -> ToolCallStatus.RUNNING
             }
 
-            updateTurn(turns, id) { turn ->
+            updateTurn(turns, id, createIfMissing = type != "chat/toolCallComplete") { turn ->
                 val parts = turn.parts.toMutableList()
                 val idx = parts.indexOfFirst { it is ChatPart.ToolCall && it.id == callId }
                 if (idx >= 0) {
@@ -404,7 +405,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                         )
                     )
                 }
-                turn.copy(parts = parts, isActive = true)
+                turn.copy(parts = parts, isActive = if (type == "chat/toolCallComplete") turn.runsOnUpdate() else true)
             }
         }
 
@@ -577,7 +578,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                 } else {
                     parts.add(ChatPart.Reasoning(id = partId ?: "reasoning-${System.nanoTime()}", content = chunk))
                 }
-                turn.copy(parts = parts, isActive = true)
+                turn.copy(parts = parts, isActive = turn.runsOnUpdate())
             }
         }
 
@@ -609,7 +610,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                         output = if (chunk.isNotEmpty()) (old.output + chunk).take(maxOut) else old.output
                     )
                 }
-                turn.copy(parts = parts, isActive = true)
+                turn.copy(parts = parts, isActive = turn.runsOnUpdate())
             }
         }
 
@@ -633,9 +634,13 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
             val errMsg = AhpExtrasParser.turnErrorMessage(action)
             // Earlier turns still marked active missed their own end action (only one turn runs at a time).
             val endedIdx = if (turnId != null) turns.indexOfFirst { it.id == turnId } else -1
-            val turns = if (endedIdx > 0) {
-                turns.mapIndexed { i, t -> if (i < endedIdx && t.isActive) t.copy(isActive = false) else t }
-            } else turns
+            val turns = when {
+                endedIdx > 0 -> turns.mapIndexed { i, t -> if (i < endedIdx && t.isActive) t.copy(isActive = false) else t }
+                // The host ended a turn this list holds under another id (or not at all): only one turn runs, so
+                // the one still running here is that turn. A later action of a really running one revives it.
+                endedIdx < 0 && turnId != null -> turns.map { if (it.isActive && it.state == null) it.copy(isActive = false) else it }
+                else -> turns
+            }
 
             updateTurn(turns, id) { turn ->
                 val settledStatus = when {
@@ -858,8 +863,18 @@ private fun updateTurn(
     return if (idx >= 0) {
         turns.toMutableList().apply { this[idx] = transform(this[idx]) }
     } else if (createIfMissing) {
-        turns + transform(ChatTurn(id = turnId, isActive = true))
+        // An update that adds nothing (e.g. a late tool result for a turn this list does not hold) would leave an
+        // invisible turn "running" forever: the chat kept showing "Copilot 正在执行" after the reply had ended.
+        val created = transform(ChatTurn(id = turnId, isActive = true))
+        if (created.parts.isEmpty() && created.userText.isBlank()) turns else turns + created
     } else {
         turns
     }
 }
+
+/**
+ * Whether a content update keeps (or makes) this turn running. A turn the host already ended stays ended: a late
+ * update after its end action revived it, and with no further end action the chat showed "running" until restart.
+ * A turn whose end is unknown (no state, e.g. its running flag was only cleared locally) runs again.
+ */
+private fun ChatTurn.runsOnUpdate(): Boolean = isActive || state == null
