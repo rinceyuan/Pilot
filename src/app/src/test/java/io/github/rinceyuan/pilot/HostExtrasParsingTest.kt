@@ -110,6 +110,17 @@ class HostExtrasParsingTest {
         val hidden = items.getValue("host:nas:s2")
         assertEquals("NAS · 仅本机隐藏", hidden.source)
         assertFalse(hidden.archivedOnHost)
+        assertTrue(hidden.live)
+        assertFalse(joined.live)
+        // What is still live on a host comes first, ahead of a more recently archived cloud task.
+        val ordered = io.github.rinceyuan.pilot.ui.buildArchivedSessionItems(
+            archivedTasks = tasks,
+            cloudSessions = cloud,
+            hostSessions = listOf(nas to listOf(host("s1", "archived"), host("s2", "idle"), host("s4", "in_progress"))),
+            removedKeys = setOf("s2", "s4"),
+            hostNameFor = { null }
+        ).map { it.key }
+        assertEquals(listOf("host:nas:s4", "host:nas:s2", "task:t1"), ordered)
     }
 
     @Test

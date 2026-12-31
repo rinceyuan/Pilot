@@ -106,7 +106,12 @@ data class ArchivedSessionItem(
     val hostEnvId: String? = null,
     val hostSession: SessionSummary? = null,
     val archivedOnHost: Boolean = false
-)
+) {
+    /** Listed by its online host as a usable session (not archived there): restoring it gives a live chat at once. */
+    val live: Boolean get() = hostSession != null && !archivedOnHost &&
+        (hostSession.state == "idle" || hostSession.state == "in_progress")
+    val running: Boolean get() = live && hostSession?.state == "in_progress"
+}
 
 data class ArchivedBrowserState(
     val loading: Boolean = true,
@@ -6875,9 +6880,15 @@ internal fun buildArchivedSessionItems(
             }
         }
     }
-    return items.values.sortedByDescending { item ->
-        (parseIsoInstantOrNull(item.archivedAt) ?: parseIsoInstantOrNull(item.updatedAt))?.toEpochMilli() ?: Long.MIN_VALUE
-    }
+    // What is still live on a host comes first (running, then online): that is what one looks for to bring back.
+    return items.values.sortedWith(
+        compareByDescending<ArchivedSessionItem> { it.running }
+            .thenByDescending { it.live }
+            .thenByDescending { item ->
+                (parseIsoInstantOrNull(item.archivedAt) ?: parseIsoInstantOrNull(item.updatedAt))?.toEpochMilli()
+                    ?: Long.MIN_VALUE
+            }
+    )
 }
 
 /** Newest activity first (last update, else creation; unknown last). Stable, so ties keep their order. */

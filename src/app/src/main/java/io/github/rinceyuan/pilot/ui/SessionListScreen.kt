@@ -1075,6 +1075,11 @@ private fun ArchivedSessionsSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val liveCount = browser.items.count { it.live }
+    // Opens on the sessions still live on a host, the ones usually looked for; 全部 shows the rest.
+    var onlyLive by remember { mutableStateOf<Boolean?>(null) }
+    val showOnlyLive = onlyLive ?: (liveCount > 0)
+    val shown = if (showOnlyLive) browser.items.filter { it.live } else browser.items
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -1099,6 +1104,20 @@ private fun ArchivedSessionsSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = GhColors.TextSecondary
             )
+            if (!browser.loading && browser.items.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = showOnlyLive,
+                        onClick = { onlyLive = true },
+                        label = { Text("在线 ($liveCount)") }
+                    )
+                    FilterChip(
+                        selected = !showOnlyLive,
+                        onClick = { onlyLive = false },
+                        label = { Text("全部 (${browser.items.size})") }
+                    )
+                }
+            }
             (browser.notes + browser.errors.map { "加载失败 · $it" }).forEach { line ->
                 Text(
                     text = line,
@@ -1119,8 +1138,8 @@ private fun ArchivedSessionsSheet(
                         Text("正在加载…", color = GhColors.TextSecondary, style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                browser.items.isEmpty() -> Text(
-                    text = "没有可恢复的会话",
+                shown.isEmpty() -> Text(
+                    text = if (browser.items.isEmpty()) "没有可恢复的会话" else "没有在线的会话，点「全部」查看其余",
                     color = GhColors.TextSecondary,
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(vertical = 24.dp).align(Alignment.CenterHorizontally)
@@ -1129,7 +1148,7 @@ private fun ArchivedSessionsSheet(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(browser.items, key = { it.key }) { item ->
+                    items(shown, key = { it.key }) { item ->
                         ArchivedSessionRow(
                             item = item,
                             restoring = item.key in browser.restoringKeys,
@@ -1144,16 +1163,29 @@ private fun ArchivedSessionsSheet(
 
 @Composable
 private fun ArchivedSessionRow(item: ArchivedSessionItem, restoring: Boolean, onRestore: () -> Unit) {
+    // Same marks as the session list: green running, blue live on its host.
+    val accent = when {
+        item.running -> GhColors.Green
+        item.live -> GhColors.Primary
+        else -> null
+    }
     Surface(
         color = GhColors.Bg,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, GhColors.Border),
+        border = BorderStroke(1.dp, accent?.copy(alpha = if (item.running) 0.8f else 0.45f) ?: GhColors.Border),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(accent ?: GhColors.TextSecondary.copy(alpha = 0.5f))
+            )
+            Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = item.title,
@@ -1165,6 +1197,7 @@ private fun ArchivedSessionRow(item: ArchivedSessionItem, restoring: Boolean, on
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = listOfNotNull(
+                        if (item.running) "运行中" else if (item.live) "在线" else null,
                         item.source,
                         formatLastSeen(item.updatedAt)?.let { "更新于 $it" },
                         formatLastSeen(item.archivedAt)?.let { "归档于 $it" }
