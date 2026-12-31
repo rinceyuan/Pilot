@@ -2241,7 +2241,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         deferredUnsubscribeJob?.cancel()
         prewarmRetryJob?.cancel()
         // A reply held for another chat's connection would never go out: return it to that chat's draft.
-        _uiState.value.deferredSend?.takeIf { it.sessionKey != session.id }?.let { cancelDeferredSend() }
+        _uiState.value.deferredSend?.takeIf { it.sessionKey != session.id }?.let { returnDeferredSendToDraft("切换了会话") }
         session.environmentId?.takeIf { it.isNotBlank() }?.let { envId ->
             synchronized(recentlyOpenedHostIds) {
                 recentlyOpenedHostIds.remove(envId)
@@ -3480,7 +3480,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             recentlyOpenedSessions.note(it.id, System.currentTimeMillis())
             tokenStore.setRecentlyOpenedSessions(recentlyOpenedSessions.entries())
         }
-        cancelDeferredSend()
+        // Leaving before it connected: the held reply was put back silently and looked sent (device: a reply held at
+        // 11:08:25, the chat left 0.6 s later, never sent). Say so.
+        returnDeferredSendToDraft("还没连上就离开了会话")
         pendingDeepLinkSessionId = null
         pendingNewSessionModel = null
         readOnlyAwaitingHostId = null
