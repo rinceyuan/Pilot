@@ -1083,7 +1083,8 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                 historyTaskId = historyTaskId,
                 reuseExistingConnection = false,
                 isConfirmedOversized = isConfirmedOversized,
-                acceptEmptyHistory = acceptEmptyHistory
+                acceptEmptyHistory = acceptEmptyHistory,
+                hostChatModifiedAt = hostChatModifiedAt
             )
         }
         return false
@@ -1422,6 +1423,21 @@ internal fun cloudHistoryFillsGap(
     return history.any { it.id == firstAfter.id }
 }
 
+/**
+ * The gap card left after [history] arrived for a chat showing [current] with a gap after [gap]. Only a history holding
+ * the first live turn after the gap fills it: a lagging cloud copy (all its turns already on screen) cleared the card
+ * anyway and left the hole unmarked for good. With no turn after the gap yet nothing shows a hole, and a fresh download
+ * ([fetched]) closes it as before.
+ */
+internal fun remainingUnsyncedGap(
+    gap: String?,
+    history: List<io.github.rinceyuan.pilot.data.ChatTurn>,
+    current: List<io.github.rinceyuan.pilot.data.ChatTurn>,
+    fetched: Boolean
+): String? = gap?.takeUnless {
+    history.isNotEmpty() && (cloudHistoryFillsGap(history, current, it) || (fetched && current.lastOrNull()?.id == it))
+}
+
 internal fun cloudHistoryJoins(
     saved: List<io.github.rinceyuan.pilot.data.ChatTurn>,
     current: List<io.github.rinceyuan.pilot.data.ChatTurn>
@@ -1607,9 +1623,7 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
                     isOversizedWithoutHistory = merged.isEmpty(),
                     historyBackfillMissing = historicalTurns.isEmpty() && fetchFailed,
                     cloudHistoryOnDemand = false,
-                    unsyncedAfterTurnId = s.unsyncedAfterTurnId?.takeUnless {
-                        historicalTurns.isNotEmpty() && (fetched || cloudHistoryFillsGap(historicalTurns, s.turns, it))
-                    },
+                    unsyncedAfterTurnId = remainingUnsyncedGap(s.unsyncedAfterTurnId, historicalTurns, s.turns, fetched),
                     turnsNextCursor = s.turnsNextCursor.takeUnless {
                         historicalTurns.isNotEmpty() && it == io.github.rinceyuan.pilot.data.TRIMMED_HISTORY_CURSOR
                     }
@@ -2078,7 +2092,8 @@ suspend fun AhpSessionClient.attachToSession(
                 historyTaskId = historyTaskId,
                 reuseExistingConnection = false,
                 isConfirmedOversized = definitiveRelayDrop,
-                acceptEmptyHistory = true
+                acceptEmptyHistory = true,
+                hostChatModifiedAt = hostChatModifiedAt
             )
             if (bypassed) {
                 recordSlowSnapshotBypass(chatUri, definitiveRelayDrop)

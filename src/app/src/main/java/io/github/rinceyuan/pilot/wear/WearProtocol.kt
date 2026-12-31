@@ -366,12 +366,20 @@ object WearProtocol {
             }
         }
         .joinToString("\n")
-        .replace(IMAGE, "$1")
-        .replace(LINK, "$1")
-        .replace(STRONG, "$2")
-        .replace(EMPHASIS_STAR, "$1")
-        .replace(EMPHASIS_UNDERSCORE, "$1")
-        .replace("`", "")
+        .let { body ->
+            // Inline code keeps its text as is: `__init__.py` and `**kwargs` lost their underscores and stars to the
+            // emphasis rules below.
+            val spans = ArrayList<String>()
+            INLINE_CODE.replace(body) { m -> spans += m.groupValues[1]; "\uE000${spans.size - 1}\uE001" }
+                .replace(IMAGE, "$1")
+                .replace(LINK, "$1")
+                .replace(STRONG_STARS, "$1")
+                .replace(STRONG_UNDERSCORES, "$1")
+                .replace(EMPHASIS_STAR, "$1")
+                .replace(EMPHASIS_UNDERSCORE, "$1")
+                .replace("`", "")
+                .replace(CODE_SPAN_MARK) { m -> spans[m.groupValues[1].toInt()] }
+        }
         .replace(HTML_TAG, " ")
         .let(::bandSafeSymbols)
 
@@ -404,7 +412,10 @@ object WearProtocol {
     private val BULLET = Regex("^\\s*[-*+]\\s+")
     private val IMAGE = Regex("!\\[([^\\]]*)]\\([^)]*\\)")
     private val LINK = Regex("\\[([^\\]]*)]\\([^)]*\\)")
-    private val STRONG = Regex("(\\*\\*|__)(?=\\S)(.+?)(?<=\\S)\\1")
+    private val INLINE_CODE = Regex("`([^`\\n]+)`")
+    private val CODE_SPAN_MARK = Regex("\uE000(\\d+)\uE001")
+    private val STRONG_STARS = Regex("\\*\\*(?=\\S)(.+?)(?<=\\S)\\*\\*")
+    private val STRONG_UNDERSCORES = Regex("(?<![\\w_])__(?=\\S)(.+?)(?<=\\S)__(?![\\w_])")
     private val EMPHASIS_STAR = Regex("(?<![\\w*])\\*(?=\\S)([^*\\n]+?)(?<=\\S)\\*(?![\\w*])")
     private val EMPHASIS_UNDERSCORE = Regex("(?<![\\w_])_(?=\\S)([^_\\n]+?)(?<=\\S)_(?![\\w_])")
     private val HTML_TAG = Regex("</?(br|p|div|span|b|i|em|strong|code|sub|sup)\\s*/?>", RegexOption.IGNORE_CASE)

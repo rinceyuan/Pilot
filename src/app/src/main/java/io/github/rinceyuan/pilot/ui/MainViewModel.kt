@@ -663,14 +663,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val now = System.currentTimeMillis()
         if (now - (alertDetailStartedAt[key] ?: 0L) < ALERT_DETAIL_DEDUP_MS) return
         alertDetailStartedAt[key] = now
-        alertFillsInFlight += alert.sessionId
+        val fillKey = "${alert.sessionId}:${alert.attention.name}"
+        alertFillsInFlight += fillKey
         viewModelScope.launch {
             var filled = false
             try {
                 filled = fillCrossHostAlertDetailNow(alert, now)
             } finally {
-                alertFillsInFlight -= alert.sessionId
-                if (!filled) releasePendingBandAlert(alert.sessionId)
+                alertFillsInFlight -= fillKey
+                if (!filled) releasePendingBandAlert(alert.sessionId, alert.attention.name)
             }
         }
     }
@@ -717,7 +718,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             update = true
         )
         // The phone alert was gone (opened, dismissed), so the update passed nothing on: the band still gets the text.
-        releasePendingBandAlert(alert.sessionId, detail)
+        releasePendingBandAlert(alert.sessionId, alert.attention.name, detail)
         refreshSessionLastLine(alert.sessionId)
         return true
     }
@@ -2272,6 +2273,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val token = tokenStore.token ?: return
         deferredUnsubscribeJob?.cancel()
         prewarmRetryJob?.cancel()
+        // A network switch's reconnect of the chat shown before must not replace the one the user opens now.
+        if (!fromAutoReconnect) networkChangeJob?.cancel()
         // A reply held for another chat's connection would never go out: return it to that chat's draft.
         _uiState.value.deferredSend?.takeIf { it.sessionKey != session.id }?.let { returnDeferredSendToDraft("切换了会话") }
         session.environmentId?.takeIf { it.isNotBlank() }?.let { envId ->
@@ -3526,6 +3529,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             held.sessionKey == _uiState.value.activeSessionSummary?.id &&
             (held.sessionUri == null || held.sessionUri == liveState.value.sessionUri)
         if (keepSending && held != null) sendHeldReplyAfterLeaving(held) else returnDeferredSendToDraft("还没连上就离开了会话")
+        networkChangeJob?.cancel()
         pendingDeepLinkSessionId = null
         pendingNewSessionModel = null
         readOnlyAwaitingHostId = null
@@ -5126,10 +5130,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * and filled in ~6 s later (fillCrossHostAlertDetail); the band only ever got the generic one (device: every 已完成
      * went out 5-6 s before its text was filled), so it waits for the text, or sends the generic one after a while.
      */
-    private val pendingBandAlerts = java.util.concurrent.ConcurrentHashMap<String, Job>()
-    private val pendingBandAlertTexts = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+    private val pendingBandAlerts = java.util.concurrent.ConcurrentHashMap<String, PendingBandAlert>()
 
-    /** Sessions whose alert text is being fetched (catch-ups run one at a time, so a later one waits its turn). */
+    /**
+     * [kind] is the alert's SessionAttention name: a session can go from 待处理 to 已完成 while the first alert's text
+     * is still being fetched, and that text (待批准：…) must not go out under the second alert's title.
+     */
+    private class PendingBandAlert(val kind: String, val title: String, val body: String, val job: Job)
+
+    private fun bandAlertKind(title: String): String =
+        if (title.contains("已完成")) SessionAttention.COMPLETED.name else SessionAttention.NEEDS_ATTENTION.name
+
+    /** "sessionId:kind" of alerts whose text is being fetched (catch-ups run one at a time, so later ones wait). */
     private val alertFillsInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /**
@@ -5137,12 +5149,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * nothing concluded): its band notification goes out now instead of after the full wait (device: all 9 of an
      * hour waited 12 s for nothing on mobile data).
      */
-    private fun releasePendingBandAlert(sessionId: String, text: String? = null) {
-        val job = pendingBandAlerts.remove(sessionId) ?: return
-        job.cancel()
-        val (title, generic) = pendingBandAlertTexts.remove(sessionId) ?: return
+    private fun releasePendingBandAlert(sessionId: String, kind: String, text: String? = null) {
+        val pending = pendingBandAlerts[sessionId]?.takeIf { it.kind == kind } ?: return
+        if (!pendingBandAlerts.remove(sessionId, pending)) return
+        pending.job.cancel()
         if (text == null) diagnosticsLog.record("Wear", "notify text not coming: generic")
-        sendBandAlert(title, text ?: generic, sessionId)
+        sendBandAlert(pending.title, text ?: pending.body, sessionId)
     }
 
     private fun applyBandAlertSink() {
@@ -5150,31 +5162,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             { title, body, sessionId, text ->
                 when {
                     sessionId == null || text == CopilotIslandService.Companion.BandAlertText.FINAL -> {
-                        sessionId?.let { pendingBandAlerts.remove(it)?.cancel() }
+                        sessionId?.let { pendingBandAlerts.remove(it)?.job?.cancel() }
                         sendBandAlert(title, body, sessionId)
                     }
                     text == CopilotIslandService.Companion.BandAlertText.FILLED -> {
-                        // Only a waiting one: the text of an alert already sent (or skipped) is not sent again.
-                        if (pendingBandAlerts.remove(sessionId)?.also { it.cancel() } != null) sendBandAlert(title, body, sessionId)
+                        // Only a waiting one of this alert: the text of one already sent (or skipped) is not sent again.
+                        val kind = bandAlertKind(title)
+                        val pending = pendingBandAlerts[sessionId]?.takeIf { it.kind == kind }
+                        if (pending != null && pendingBandAlerts.remove(sessionId, pending)) {
+                            pending.job.cancel()
+                            sendBandAlert(title, body, sessionId)
+                        }
                     }
                     else -> {
-                        pendingBandAlerts.remove(sessionId)?.cancel()
-                        pendingBandAlertTexts[sessionId] = title to body
+                        // A newer alert of the session replaces a waiting one (待处理 then 已完成: only 已完成 goes out).
+                        pendingBandAlerts.remove(sessionId)?.job?.cancel()
+                        val kind = bandAlertKind(title)
+                        lateinit var entry: PendingBandAlert
                         val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
                             val waitStartedAt = System.currentTimeMillis()
                             delay(BAND_ALERT_TEXT_WAIT_MS)
                             // Four alerts at once: each catch-up took 4-6 s in turn, and the last text came 0.2 s after
                             // its band notification had gone out generic (device). A fill still on its way is waited for.
-                            while (sessionId in alertFillsInFlight &&
+                            while ("$sessionId:$kind" in alertFillsInFlight &&
                                 System.currentTimeMillis() - waitStartedAt < BAND_ALERT_TEXT_MAX_WAIT_MS
                             ) delay(500)
-                            val self = coroutineContext[Job]
-                            if (self != null && pendingBandAlerts.remove(sessionId, self)) {
+                            if (pendingBandAlerts.remove(sessionId, entry)) {
                                 diagnosticsLog.record("Wear", "notify text not filled in ${BAND_ALERT_TEXT_WAIT_MS / 1000} s: generic")
                                 sendBandAlert(title, body, sessionId)
                             }
                         }
-                        pendingBandAlerts[sessionId] = job
+                        entry = PendingBandAlert(kind, title, body, job)
+                        pendingBandAlerts[sessionId] = entry
                         job.start()
                     }
                 }
@@ -6420,6 +6439,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 return@launch
                             }
                             diagnosticsLog.record(CONN_LOG_TAG, "network switch: live socket not answering; reconnecting")
+                        }
+                        // The probe took up to 3 s: the user may have left this chat or opened another meanwhile.
+                        _uiState.value.let { now ->
+                            if (now.screen != AppScreen.CHAT || now.activeSessionSummary?.id != session.id) return@launch
                         }
                         autoReconnectAttempts = 0
                         autoReconnectJob?.cancel()

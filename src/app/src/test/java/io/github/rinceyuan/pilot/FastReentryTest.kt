@@ -7,6 +7,7 @@ import io.github.rinceyuan.pilot.network.cloudHistoryJoins
 import io.github.rinceyuan.pilot.network.shouldAttemptFastResume
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -145,5 +146,12 @@ class FastReentryTest {
         assertTrue(io.github.rinceyuan.pilot.network.cloudHistoryFillsGap(reachesLive, current, "c2"))
         assertFalse(io.github.rinceyuan.pilot.network.cloudHistoryFillsGap(stopsShort, current, "c2"))
         assertFalse("no live turn yet: nothing proves the gap closed", io.github.rinceyuan.pilot.network.cloudHistoryFillsGap(reachesLive, current.take(2), "c2"))
+
+        // A downloaded copy that lags the host (no live turn in it) keeps the card while live turns follow the gap.
+        val gapAfter = { g: String, h: List<ChatTurn>, c: List<ChatTurn>, f: Boolean -> io.github.rinceyuan.pilot.network.remainingUnsyncedGap(g, h, c, f) }
+        assertEquals("c2", gapAfter("c2", stopsShort, current, true))
+        assertNull(gapAfter("c2", reachesLive, current, true))
+        assertNull("nothing after the gap yet: a download closes it", gapAfter("c2", stopsShort, current.take(2), true))
+        assertEquals("a saved copy proves nothing there", "c2", gapAfter("c2", stopsShort, current.take(2), false))
     }
 }
