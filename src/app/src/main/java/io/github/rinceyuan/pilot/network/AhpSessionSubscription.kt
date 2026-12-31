@@ -465,6 +465,7 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
     fallbackTitle: String
 ): Boolean = connectMutex.withLock {
     val prevClientId = reconnectClientIdFor(env.id) ?: return@withLock false
+    val idleMin = hostIdleMs(env.id, reconnectTickets[env.id]?.atMs ?: 0L) / 60_000
     val prevSeq = lastSeenServerSeq.get()
     if (prevSeq <= 0L) return@withLock false
     // Another host than the last authenticated one: its models and default directory come from its last
@@ -654,7 +655,7 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
         throw ce
     } catch (t: Throwable) {
         Log.w("AhpClient", "Fast reconnect unavailable (${t.message}), falling back to full connect")
-        onDiagEvent?.invoke("AhpPerf", "fastReconnect fallback env=${env.id} crossHost=$crossHost (${t.message})")
+        onDiagEvent?.invoke("AhpPerf", "fastReconnect fallback env=${env.id} crossHost=$crossHost idle=${idleMin}min (${t.message?.take(80)})")
         // The host may no longer know this client id; the full connect records a fresh one.
         reconnectTickets.remove(env.id)
         runCatching { ws?.close(1000, "fast reconnect fallback") }
@@ -2694,6 +2695,7 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
 internal suspend fun AhpSessionClient.tryFastPrewarm(token: String, env: EnvironmentInfo): Boolean = connectMutex.withLock {
     if (webSocket != null && connectedEnvId == env.id) return@withLock true
     val clientId = reconnectClientIdFor(env.id) ?: return@withLock false
+    val idleMin = hostIdleMs(env.id, reconnectTickets[env.id]?.atMs ?: 0L) / 60_000
     val profile = hostProfiles[env.id] ?: return@withLock false
     val hpkeKey = env.findAuthHpkeKey() ?: return@withLock false
     val resumeSeq = synchronized(sessionSnapshotCacheLock) {
@@ -2769,7 +2771,7 @@ internal suspend fun AhpSessionClient.tryFastPrewarm(token: String, env: Environ
         closeSocketInternal()
         throw ce
     } catch (t: Throwable) {
-        onDiagEvent?.invoke("AhpPerf", "prewarm fastReconnect fallback env=${env.id} (${t.message})")
+        onDiagEvent?.invoke("AhpPerf", "prewarm fastReconnect fallback env=${env.id} idle=${idleMin}min (${t.message?.take(80)})")
         reconnectTickets.remove(env.id)
         runCatching { ws?.close(1000, "prewarm fast reconnect fallback") }
         closeSocketInternal()

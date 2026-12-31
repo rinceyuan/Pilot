@@ -894,6 +894,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ahpClient.seedReplayDrops(tokenStore.getReplayDrops())
         ahpClient.onReplayDropsChanged = { drops -> tokenStore.setReplayDrops(drops) }
         ahpClient.onPrewarmProbeClientIdsChanged = { ids -> tokenStore.setPrewarmProbeClientIds(ids) }
+        ahpClient.seedProbeResumeUnsupported(tokenStore.getProbeResumeUnsupported())
+        ahpClient.onProbeResumeUnsupportedChanged = { marks -> tokenStore.setProbeResumeUnsupported(marks) }
         // A chat whose cloud history was empty may still get one exported later; ask again after a day.
         ahpClient.onHistoryUnavailable = { chatUri -> tokenStore.addHistoryUnavailableChat(chatUri, 24 * 60 * 60_000L) }
         recentlyOpenedSessions.restore(tokenStore.getRecentlyOpenedSessions())

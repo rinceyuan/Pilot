@@ -506,4 +506,49 @@ class PinnedSessionRefreshTest {
             host.close()
         }
     }
+
+    @Test
+    fun prewarmTheHostCutsOff_isNotRetriedUntilOpened_andTheOpenSkipsTheHotReplay() = runBlocking {
+        val host = FakeAhpHost("cut")
+        val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
+        try {
+            host.snapshotTurns += host.turn("t1", "first", "m1" to "reply 1")
+            withTimeout(15_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Chat") }
+            client.cacheCurrentSessionSnapshot()
+            client.unsubscribeCurrent()
+            delay(150L)
+            host.beforeAnswer = { method, _ -> if (method == "reconnect") { host.relayClose(); true } else false }
+            assertNull(withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) })
+            assertTrue("an open goes straight to the full subscribe", client.hotReplayRecentlyFailed(host.sessionUri))
+
+            val reconnects = host.receivedMethods().count { it == "reconnect" }
+            assertNull(withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) })
+            assertEquals("not retried before an open", reconnects, host.receivedMethods().count { it == "reconnect" })
+        } finally {
+            runCatching { client.closeAllParkedConnections("test end") }
+            runCatching { client.closeSocketInternal() }
+            host.close()
+        }
+    }
+
+    @Test
+    fun resumeTicketsExpireByIdleTime_andOnlyAFreshProbeIdRefusedMarksTheHost() {
+        val host = FakeAhpHost("idle")
+        val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
+        try {
+            val now = System.currentTimeMillis()
+            client.reconnectTickets["h1"] = AhpSessionClient.ReconnectTicket("c1", now - 3 * 60 * 60_000L)
+            client.hostAliveAtMs["h1"] = now - 5 * 60_000L
+            assertEquals("connected 5 min ago", "c1", client.reconnectClientIdFor("h1"))
+            client.hostAliveAtMs["h1"] = now - 72 * 60_000L
+            assertNull("idle 72 min: the host forgot it", client.reconnectClientIdFor("h1"))
+
+            client.noteProbeResumeRefused("h2", idAgeMs = 64 * 60_000L)
+            assertTrue("an old id was only forgotten", client.probeResumeSupported("h2"))
+            client.noteProbeResumeRefused("h2", idAgeMs = 2 * 60_000L)
+            assertFalse(client.probeResumeSupported("h2"))
+        } finally {
+            host.close()
+        }
+    }
 }

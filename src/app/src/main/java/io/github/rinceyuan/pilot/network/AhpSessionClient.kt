@@ -468,11 +468,12 @@ class AhpSessionClient(
     fun exportReconnectState(): String = kotlinx.serialization.json.buildJsonObject {
         val now = System.currentTimeMillis()
         for ((envId, ticket) in reconnectTickets) {
-            if (now - ticket.atMs > RECONNECT_TICKET_MAX_AGE_MS) continue
+            val idleMs = hostIdleMs(envId, ticket.atMs)
+            if (idleMs > RECONNECT_TICKET_MAX_AGE_MS) continue
             val profile = hostProfiles[envId] ?: continue
             put(envId, kotlinx.serialization.json.buildJsonObject {
                 put("clientId", ticket.clientId)
-                put("at", ticket.atMs)
+                put("at", now - idleMs)
                 put("dir", profile.defaultDirectory)
                 put("models", kotlinx.serialization.json.buildJsonArray {
                     profile.availableModels.forEach { m ->
@@ -521,13 +522,29 @@ class AhpSessionClient(
     }
 
     internal fun reconnectClientIdFor(envId: String): String? {
-        if (lastReconnectEnvId == envId) lastReconnectClientId?.let { return it }
-        val ticket = reconnectTickets[envId] ?: return null
-        if (System.currentTimeMillis() - ticket.atMs > RECONNECT_TICKET_MAX_AGE_MS) {
-            reconnectTickets.remove(envId, ticket)
+        val ticket = reconnectTickets[envId]
+        val id = (if (lastReconnectEnvId == envId) lastReconnectClientId else null) ?: ticket?.clientId ?: return null
+        val idleMs = hostIdleMs(envId, ticket?.atMs ?: 0L)
+        if (idleMs > RECONNECT_TICKET_MAX_AGE_MS) {
+            if (ticket != null && reconnectTickets.remove(envId, ticket)) {
+                onDiagEvent?.invoke("AhpPerf", "resume skipped env=$envId: idle ${idleMs / 60_000} min, the host forgot the client")
+            }
             return null
         }
-        return ticket.clientId
+        return id
+    }
+
+    /**
+     * When each host's connection (current or parked) last showed life: a frame, or its socket closing. A host keeps
+     * a closed client's state for a while only (device: resumes after <=6 min idle worked, all after >=72 min got
+     * -32008, each costing ~2.5 s before the full handshake).
+     */
+    internal val hostAliveAtMs = ConcurrentHashMap<String, Long>()
+
+    /** How long [envId]'s connection has been gone; 0 while its socket is open. */
+    internal fun hostIdleMs(envId: String, ticketAtMs: Long): Long {
+        if ((webSocket != null && connectedEnvId == envId) || parkedPool.containsKey(envId)) return 0L
+        return (System.currentTimeMillis() - maxOf(ticketAtMs, hostAliveAtMs[envId] ?: 0L)).coerceAtLeast(0L)
     }
 
     /**
@@ -823,18 +840,46 @@ class AhpSessionClient(
     internal fun probeResumeSupported(envId: String): Boolean =
         System.currentTimeMillis() - (probeResumeUnsupportedAtMs[envId] ?: 0L) > PROBE_RESUME_UNSUPPORTED_MS
 
-    /** Takes the host's probe client id if still fresh enough to resume. */
-    internal fun takePrewarmProbeClientId(envId: String): String? {
+    /** Takes the host's probe client id and its age if still fresh enough to resume. */
+    internal fun takePrewarmProbeClientId(envId: String): Pair<String, Long>? {
         val (id, at) = prewarmProbeClientIds.remove(envId) ?: return null
         // The saved copy goes too: after a restart it would offer this id again even if this resume fails.
         onPrewarmProbeClientIdsChanged?.invoke(prewarmProbeClientIds.toMap())
-        return id.takeIf { System.currentTimeMillis() - at < RECONNECT_TICKET_MAX_AGE_MS }
+        val ageMs = System.currentTimeMillis() - at
+        return (id to ageMs).takeIf { ageMs < RECONNECT_TICKET_MAX_AGE_MS }
     }
+
+    /** Persists [probeResumeUnsupportedAtMs]: lost on a restart, the next probe tried the host again (device). */
+    @Volatile var onProbeResumeUnsupportedChanged: ((Map<String, Long>) -> Unit)? = null
+
+    fun seedProbeResumeUnsupported(marks: Map<String, Long>) {
+        val now = System.currentTimeMillis()
+        marks.forEach { (env, at) -> if (env.isNotBlank() && now - at < PROBE_RESUME_UNSUPPORTED_MS) probeResumeUnsupportedAtMs[env] = at }
+    }
+
+    /**
+     * A probe resume of [envId] answered -32008. Only a fresh id says the host keeps no probe state: an old one was
+     * merely forgotten (device: a host resumed probes fine, then refused one idle for an hour and was off for 24 h).
+     */
+    internal fun noteProbeResumeRefused(envId: String, idAgeMs: Long) {
+        if (idAgeMs >= PROBE_RESUME_FRESH_MS) return
+        probeResumeUnsupportedAtMs[envId] = System.currentTimeMillis()
+        onProbeResumeUnsupportedChanged?.invoke(probeResumeUnsupportedAtMs.toMap())
+    }
+
+    /**
+     * Sessions whose prewarm replay the host cut off (closed the relay), and when: each retry cost 10-23 s (device: 3
+     * of 3 on one chat). Not prewarmed again until the session is opened, which caches it anew.
+     */
+    internal val prewarmReplayDroppedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /** Logout / cache clear: nothing of the old login may be resumed. */
     fun forgetPrewarmProbeClients() {
         prewarmProbeClientIds.clear()
         onPrewarmProbeClientIdsChanged?.invoke(emptyMap())
+        probeResumeUnsupportedAtMs.clear()
+        onProbeResumeUnsupportedChanged?.invoke(emptyMap())
+        prewarmReplayDroppedAtMs.clear()
     }
 
     /** True on a metered (mobile) network: the cloud history is then only downloaded when the user asks for it. */
@@ -2029,6 +2074,7 @@ class AhpSessionClient(
         stopAhpKeepAliveTimer()
         closeAuthGap(deliver = false)
         val ws = webSocket
+        if (ws != null) connectedEnvId?.let { hostAliveAtMs[it] = System.currentTimeMillis() }
         webSocket = null
         connectedEnvId = null
         currentClientId = null
@@ -2362,6 +2408,7 @@ class AhpSessionClient(
 
     private fun closeParked(p: ParkedConnection, reason: String) {
         if (!parkedPool.remove(p.env.id, p)) return
+        hostAliveAtMs[p.env.id] = System.currentTimeMillis()
         runCatching { p.pingTimer.cancel() }
         runCatching { p.ws.close(1000, "parked socket $reason") }
         onDiagEvent?.invoke("AhpPerf", "closed parked socket env=${p.env.id} reason=$reason")
@@ -2387,6 +2434,7 @@ class AhpSessionClient(
         // Only sequenced group messages come from the host; relay acks prove nothing about it.
         val conn = parkedPool.values.firstOrNull { it.ws === ws }
         conn?.lastInboundAtMs?.set(System.currentTimeMillis())
+        conn?.let { hostAliveAtMs[it.env.id] = System.currentTimeMillis() }
         conn?.lastSequenceId?.accumulateAndGet(seqId) { a, b -> maxOf(a, b) }
         ws.send(buildJsonObject {
             put("type", "sequenceAck")
@@ -2717,6 +2765,7 @@ class AhpSessionClient(
     /** An exception escaping OkHttp's onMessage tears the socket down; one unexpected frame must not do that. */
     private fun handleIncomingFrameSafely(ws: WebSocket, raw: String) {
         receivedFrameChars.addAndGet(raw.length.toLong())
+        connectedEnvId?.let { hostAliveAtMs[it] = System.currentTimeMillis() }
         try {
             handleIncomingFrame(ws, raw)
         } catch (e: Exception) {
@@ -3749,8 +3798,10 @@ internal const val SCREEN_OFF_PARKED_KEEP = 3
         internal const val REPLAY_DROP_MEMORY_MS = 7 * 24 * 60 * 60_000L
         /** A socket left on a network that is still up acks within a round trip; a stalled one costs this wait. */
         internal const val NETWORK_SWITCH_PROBE_TIMEOUT_MS = 3_000L
-        /** A host's client id older than this is not offered to `reconnect` (its host state may be gone). */
-        internal const val RECONNECT_TICKET_MAX_AGE_MS = 3 * 60 * 60_000L
+        /** A host's client id idle longer than this is not offered to `reconnect` (see [hostAliveAtMs]). */
+        internal const val RECONNECT_TICKET_MAX_AGE_MS = 60 * 60_000L
+        /** A probe id rejected with -32008 younger than this means the host does not resume probes at all. */
+        internal const val PROBE_RESUME_FRESH_MS = 15 * 60_000L
         /** Azure Web PubSub keeps a dropped reliable connection's session for about a minute. */
         internal const val AWPS_RESUME_WINDOW_MS = 55_000L
         internal const val STREAMING_CHUNK_GAP_MS = 20_000L

@@ -174,6 +174,13 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
     val cached = loadCachedSessionSnapshot(sessionUri) ?: return null
     if (!cached.canIncrementalReplayFor(env.id)) return null
     val chatUri = cached.chatUri ?: return null
+    prewarmReplayDroppedAtMs[sessionUri]?.let { droppedAt ->
+        if (cached.cachedAtMs <= droppedAt) {
+            onDiagEvent?.invoke("PinnedPrewarm", "skipped $sessionUri: the host cut off its last prewarm, waits for an open")
+            return null
+        }
+        prewarmReplayDroppedAtMs.remove(sessionUri, droppedAt)
+    }
 
     val startMemGen = snapshotCacheGeneration.get()
     val startDiskGen = snapshotDiskCache?.writeGeneration(sessionUri)
@@ -216,7 +223,8 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         return Triple(reply, gate, clientId)
     }
     return try {
-        val resumeId = takePrewarmProbeClientId(env.id)?.takeIf { probeResumeSupported(env.id) }
+        val resumeTicket = takePrewarmProbeClientId(env.id)?.takeIf { probeResumeSupported(env.id) }
+        val resumeId = resumeTicket?.first
         var resumed = resumeId != null
         val (result, gateToken, probeClientId) = try {
             connectAndReplay(resumeId)
@@ -224,8 +232,11 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
             throw ce
         } catch (t: Throwable) {
             if (resumeId == null) throw t
-            onDiagEvent?.invoke("PinnedPrewarm", "probe resume failed env=${env.id} (${t.message}); full handshake")
-            if (t.message.orEmpty().contains("-32008")) probeResumeUnsupportedAtMs[env.id] = System.currentTimeMillis()
+            onDiagEvent?.invoke(
+                "PinnedPrewarm",
+                "probe resume failed env=${env.id} idAge=${(resumeTicket?.second ?: 0L) / 60_000}min (${t.message?.take(80)}); full handshake"
+            )
+            if (t.message.orEmpty().contains("-32008")) noteProbeResumeRefused(env.id, resumeTicket?.second ?: Long.MAX_VALUE)
             resumed = false
             probe.discardReplayGate()
             probe.closeSocketInternal()
@@ -365,6 +376,11 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         throw ce
     } catch (t: Throwable) {
         Log.d("PinnedPrewarm", "Prewarm skipped for $sessionUri: ${t.message}")
+        if (t is RelayClosedException) {
+            // The host cuts off this backlog: an open would wait for the same cut before its full subscribe.
+            prewarmReplayDroppedAtMs[sessionUri] = System.currentTimeMillis()
+            hotReplayFailedAtMs[sessionUri] = System.currentTimeMillis()
+        }
         // Only Logcat had these: a failed resume followed by nothing in the diagnostics log (device) left no trace.
         onDiagEvent?.invoke(
             "PinnedPrewarm",

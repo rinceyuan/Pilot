@@ -632,6 +632,19 @@ class TokenStore internal constructor(
         prefs.edit { if (set.isEmpty()) remove(KEY_PREWARM_PROBE_CLIENT_IDS) else putStringSet(KEY_PREWARM_PROBE_CLIENT_IDS, set) }
     }
 
+    /** Host id to when it refused a fresh probe resume; see AhpSessionClient.noteProbeResumeRefused. */
+    fun getProbeResumeUnsupported(): Map<String, Long> =
+        prefs.getStringSet(KEY_PROBE_RESUME_UNSUPPORTED, emptySet()).orEmpty().mapNotNull { entry ->
+            val env = entry.substringBefore('|')
+            val at = entry.substringAfter('|', "").toLongOrNull() ?: return@mapNotNull null
+            if (env.isNotBlank()) env to at else null
+        }.toMap()
+
+    fun setProbeResumeUnsupported(marks: Map<String, Long>) {
+        val set = marks.entries.take(16).mapTo(LinkedHashSet()) { "${it.key}|${it.value}" }
+        prefs.edit { if (set.isEmpty()) remove(KEY_PROBE_RESUME_UNSUPPORTED) else putStringSet(KEY_PROBE_RESUME_UNSUPPORTED, set) }
+    }
+
     /** Session URI to (replay backlog the host dropped, when); see AhpSessionClient.replayDrops. */
     fun getReplayDrops(): Map<String, Pair<Long, Long>> =
         prefs.getStringSet(KEY_REPLAY_DROPS, emptySet()).orEmpty().mapNotNull { entry ->
@@ -683,6 +696,7 @@ class TokenStore internal constructor(
             remove(KEY_PREWARM_PROBE_CLIENT_IDS)
             remove(KEY_RECONNECT_STATE)
             remove(KEY_REPLAY_DROPS)
+            remove(KEY_PROBE_RESUME_UNSUPPORTED)
             remove("disposed_sessions")
             remove(KEY_PINNED_OBSERVED_STATES)
             remove(KEY_PENDING_PINNED_ATTENTION)
@@ -752,6 +766,7 @@ class TokenStore internal constructor(
         internal const val KEY_PREWARM_PROBE_CLIENT_IDS = "prewarm_probe_client_ids_v1"
         internal const val KEY_RECONNECT_STATE = "reconnect_state_v1"
         internal const val KEY_REPLAY_DROPS = "replay_drops_v1"
+        internal const val KEY_PROBE_RESUME_UNSUPPORTED = "probe_resume_unsupported_v1"
         internal const val KEY_PARKED_CONNECTION_LIMIT = "parked_connection_limit_v1"
         internal const val KEY_STEER_BY_DEFAULT = "steer_by_default_v1"
         internal const val KEY_LAST_CREATE_SESSION_MODE = "last_create_session_mode_v1"
