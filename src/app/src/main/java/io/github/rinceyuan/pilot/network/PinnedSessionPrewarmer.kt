@@ -185,7 +185,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
     val startMemGen = snapshotCacheGeneration.get()
     val startDiskGen = snapshotDiskCache?.writeGeneration(sessionUri)
 
-    val probe = AhpSessionClient(wsHttp, api, json)
+    val probe = AhpSessionClient(wsHttp, api, json).also { it.socketNetwork = socketNetwork }
     val startedAtMs = System.currentTimeMillis()
     // Resumes the previous probe's client (AWPS reconnect, no initialize / authenticate first) like the main
     // client's fast reconnect: every prewarm used to open a brand-new client with the full handshake.

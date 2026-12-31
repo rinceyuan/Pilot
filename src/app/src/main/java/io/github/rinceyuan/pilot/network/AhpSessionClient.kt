@@ -904,7 +904,7 @@ class AhpSessionClient(
         // The saved copy goes too: after a restart it would offer this id again even if this resume fails.
         onPrewarmProbeClientIdsChanged?.invoke(prewarmProbeClientIds.toMap())
         val ageMs = System.currentTimeMillis() - at
-        return (id to ageMs).takeIf { ageMs < RECONNECT_TICKET_MAX_AGE_MS }
+        return (id to ageMs).takeIf { ageMs < resumeIdleLimitMs(envId) }
     }
 
     /** Persists [probeResumeUnsupportedAtMs]: lost on a restart, the next probe tried the host again (device). */
@@ -920,7 +920,8 @@ class AhpSessionClient(
      * merely forgotten (device: a host resumed probes fine, then refused one idle for an hour and was off for 24 h).
      */
     internal fun noteProbeResumeRefused(envId: String, idAgeMs: Long) {
-        if (idAgeMs >= PROBE_RESUME_FRESH_MS) return
+        // An old id was forgotten: that age is the host's limit for the main client's ids too (device: 55 min).
+        if (idAgeMs >= PROBE_RESUME_FRESH_MS) return noteResumeRefused(envId, idAgeMs, "-32008")
         probeResumeUnsupportedAtMs[envId] = System.currentTimeMillis()
         onProbeResumeUnsupportedChanged?.invoke(probeResumeUnsupportedAtMs.toMap())
     }
@@ -950,6 +951,26 @@ class AhpSessionClient(
 
     /** Cloud history downloads wait for a tap: on mobile data, unless the user allowed them there. */
     internal fun historyDownloadsDeferred(): Boolean = !autoDownloadHistoryOnMetered && isMeteredNetwork()
+
+    /**
+     * When set, new host sockets open over this network: mobile data while the Wi-Fi keeps dropping (device: a weak
+     * Wi-Fi dropped 3 times in 7 min, each time taking every socket opened on it down; the mobile ones stayed).
+     */
+    @Volatile var socketNetwork: android.net.Network? = null
+    @Volatile private var socketNetworkClient: Pair<android.net.Network, OkHttpClient>? = null
+
+    internal fun socketClient(): OkHttpClient {
+        val network = socketNetwork ?: return wsHttp
+        socketNetworkClient?.takeIf { it.first == network }?.let { return it.second }
+        val client = wsHttp.newBuilder()
+            .socketFactory(network.socketFactory)
+            .dns(object : okhttp3.Dns {
+                override fun lookup(hostname: String): List<java.net.InetAddress> = network.getAllByName(hostname).toList()
+            })
+            .build()
+        socketNetworkClient = network to client
+        return client
+    }
 
     /** Characters received on this client's sockets (~bytes: frames are JSON, mostly ASCII); sizes a prewarm. */
     internal val receivedFrameChars = java.util.concurrent.atomic.AtomicLong()
@@ -1352,7 +1373,7 @@ class AhpSessionClient(
 
         // 0 = connecting, 1 = opened, 2 = abandoned (timed out / failed / cancelled before the handshake finished)
         val openState = java.util.concurrent.atomic.AtomicInteger(0)
-        val ws = wsHttp.newWebSocket(request, object : WebSocketListener() {
+        val ws = socketClient().newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (!openState.compareAndSet(0, 1)) {
                     webSocket.cancel()
@@ -1539,7 +1560,7 @@ class AhpSessionClient(
                 .header("Sec-WebSocket-Protocol", subprotocol)
                 .build()
             val attemptState = resumeOpenState
-            ws = wsHttp.newWebSocket(req, object : WebSocketListener() {
+            ws = socketClient().newWebSocket(req, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     if (!attemptState.compareAndSet(0, 1)) {
                         webSocket.cancel()

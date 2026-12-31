@@ -566,6 +566,9 @@ class PinnedSessionRefreshTest {
 
             client.noteProbeResumeRefused("h2", idAgeMs = 64 * 60_000L)
             assertTrue("an old id was only forgotten", client.probeResumeSupported("h2"))
+            assertEquals("64 min is past the default limit anyway", AhpSessionClient.RECONNECT_TICKET_MAX_AGE_MS, client.resumeIdleLimitMs("h2"))
+            client.noteProbeResumeRefused("h5", idAgeMs = 20 * 60_000L)
+            assertEquals(20 * 60_000L, client.resumeIdleLimitMs("h5"))
             client.noteProbeResumeRefused("h2", idAgeMs = 2 * 60_000L)
             assertFalse(client.probeResumeSupported("h2"))
         } finally {
