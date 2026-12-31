@@ -157,6 +157,14 @@ internal suspend fun AhpSessionClient.prewarmPinnedSessionSnapshot(
                 ?.takeIf { System.currentTimeMillis() - it.cachedAtMs < PREWARM_REUSE_MS }
                 ?.let { return@withLock it }
         }
+        // Opened meanwhile: a caller waiting on this lock (an alert-text fill) started a new probe right after the
+        // open cancelled the first, competing with the open for the host again.
+        sessionOpenedAtMs[sessionUri]?.let { openedAt ->
+            if (System.currentTimeMillis() - openedAt < PREWARM_AFTER_OPEN_MS) {
+                onDiagEvent?.invoke("PinnedPrewarm", "skipped $sessionUri: the session is being opened")
+                return@withLock null
+            }
+        }
         // A probe that just failed is not repeated at once: device, an alert-text fill started a second 12 s
         // timeout right after the prewarm's, still holding the host when the user opened the session.
         prewarmFailedAtMs[sessionUri]?.let { failedAt ->
@@ -188,8 +196,18 @@ private val prewarmProbeJobs = java.util.concurrent.ConcurrentHashMap<String, ko
 
 /** The user opens [sessionUri]: its probe would only compete with the open for the same host (device: 33.6 s open). */
 internal fun cancelPrewarmProbe(sessionUri: String) {
+    sessionOpenedAtMs[sessionUri] = System.currentTimeMillis()
     prewarmProbeJobs.remove(sessionUri)?.cancel()
 }
+
+internal fun notePrewarmOpenEnded(sessionUri: String) {
+    sessionOpenedAtMs.remove(sessionUri)
+}
+
+/** Sessions being opened, since when (cancelPrewarmProbe until notePrewarmOpenEnded); no prewarm of them starts. */
+private val sessionOpenedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+private const val PREWARM_AFTER_OPEN_MS = 30_000L
 
 /** When each session's last prewarm failed (a timeout, the relay closed, ...). */
 private val prewarmFailedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -324,13 +342,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         if (hostRestarted) {
             // Invalidate pre-restart seqs on the main client's cache too (preserving preview turns) so
             // later prewarms and attaches do not keep trying dead sequence numbers from the old host PID.
-            synchronized(sessionSnapshotCacheLock) {
-                for (entry in sessionSnapshotCache.entries) {
-                    if (entry.value.envId == env.id) {
-                        entry.setValue(entry.value.copy(lastServerSeq = 0L))
-                    }
-                }
-            }
+            invalidateHostSeqs(env.id)
         }
         if (resultType != "replay" || cached.sessionUri in missing || chatUri in missing || hostRestarted) {
             probe.discardReplayGate(gateToken)
@@ -362,7 +374,9 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         val finalState = probe._state.value
         val finalTurns = finalState.turns.takeLast(AhpSessionClient.MAX_CACHED_TURNS_PER_SESSION)
         if (finalTurns.isEmpty()) return null
-        val finalSeq = maxOf(probe.lastSeenServerSeq.get(), replayServerSeq ?: 0L, cached.lastServerSeq)
+        // From the replay itself: the probe's shared seq could also count a live frame that slipped in as it closed.
+        val replayedSeq = actions.mapNotNull { it["serverSeq"]?.jsonPrimitive?.longOrNull }.maxOrNull() ?: 0L
+        val finalSeq = maxOf(replayedSeq, replayServerSeq ?: 0L, cached.lastServerSeq)
 
         val resolvedTitle = when {
             !isPlaceholderSessionTitle(finalState.sessionTitle) -> finalState.sessionTitle

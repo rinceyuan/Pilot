@@ -534,6 +534,30 @@ class PinnedSessionRefreshTest {
     }
 
     @Test
+    fun noPrewarmStartsWhileTheSessionIsBeingOpened() = runBlocking {
+        val host = FakeAhpHost("opening")
+        val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
+        try {
+            host.snapshotTurns += host.turn("t1", "first", "m1" to "reply 1")
+            withTimeout(15_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Chat") }
+            client.cacheCurrentSessionSnapshot()
+            client.unsubscribeCurrent()
+            delay(150L)
+            // An open began (it cancels the probe); an alert-text fill waiting for the lock must not start a new one.
+            io.github.rinceyuan.pilot.network.cancelPrewarmProbe(host.sessionUri)
+            val reconnects = host.receivedMethods().count { it == "reconnect" }
+            assertNull(withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) })
+            assertEquals(reconnects, host.receivedMethods().count { it == "reconnect" })
+            io.github.rinceyuan.pilot.network.notePrewarmOpenEnded(host.sessionUri)
+            assertNotNull(withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) })
+        } finally {
+            runCatching { client.closeAllParkedConnections("test end") }
+            runCatching { client.closeSocketInternal() }
+            host.close()
+        }
+    }
+
+    @Test
     fun aResumedProbeWhoseReplayIsCutOff_isNotReplayedAgainAfterAFullHandshake() = runBlocking {
         val host = FakeAhpHost("cut2")
         val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))

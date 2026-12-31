@@ -306,8 +306,14 @@ class PinnedSessionRefreshWorker(
                 previousSnapshotSessions = prevSnapshot?.sessions.orEmpty(),
                 previousPendingAttention = tokenStore.getPendingPinnedAttention()
             )
+            val previousPending = tokenStore.getPendingPinnedAttention()
             tokenStore.savePinnedObservedStates(outcome.updatedObservedStates)
             tokenStore.savePendingPinnedAttention(outcome.updatedPendingAttention)
+            // A session no longer waiting (running again) loses its alert, as in the app (reconcileSessionAttention):
+            // kept, it blocked that session's next alert of the same kind (no sound, nothing on the band).
+            for (id in previousPending.keys - outcome.updatedPendingAttention.keys) {
+                CopilotIslandService.cancelCrossHostSessionAlert(applicationContext, id)
+            }
 
             val envsById = envs.associateBy { it.id }
             for ((session, level) in outcome.newlyTriggered) {

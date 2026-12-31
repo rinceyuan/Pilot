@@ -666,6 +666,11 @@ class TokenStore internal constructor(
 
     fun setBigReplays(values: Map<String, Pair<Long, Long>>) = setCountedStrings(KEY_BIG_REPLAYS, values)
 
+    /** Host id to (when a host restart was noticed, same); see AhpSessionClient.hostSeqResetAtMs. */
+    fun getHostSeqResets(): Map<String, Pair<Long, Long>> = getCountedStrings(KEY_HOST_SEQ_RESETS)
+
+    fun setHostSeqResets(values: Map<String, Pair<Long, Long>>) = setCountedStrings(KEY_HOST_SEQ_RESETS, values)
+
     /** Chat URI to (turns its last cloud history had, when); see AhpSessionClient.staleCloudHistories. */
     fun getStaleCloudHistories(): Map<String, Pair<Long, Long>> = getCountedStrings(KEY_STALE_CLOUD_HISTORIES)
 
@@ -747,6 +752,7 @@ class TokenStore internal constructor(
             remove(KEY_RESUME_IDLE_LIMITS)
             remove(KEY_BIG_REPLAYS)
             remove(KEY_STALE_CLOUD_HISTORIES)
+            remove(KEY_HOST_SEQ_RESETS)
             remove("disposed_sessions")
             remove(KEY_PINNED_OBSERVED_STATES)
             remove(KEY_PENDING_PINNED_ATTENTION)
@@ -821,6 +827,7 @@ class TokenStore internal constructor(
         internal const val KEY_RESUME_IDLE_LIMITS = "resume_idle_limits_v1"
         internal const val KEY_BIG_REPLAYS = "big_replays_v1"
         internal const val KEY_STALE_CLOUD_HISTORIES = "stale_cloud_histories_v1"
+        internal const val KEY_HOST_SEQ_RESETS = "host_seq_resets_v1"
         internal const val KEY_PARKED_CONNECTION_LIMIT = "parked_connection_limit_v1"
         internal const val KEY_STEER_BY_DEFAULT = "steer_by_default_v1"
         internal const val KEY_AUTO_DOWNLOAD_HISTORY_ON_MOBILE = "auto_download_history_on_mobile_v1"

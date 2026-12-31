@@ -383,11 +383,7 @@ internal fun AhpSessionClient.adoptHostSeqAfterReconnect(result: JsonObject, res
         // Cached snapshots of this host carry the old process's seq; a later resume taking their max would jump
         // back to it and skip what the new process sent in between. Keep their turns, drop the seq (seq 0 =
         // no incremental replay from them).
-        synchronized(sessionSnapshotCacheLock) {
-            for (entry in sessionSnapshotCache.entries) {
-                if (entry.value.envId == envId) entry.setValue(entry.value.copy(lastServerSeq = 0L))
-            }
-        }
+        invalidateHostSeqs(envId)
         return true
     }
     updateServerSeq(hostSeq)
@@ -1725,6 +1721,25 @@ suspend fun AhpSessionClient.attachToSession(
     preserveProgress: Boolean = false,
     // Skip AWPS/fast resume and the delta-replay shortcut so a live-only chat gets its full transcript
     reloadFullHistory: Boolean = false
+) {
+    try {
+        attachToSessionImpl(token, env, sessionUri, fallbackTitle, forceReconnect, historyTaskId, preserveProgress, reloadFullHistory)
+    } finally {
+        // Prewarms of it wait only while it is being opened (cancelPrewarmProbe).
+        notePrewarmOpenEnded(sessionUri)
+    }
+}
+
+private suspend fun AhpSessionClient.attachToSessionImpl(
+    token: String,
+    env: EnvironmentInfo,
+    sessionUri: String,
+    fallbackTitle: String,
+    forceReconnect: Boolean,
+    historyTaskId: String?,
+    preserveProgress: Boolean,
+    // Skip AWPS/fast resume and the delta-replay shortcut so a live-only chat gets its full transcript
+    reloadFullHistory: Boolean
 ) {
     val attachStartMs = System.currentTimeMillis()
     if (cloudHistoryDownload?.let { it.sessionUri != sessionUri } == true) cancelCloudHistoryDownload()

@@ -936,6 +936,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ahpClient.seedBigReplays(tokenStore.getBigReplays())
         ahpClient.onBigReplaysChanged = { values -> tokenStore.setBigReplays(values) }
         ahpClient.seedStaleCloudHistories(tokenStore.getStaleCloudHistories())
+        ahpClient.seedHostSeqResets(tokenStore.getHostSeqResets())
+        ahpClient.onHostSeqResetsChanged = { values -> tokenStore.setHostSeqResets(values) }
         ahpClient.onStaleCloudHistoriesChanged = { values -> tokenStore.setStaleCloudHistories(values) }
         ahpClient.onProbeResumeUnsupportedChanged = { marks -> tokenStore.setProbeResumeUnsupported(marks) }
         // A chat whose cloud history was empty may still get one exported later; ask again after a day.
@@ -1781,6 +1783,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         hydratedCloudLookupAtMs.clear()
         backgroundStatusCheckedAt.clear()
         ahpClient.forgetPrewarmProbeClients()
+        // Set from the settings only: kept across a logout, the next login's client disagreed with its settings.
+        ahpClient.autoDownloadHistoryOnMetered = false
+        ahpClient.configureParking(TokenStore.DEFAULT_PARKED_CONNECTION_LIMIT, TokenStore.DEFAULT_PARKED_CONNECTION_MINUTES)
         lastCloudSessions = emptyList()
         lastActiveTasksSummary = null
         lastActiveTasksAtMs = 0L
@@ -5138,8 +5143,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     private class PendingBandAlert(val kind: String, val title: String, val body: String, val job: Job)
 
-    private fun bandAlertKind(title: String): String =
-        if (title.contains("已完成")) SessionAttention.COMPLETED.name else SessionAttention.NEEDS_ATTENTION.name
+    private fun bandAlertKind(completed: Boolean): String =
+        if (completed) SessionAttention.COMPLETED.name else SessionAttention.NEEDS_ATTENTION.name
 
     /** "sessionId:kind" of alerts whose text is being fetched (catch-ups run one at a time, so later ones wait). */
     private val alertFillsInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -5154,30 +5159,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!pendingBandAlerts.remove(sessionId, pending)) return
         pending.job.cancel()
         if (text == null) diagnosticsLog.record("Wear", "notify text not coming: generic")
-        sendBandAlert(pending.title, text ?: pending.body, sessionId)
+        sendBandAlert(pending.title, text ?: pending.body, sessionId, pending.kind == SessionAttention.COMPLETED.name)
     }
 
     private fun applyBandAlertSink() {
         CopilotIslandService.bandAlertSink = if (tokenStore.wearBridgeEnabled && tokenStore.wearNotifyEnabled) {
-            { title, body, sessionId, text ->
+            { title, body, sessionId, text, completed ->
                 when {
                     sessionId == null || text == CopilotIslandService.Companion.BandAlertText.FINAL -> {
                         sessionId?.let { pendingBandAlerts.remove(it)?.job?.cancel() }
-                        sendBandAlert(title, body, sessionId)
+                        sendBandAlert(title, body, sessionId, completed)
                     }
                     text == CopilotIslandService.Companion.BandAlertText.FILLED -> {
                         // Only a waiting one of this alert: the text of one already sent (or skipped) is not sent again.
-                        val kind = bandAlertKind(title)
+                        val kind = bandAlertKind(completed)
                         val pending = pendingBandAlerts[sessionId]?.takeIf { it.kind == kind }
                         if (pending != null && pendingBandAlerts.remove(sessionId, pending)) {
                             pending.job.cancel()
-                            sendBandAlert(title, body, sessionId)
+                            sendBandAlert(title, body, sessionId, completed)
                         }
                     }
                     else -> {
                         // A newer alert of the session replaces a waiting one (待处理 then 已完成: only 已完成 goes out).
                         pendingBandAlerts.remove(sessionId)?.job?.cancel()
-                        val kind = bandAlertKind(title)
+                        val kind = bandAlertKind(completed)
                         lateinit var entry: PendingBandAlert
                         val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
                             val waitStartedAt = System.currentTimeMillis()
@@ -5189,7 +5194,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             ) delay(500)
                             if (pendingBandAlerts.remove(sessionId, entry)) {
                                 diagnosticsLog.record("Wear", "notify text not filled in ${BAND_ALERT_TEXT_WAIT_MS / 1000} s: generic")
-                                sendBandAlert(title, body, sessionId)
+                                sendBandAlert(title, body, sessionId, completed)
                             }
                         }
                         entry = PendingBandAlert(kind, title, body, job)
@@ -5201,14 +5206,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else null
     }
 
-    private fun sendBandAlert(title: String, body: String, sessionId: String?) {
+    private fun sendBandAlert(title: String, body: String, sessionId: String?, completed: Boolean) {
         // While Pilot's band app is open it buzzes for these itself (sendWearAlerts): no second notification.
         val now = System.currentTimeMillis()
         // Pilot is on screen: the alert is in front of the user already (device: 23 of 64 band buzzes).
         val onScreen = isAppInForeground && isScreenInteractive
         // A session finishing turn after turn while the user works it buzzed each time (device: 11 in an hour,
         // some under a minute apart); a wait for the user always does.
-        val completed = title.contains("已完成")
         val recentDone = completed && sessionId != null &&
             bandDoneNotifiedAt[sessionId]?.let { now - it < BAND_DONE_REPEAT_MS } == true
         if (onScreen || recentDone) {

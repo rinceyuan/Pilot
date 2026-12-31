@@ -472,6 +472,36 @@ class AhpSessionClient(
     internal fun cloudHistoryStale(chatUri: String): Boolean =
         staleCloudHistories[chatUri]?.let { System.currentTimeMillis() - it.second < REPLAY_DROP_MEMORY_MS } == true
 
+    /**
+     * Per host, when a restart was noticed (its serverSeq went back). Snapshots cached before then carry the old
+     * process's seq; only the ones in memory were reset, so a disk copy (another session of the host, or after a
+     * process restart) resumed from it in the new numbering and skipped what the new process had sent.
+     */
+    internal val hostSeqResetAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    @Volatile var onHostSeqResetsChanged: ((Map<String, Pair<Long, Long>>) -> Unit)? = null
+
+    fun seedHostSeqResets(values: Map<String, Pair<Long, Long>>) {
+        val now = System.currentTimeMillis()
+        values.forEach { (env, v) -> if (now - v.second < REPLAY_DROP_MEMORY_MS) hostSeqResetAtMs[env] = v.second }
+    }
+
+    /** [envId] restarted: no snapshot of it may resume from its old seq, in memory, on disk or loaded later. */
+    internal fun invalidateHostSeqs(envId: String) {
+        hostSeqResetAtMs[envId] = System.currentTimeMillis()
+        onHostSeqResetsChanged?.invoke(hostSeqResetAtMs.mapValues { it.value to it.value })
+        val cleared = synchronized(sessionSnapshotCacheLock) {
+            sessionSnapshotCache.entries.filter { it.value.envId == envId && it.value.lastServerSeq > 0L }.map { entry ->
+                entry.value.copy(lastServerSeq = 0L).also { entry.setValue(it) }
+            }
+        }
+        val disk = snapshotDiskCache ?: return
+        cleared.filter { it.turns.isNotEmpty() }.forEach { c ->
+            val generation = disk.writeGeneration(c.sessionUri)
+            backfillScope.launch { disk.save(c, generation) }
+        }
+    }
+
     internal fun hotReplayRecentlyFailed(sessionUri: String): Boolean =
         hotReplayFailedAtMs[sessionUri]?.let { System.currentTimeMillis() - it < HOT_REPLAY_FAILURE_BACKOFF_MS } == true
 
@@ -690,7 +720,10 @@ class AhpSessionClient(
     suspend fun refreshHostClient(token: String, env: EnvironmentInfo, stillAsleep: () -> Boolean): Boolean {
         // A parked socket the host has not answered for that long is no keep-alive: resume on a fresh one.
         parkedPool[env.id]?.let { closeParked(it, "silent, keep-alive") }
-        return runCatchingActive { tryFastPrewarm(token, env, closeAfterIf = stillAsleep) }.getOrDefault(false)
+        val ok = runCatchingActive { tryFastPrewarm(token, env, closeAfterIf = stillAsleep) }.getOrDefault(false)
+        // Saved at once: a process killed while asleep restored the ticket from screen-off and dropped it as too old.
+        if (ok) onReconnectTicketsChanged?.invoke()
+        return ok
     }
 
     /** How long [envId]'s connection has been gone; 0 while its socket is open. */
@@ -1035,6 +1068,7 @@ class AhpSessionClient(
         resumeIdleLimits.clear()
         bigReplays.clear()
         staleCloudHistories.clear()
+        hostSeqResetAtMs.clear()
         // Also cleared from disk (TokenStore.clearCacheOnly); kept here, the next drop saved them all back.
         replayDrops.clear()
         onReplayDropsChanged?.invoke(emptyMap())
@@ -1876,6 +1910,10 @@ class AhpSessionClient(
         val disk = snapshotDiskCache ?: return null
         val loaded = kotlinx.coroutines.withContext(Dispatchers.IO) {
             disk.load(sessionUri)
+        }?.let { s ->
+            // Cached before its host restarted: the seq counts in the old process's numbering (invalidateHostSeqs).
+            val resetAt = hostSeqResetAtMs[s.envId]
+            if (resetAt != null && s.lastServerSeq > 0L && s.cachedAtMs < resetAt) s.copy(lastServerSeq = 0L) else s
         } ?: return null
         synchronized(sessionSnapshotCacheLock) {
             sessionSnapshotCache[sessionUri] = loaded
@@ -2237,12 +2275,14 @@ class AhpSessionClient(
     }
 
     internal fun closeSocketInternal(preserveAwpsResume: Boolean = false) {
+        val ws = webSocket
+        if (ws != null) connectedEnvId?.let { hostAliveAtMs[it] = System.currentTimeMillis() }
+        // The socket goes first: a frame arriving while the gate is discarded is then dropped (onMessage checks it)
+        // instead of reaching the reducers ungated (a prewarm probe reduces its replay right after closing).
+        webSocket = null
         discardReplayGate()
         stopAhpKeepAliveTimer()
         closeAuthGap(deliver = false)
-        val ws = webSocket
-        if (ws != null) connectedEnvId?.let { hostAliveAtMs[it] = System.currentTimeMillis() }
-        webSocket = null
         connectedEnvId = null
         currentClientId = null
         toHostGroup = null

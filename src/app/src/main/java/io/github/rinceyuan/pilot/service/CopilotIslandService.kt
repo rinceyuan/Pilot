@@ -308,7 +308,7 @@ class CopilotIslandService : Service() {
 
         /** Also receives each attention alert (title, body, its session id if known), e.g. to mirror it to the band. */
         @Volatile
-        var bandAlertSink: ((title: String, body: String, sessionId: String?, text: BandAlertText) -> Unit)? = null
+        var bandAlertSink: ((title: String, body: String, sessionId: String?, text: BandAlertText, completed: Boolean) -> Unit)? = null
 
         @Volatile
         private var isRunning = false
@@ -460,7 +460,7 @@ class CopilotIslandService : Service() {
             if (alertKey == lastAttentionAlertKey && hasPostedAttentionAlert) return
             lastAttentionAlertKey = alertKey
             hasPostedAttentionAlert = true
-            bandAlertSink?.invoke(title, body, sessionId, BandAlertText.FINAL)
+            bandAlertSink?.invoke(title, body, sessionId, BandAlertText.FINAL, false)
             val appCtx = context.applicationContext
             ensureAlertChannel(appCtx)
             val launchIntent = Intent(appCtx, MainActivity::class.java).apply {
@@ -699,11 +699,13 @@ class CopilotIslandService : Service() {
             } else {
                 System.currentTimeMillis().also { crossHostAlertTimes[sessionId] = it }
             }
+            val completed = attention == SessionAttention.COMPLETED
             when {
-                update -> bandAlertSink?.invoke(title, body, sessionId, BandAlertText.FILLED)
+                update -> bandAlertSink?.invoke(title, body, sessionId, BandAlertText.FILLED, completed)
                 !flapped -> bandAlertSink?.invoke(
                     title, body, sessionId,
-                    if (detail.isNullOrBlank()) BandAlertText.PENDING else BandAlertText.FINAL
+                    if (detail.isNullOrBlank()) BandAlertText.PENDING else BandAlertText.FINAL,
+                    completed
                 )
             }
 
@@ -738,8 +740,8 @@ class CopilotIslandService : Service() {
             } else if (removedKey != null) {
                 flapCancelledCrossHostAlerts[sessionId] = removedKey to System.currentTimeMillis()
             }
-            val removed = removedKey != null
-            if (!removed && !force) return
+            // Not known to this process (posted by an earlier one, or by the worker): still taken out of the shade.
+            // Left there, it was adopted as current and the session's next alert of that kind was never posted.
             val nm = context.applicationContext.getSystemService(NotificationManager::class.java)
             runCatching { nm.cancel(crossHostNotificationTag(sessionId), CROSS_HOST_ALERT_BASE_ID) }
         }
