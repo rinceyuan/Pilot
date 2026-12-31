@@ -141,6 +141,19 @@ function charUnits(ch, code) {
   return 0.54
 }
 
+function isLatinWord(text) {
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) >= 256 || text.charAt(i) === ' ') return false
+  }
+  return true
+}
+
+function width(text) {
+  let w = 0
+  for (let i = 0; i < text.length; i += 1) w += charUnits(text.charAt(i), text.charCodeAt(i))
+  return w
+}
+
 /**
  * Splits `text` into lines of at most `units` (see charUnits); a newline always starts a new line. With `keepEnd`,
  * more than `max` lines keep the last ones (a reply ends with its conclusion), otherwise the first ones.
@@ -160,11 +173,22 @@ function wrap(text, units, max, keepEnd) {
     }
     // A wrapped line does not start with the space it broke at.
     if (ch === ' ' && !cur) continue
-    const cw = charUnits(ch, s.charCodeAt(i))
+    const code = s.charCodeAt(i)
+    const cw = charUnits(ch, code)
     if (w + cw > units && cur) {
-      lines.push(cur)
-      cur = ''
-      w = 0
+      // A Latin word moves to the next line whole ("t / he" read badly); only a word longer than a line is cut.
+      let carry = ''
+      if (code < 256 && ch !== ' ') {
+        const sp = cur.lastIndexOf(' ')
+        const tail = sp >= 0 ? cur.slice(sp + 1) : ''
+        if (sp > 0 && tail && isLatinWord(tail)) {
+          carry = tail
+          cur = cur.slice(0, sp)
+        }
+      }
+      lines.push(cur.replace(/ +$/, ''))
+      cur = carry
+      w = width(carry)
     }
     cur += ch
     w += cw

@@ -5034,6 +5034,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** When each session's last "已完成" band notification went out. */
+    private val bandDoneNotifiedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     /** The session of the last band notification and when it was sent; see [WearProtocol.listMessage]'s focus. */
     @Volatile private var bandAlertFocus: Pair<String, Long>? = null
 
@@ -5041,8 +5044,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         CopilotIslandService.bandAlertSink = if (tokenStore.wearBridgeEnabled && tokenStore.wearNotifyEnabled) {
             // While Pilot's band app is open it buzzes for these itself (sendWearAlerts): no second notification.
             { title, body, sessionId ->
-                if (!wearBridge.bandActive(WEAR_APP_OPEN_MS)) {
-                    when (bandAlertCoalescer.offer(title, body, System.currentTimeMillis(), sessionId)) {
+                val now = System.currentTimeMillis()
+                // Pilot is on screen: the alert is in front of the user already (device: 23 of 64 band buzzes).
+                val onScreen = isAppInForeground && isScreenInteractive
+                // A session finishing turn after turn while the user works it buzzed each time (device: 11 in an hour,
+                // some under a minute apart); a wait for the user always does.
+                val completed = title.contains("已完成")
+                val recentDone = completed && sessionId != null &&
+                    bandDoneNotifiedAt[sessionId]?.let { now - it < BAND_DONE_REPEAT_MS } == true
+                if (onScreen || recentDone) {
+                    diagnosticsLog.record("Wear", "notify \"${title.take(30)}\" skipped: ${if (onScreen) "Pilot on screen" else "done again within 2 min"}")
+                } else if (!wearBridge.bandActive(WEAR_APP_OPEN_MS)) {
+                    if (completed && sessionId != null) bandDoneNotifiedAt[sessionId] = now
+                    when (bandAlertCoalescer.offer(title, body, now, sessionId)) {
                         io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.DUPLICATE ->
                             diagnosticsLog.record("Wear", "notify \"${title.take(30)}\" skipped: sent already")
                         io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.QUEUED -> Unit
@@ -6346,6 +6360,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val BACKGROUND_WAIT_SETTLE_MS = 15_000L
         /** Opening Pilot on the band this soon after its notification opens that notification's session. */
         private const val BAND_ALERT_FOCUS_MS = 10 * 60_000L
+        private const val BAND_DONE_REPEAT_MS = 2 * 60_000L
         private const val PENDING_HANDED_OFF_TOAST = "这条消息已交给 Copilot，撤不回了；它会在这一轮结束后作为新一轮执行"
         /** A connecting attach whose progress has not changed this long is treated as hung (host `initialize` can take ~45 s). */
         private const val ATTACH_STALL_MS = 75_000L
