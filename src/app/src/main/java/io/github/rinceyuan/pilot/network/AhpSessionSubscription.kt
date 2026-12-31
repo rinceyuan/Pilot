@@ -2402,11 +2402,7 @@ internal fun buildCreateSessionConfig(
 suspend fun AhpSessionClient.discoverHostSessions(token: String, env: EnvironmentInfo): List<SessionSummary> {
     if (webSocket != null && connectedEnvId == env.id) {
         val reused = runCatchingActive {
-            val res = rpcCall(
-                "listSessions",
-                buildJsonObject { put("channel", "ahp-root://") },
-                timeoutMs = 8_000
-            ).jsonObject
+            val res = listSessionsShared(env.id, timeoutMs = 8_000)
             AhpParser.parseHostListSessions(res, env)
         }.getOrNull()
         if (reused != null) {

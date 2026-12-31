@@ -268,9 +268,9 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         }
         if (resultType != "replay" || cached.sessionUri in missing || chatUri in missing || hostRestarted) {
             probe.discardReplayGate(gateToken)
-            Log.d(
+            onDiagEvent?.invoke(
                 "PinnedPrewarm",
-                "Skipped $sessionUri: type=$resultType missing=${missing.size} hostRestarted=$hostRestarted"
+                "skipped $sessionUri: type=$resultType missing=${missing.size} hostRestarted=$hostRestarted resumed=$resumed"
             )
             return null
         }
@@ -337,7 +337,10 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
             cachedAtMs = now
         )
 
-        if (!commitPrewarmedSnapshot(prewarmed, startMemGen, startDiskGen, writeDisk = !unchangedRecently)) return null
+        if (!commitPrewarmedSnapshot(prewarmed, startMemGen, startDiskGen, writeDisk = !unchangedRecently)) {
+            onDiagEvent?.invoke("PinnedPrewarm", "not committed $sessionUri: session opened or cache changed meanwhile")
+            return null
+        }
         onDiagEvent?.invoke(
             "PinnedPrewarm",
             "prewarmed $sessionUri actions=${actions.size} seq=${cached.lastServerSeq}->$finalSeq turns=${finalTurns.size} " +
@@ -348,6 +351,11 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         throw ce
     } catch (t: Throwable) {
         Log.d("PinnedPrewarm", "Prewarm skipped for $sessionUri: ${t.message}")
+        // Only Logcat had these: a failed resume followed by nothing in the diagnostics log (device) left no trace.
+        onDiagEvent?.invoke(
+            "PinnedPrewarm",
+            "failed $sessionUri after ${System.currentTimeMillis() - startedAtMs}ms: ${t.javaClass.simpleName} ${t.message?.take(120)}"
+        )
         null
     } finally {
         runCatching { probe.disconnect(clearDiskCache = false) }

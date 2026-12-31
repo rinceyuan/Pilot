@@ -731,6 +731,24 @@ class AhpSessionClient(
 
     private val hostActiveSessionsReadAtMs = ConcurrentHashMap<String, Long>()
 
+    private val recentListSessions = ConcurrentHashMap<String, Pair<Long, JsonObject>>()
+
+    /**
+     * `listSessions` on the current socket ([envId]'s), answered from a reply under [LIST_SESSIONS_SHARE_MS] old:
+     * a restored socket's refresh and the session list's discovery asked the same host 3 s apart (device).
+     */
+    internal suspend fun listSessionsShared(envId: String, timeoutMs: Long): JsonObject {
+        recentListSessions[envId]?.let { (at, resp) ->
+            if (System.currentTimeMillis() - at < LIST_SESSIONS_SHARE_MS) return resp
+        }
+        val resp = rpcCall("listSessions", buildJsonObject { put("channel", "ahp-root://") }, timeoutMs = timeoutMs).jsonObject
+        if (connectedEnvId == envId) {
+            recentListSessions[envId] = System.currentTimeMillis() to resp
+            hostActiveSessionsReadAtMs[envId] = System.currentTimeMillis()
+        }
+        return resp
+    }
+
     /**
      * Per host, the client id of the last prewarm probe and when it was re-authenticated; the next probe resumes it
      * instead of a full handshake. Older than [RECONNECT_TICKET_MAX_AGE_MS] it is not offered, like the main client's.
@@ -2204,9 +2222,7 @@ class AhpSessionClient(
         ) return
         _state.update { it.copy(hostActiveSessionUris = it.hostActiveSessionUris - envId) }
         backfillScope.launch {
-            val resp = runCatchingActive {
-                rpcCall("listSessions", buildJsonObject { put("channel", "ahp-root://") }, timeoutMs = 10_000).jsonObject
-            }.getOrNull() ?: return@launch
+            val resp = runCatchingActive { listSessionsShared(envId, timeoutMs = 10_000) }.getOrNull() ?: return@launch
             if (connectedEnvId != envId) return@launch
             hostActiveSessionsReadAtMs[envId] = System.currentTimeMillis()
             val uris = AhpParser.parseActiveSessionUris(resp["items"] as? kotlinx.serialization.json.JsonArray)
@@ -3658,6 +3674,7 @@ internal const val SCREEN_OFF_PARKED_KEEP = 3
         /** A relay ack takes one round trip to the relay (well under a second on device); allow for a weak network. */
         internal const val RESTORED_SOCKET_ACK_TIMEOUT_MS = 6_000L
         internal const val HOST_ACTIVE_SESSIONS_FRESH_MS = 2 * 60_000L
+        internal const val LIST_SESSIONS_SHARE_MS = 10_000L
         /** A socket left on a network that is still up acks within a round trip; a stalled one costs this wait. */
         internal const val NETWORK_SWITCH_PROBE_TIMEOUT_MS = 3_000L
         /** A host's client id older than this is not offered to `reconnect` (its host state may be gone). */
