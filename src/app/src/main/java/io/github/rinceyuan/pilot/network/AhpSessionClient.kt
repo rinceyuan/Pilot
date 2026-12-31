@@ -826,6 +826,8 @@ class AhpSessionClient(
     /** Takes the host's probe client id if still fresh enough to resume. */
     internal fun takePrewarmProbeClientId(envId: String): String? {
         val (id, at) = prewarmProbeClientIds.remove(envId) ?: return null
+        // The saved copy goes too: after a restart it would offer this id again even if this resume fails.
+        onPrewarmProbeClientIdsChanged?.invoke(prewarmProbeClientIds.toMap())
         return id.takeIf { System.currentTimeMillis() - at < RECONNECT_TICKET_MAX_AGE_MS }
     }
 
