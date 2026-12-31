@@ -362,7 +362,14 @@ class AhpSessionClient(
         return backlog.takeIf { System.currentTimeMillis() - at < REPLAY_DROP_MEMORY_MS }
     }
 
+    /**
+     * The relay also closes for other reasons (host offline or restarting, same message): only a drop with a backlog
+     * this large is put down to its size. Recorded small, it would keep every later replay of the chat off for a week.
+     */
+    @Volatile internal var replayDropMinBacklog = 1_000L
+
     internal fun recordReplayDrop(sessionUri: String, backlog: Long) {
+        if (backlog < replayDropMinBacklog) return
         // The smallest backlog seen dropped is the one to stay under.
         val prev = replayDropBacklog(sessionUri)
         replayDrops[sessionUri] = (if (prev != null) minOf(prev, backlog) else backlog) to System.currentTimeMillis()

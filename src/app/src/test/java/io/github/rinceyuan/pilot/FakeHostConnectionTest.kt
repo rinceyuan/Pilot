@@ -993,6 +993,7 @@ class FakeHostConnectionTest {
     @Test
     fun replayTheHostDropped_isNotTriedAgainForAsLargeABacklog() {
         val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        client.replayDropMinBacklog = 4 // the fake host's backlogs are a few seqs, real ones thousands
         attach()
         awaitState("on 1") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
         fun busyOnSecond(tag: String) {
