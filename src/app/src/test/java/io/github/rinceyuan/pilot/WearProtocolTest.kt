@@ -171,4 +171,30 @@ class WearProtocolTest {
         assertEquals("a\nb c", WearProtocol.clip("a  \n\n b   c", 99, keepLines = true))
         assertEquals(listOf("项 · 状态\n甲 · 好"), WearProtocol.replyPages("| 项 | 状态 |\n|--|--|\n| 甲 | 好 |"))
     }
+
+    @Test
+    fun bandContent_fitsTheBandsLinesAndBreaksAtSentences() {
+        assertEquals(2, WearProtocol.bandLines("一二三四五六七八九十一二三四"))
+        assertEquals(2, WearProtocol.bandLines("a\n\nb"))
+        assertEquals(1, WearProtocol.bandLines("Build the APK and install it"))
+        assertEquals(2, WearProtocol.bandLines("Build the APK and install it on the phone"))
+
+        // Twenty short list lines take twenty band lines though they are far under the character budget.
+        val list = "前言。\n\n" + (1..20).joinToString("\n") { "- 第${it}项" } + "\n\n结论：完成。"
+        val snippet = WearProtocol.tailSnippet(list)
+        assertEquals(WearProtocol.Snippet("结论：完成。", false), snippet)
+        val cjk = "很长的前文。".repeat(50) + "最后一句。"
+        assertTrue(WearProtocol.bandLines(WearProtocol.tailSnippet(cjk).text) <= WearProtocol.SNIPPET_MAX_LINES)
+
+        val pages = WearProtocol.replyPages("第一句话。".repeat(70))
+        assertTrue(pages.all { it.endsWith("。") && it.length <= WearProtocol.PAGE_CHARS })
+        assertEquals("第一句话。".repeat(70), pages.joinToString(""))
+
+        val body = "开头的背景。".repeat(40) + "最终结论：已推送。"
+        val end = WearProtocol.notifyBody(body, keepEnd = true)
+        assertTrue(end.length <= WearProtocol.NOTIFY_BODY_CHARS && end.startsWith("…开头") && end.endsWith("最终结论：已推送。"))
+        val start = WearProtocol.notifyBody("问题是什么？" + "补充说明。".repeat(60), keepEnd = false)
+        assertTrue(start.length <= WearProtocol.NOTIFY_BODY_CHARS && start.startsWith("问题是什么？") && start.endsWith("。…"))
+        assertEquals("短。", WearProtocol.notifyBody("短。", keepEnd = true))
+    }
 }

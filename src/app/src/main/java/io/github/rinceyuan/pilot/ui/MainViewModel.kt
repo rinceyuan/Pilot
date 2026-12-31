@@ -5056,7 +5056,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     diagnosticsLog.record("Wear", "notify \"${title.take(30)}\" skipped: ${if (onScreen) "Pilot on screen" else "done again within 2 min"}")
                 } else if (!wearBridge.bandActive(WEAR_APP_OPEN_MS)) {
                     if (completed && sessionId != null) bandDoneNotifiedAt[sessionId] = now
-                    when (bandAlertCoalescer.offer(title, body, now, sessionId)) {
+                    val bandBody = io.github.rinceyuan.pilot.wear.WearProtocol.notifyBody(body, keepEnd = completed)
+                    when (bandAlertCoalescer.offer(title, bandBody, now, sessionId)) {
                         io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.DUPLICATE ->
                             diagnosticsLog.record("Wear", "notify \"${title.take(30)}\" skipped: sent already")
                         io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.QUEUED -> Unit

@@ -32,8 +32,13 @@ object WearProtocol {
     const val PAGE_CHARS = 300
     const val MAX_STEP_CHARS = 30
     const val MAX_LAST_LINE_CHARS = 40
-    /** About 16 band lines: what the detail shows of a reply before 查看全文. */
-    const val SNIPPET_BUDGET = 180
+    /** What the detail shows of a reply before 查看全文: at most this many characters and [SNIPPET_MAX_LINES] lines. */
+    const val SNIPPET_BUDGET = MAX_SNIPPET_CHARS
+    /** The band's MAX_SNIPPET_LINES and SNIPPET_UNITS (index.ux): more lines and it cut the start off mid-paragraph. */
+    const val SNIPPET_MAX_LINES = 16
+    const val SNIPPET_LINE_UNITS = 13.0
+    /** What Mi Fitness takes of a band notification's body (WearBridge.notify). */
+    const val NOTIFY_BODY_CHARS = 200
 
     /** Attention, most urgent first; the band sorts and colours by it. */
     const val ATTN_APPROVAL = "approval"
@@ -216,11 +221,93 @@ object WearProtocol {
         put("kind", kind)
     }
 
-    /** The full last reply as plain text, split into pages of [PAGE_CHARS]. */
+    /**
+     * The full last reply as plain text in pages of at most [PAGE_CHARS], each ending at a line or sentence end (else
+     * a space) when one is in its second half: a flat 300-character cut split words and sentences across pages.
+     */
     fun replyPages(reply: String): List<String> {
         // Line breaks kept: the band wraps them, and a page of list items read as one run-on line.
-        val plain = clip(reply, Int.MAX_VALUE, keepLines = true)
-        return if (plain.isEmpty()) emptyList() else plain.chunked(PAGE_CHARS)
+        var rest = clip(reply, Int.MAX_VALUE, keepLines = true)
+        val pages = ArrayList<String>()
+        while (rest.length > PAGE_CHARS) {
+            val cut = pageBreak(rest)
+            pages.add(rest.substring(0, cut).trimEnd())
+            rest = rest.substring(cut).trimStart()
+        }
+        if (rest.isNotEmpty()) pages.add(rest)
+        return pages
+    }
+
+    private fun pageBreak(text: String): Int {
+        val window = text.substring(0, PAGE_CHARS)
+        val min = PAGE_CHARS / 2
+        window.lastIndexOf('\n').takeIf { it >= min }?.let { return it + 1 }
+        window.indexOfLast { it in SENTENCE_ENDS }.takeIf { it >= min }?.let { return it + 1 }
+        window.lastIndexOf(' ').takeIf { it >= min }?.let { return it + 1 }
+        return PAGE_CHARS
+    }
+
+    private const val SENTENCE_ENDS = "。！？；!?;"
+
+    /**
+     * [body] cut to [NOTIFY_BODY_CHARS] for a band notification. A finished session's body is its conclusion, so
+     * [keepEnd] keeps the end from a sentence start (Mi Fitness kept the first 200 and dropped the conclusion).
+     */
+    fun notifyBody(body: String, keepEnd: Boolean): String {
+        if (body.length <= NOTIFY_BODY_CHARS) return body
+        if (!keepEnd) {
+            val head = body.take(NOTIFY_BODY_CHARS - 1)
+            val end = head.indexOfLast { it in SENTENCE_ENDS }
+            return (if (end >= NOTIFY_BODY_CHARS / 2) head.take(end + 1) else head).trimEnd() + "…"
+        }
+        val tail = body.takeLast(NOTIFY_BODY_CHARS - 1)
+        val start = tail.indexOfFirst { it in SENTENCE_ENDS }
+        return "…" + (if (start in 0 until NOTIFY_BODY_CHARS / 2) tail.substring(start + 1) else tail).trimStart()
+    }
+
+    /**
+     * How many lines the band wraps [text] into at [units] per line (index.ux's wrap and charUnits: CJK 1, Latin
+     * about half, a Latin word moved to the next line whole, a newline always a new line).
+     */
+    internal fun bandLines(text: String, units: Double = SNIPPET_LINE_UNITS): Int {
+        var lines = 0
+        var cur = StringBuilder()
+        var w = 0.0
+        for (ch in text) {
+            if (ch == '\n') {
+                if (cur.isNotEmpty()) lines++
+                cur = StringBuilder()
+                w = 0.0
+                continue
+            }
+            if (ch == ' ' && cur.isEmpty()) continue
+            val cw = charUnits(ch)
+            if (w + cw > units && cur.isNotEmpty()) {
+                var carry = ""
+                if (ch.code < 256 && ch != ' ') {
+                    val sp = cur.lastIndexOf(" ")
+                    val tail = if (sp >= 0) cur.substring(sp + 1) else ""
+                    if (sp > 0 && tail.isNotEmpty() && tail.all { it.code < 256 && it != ' ' }) carry = tail
+                }
+                lines++
+                cur = StringBuilder(carry)
+                w = carry.sumOf { charUnits(it) }
+            }
+            cur.append(ch)
+            w += cw
+        }
+        if (cur.isNotEmpty()) lines++
+        return lines
+    }
+
+    private fun charUnits(ch: Char): Double = when {
+        ch.code >= 256 -> 1.0
+        ch in " iljtfr.,:;!|'()[]" -> 0.32
+        ch == 'm' || ch == 'w' -> 0.82
+        ch == 'M' || ch == 'W' -> 0.88
+        ch in 'A'..'Z' -> 0.66
+        ch in '0'..'9' -> 0.56
+        else -> 0.54
     }
 
     fun pageMessage(sid: String, page: Int, pages: List<String>): ByteArray = frame {
@@ -371,10 +458,11 @@ object WearProtocol {
     data class Snippet(val text: String, val complete: Boolean)
 
     /**
-     * The end of [reply] in whole paragraphs (line breaks kept, list markers as ·) within [budget] characters. A last
-     * paragraph longer than that keeps its last whole sentences, so the band never starts in the middle of one.
+     * The end of [reply] in whole paragraphs (line breaks kept, list markers as ·) within [budget] characters and
+     * [maxLines] band lines. A last paragraph longer than that keeps its last whole sentences, so the band never
+     * starts in the middle of one.
      */
-    fun tailSnippet(reply: String, budget: Int = SNIPPET_BUDGET): Snippet {
+    fun tailSnippet(reply: String, budget: Int = SNIPPET_BUDGET, maxLines: Int = SNIPPET_MAX_LINES): Snippet {
         val paragraphs = reply.replace(Regex("```[\\s\\S]*?```"), "\n[代码]\n")
             .split(Regex("\\n\\s*\\n"))
             .map { para ->
@@ -390,7 +478,7 @@ object WearProtocol {
         var used = 0
         for (p in paragraphs.asReversed()) {
             val cost = p.length + if (kept.isEmpty()) 0 else 1
-            if (used + cost > budget) break
+            if (used + cost > budget || bandLines((listOf(p) + kept).joinToString("\n")) > maxLines) break
             kept.add(0, p)
             used += cost
         }
@@ -399,11 +487,12 @@ object WearProtocol {
         val tail = ArrayList<String>()
         var n = 0
         for (s in sentences.asReversed()) {
-            if (n + s.length > budget - 1) break
+            if (n + s.length > budget - 1 || bandLines("…" + (listOf(s) + tail).joinToString("").trimStart()) > maxLines) break
             tail.add(0, s)
             n += s.length
         }
-        val text = if (tail.isEmpty()) paragraphs.last().takeLast(budget - 1) else tail.joinToString("")
+        var text = if (tail.isEmpty()) paragraphs.last().takeLast(budget - 1) else tail.joinToString("")
+        while (text.length > 1 && bandLines("…" + text.trimStart()) > maxLines) text = text.drop(SNIPPET_LINE_UNITS.toInt())
         return Snippet("…" + text.trimStart(), false)
     }
 
