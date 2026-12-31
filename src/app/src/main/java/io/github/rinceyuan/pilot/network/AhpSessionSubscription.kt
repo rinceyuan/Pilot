@@ -1595,7 +1595,7 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
                     isOversizedWithoutHistory = merged.isEmpty(),
                     historyBackfillMissing = historicalTurns.isEmpty() && fetchFailed,
                     cloudHistoryOnDemand = false,
-                    unsyncedAfterTurnId = s.unsyncedAfterTurnId.takeUnless {
+                    unsyncedAfterTurnId = s.unsyncedAfterTurnId?.takeUnless {
                         historicalTurns.isNotEmpty() && (fetched || cloudHistoryFillsGap(historicalTurns, s.turns, it))
                     },
                     turnsNextCursor = s.turnsNextCursor.takeUnless {
