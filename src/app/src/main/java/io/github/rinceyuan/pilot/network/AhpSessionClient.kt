@@ -600,7 +600,7 @@ class AhpSessionClient(
 
     /**
      * Per host, the shortest idle time after which it refused a resume (-32008), and when that was learned: hosts
-     * forget a client after different times (device: one after 22 min, while [RECONNECT_TICKET_MAX_AGE_MS] allowed 60).
+     * forget a client after different times (device: 21-24 min); a learned limit only shortens [RECONNECT_TICKET_MAX_AGE_MS].
      */
     internal val resumeIdleLimits = ConcurrentHashMap<String, Pair<Long, Long>>()
 
@@ -3896,8 +3896,11 @@ internal const val SCREEN_OFF_PARKED_KEEP = 3
         internal const val REPLAY_DROP_MEMORY_MS = 7 * 24 * 60 * 60_000L
         /** A socket left on a network that is still up acks within a round trip; a stalled one costs this wait. */
         internal const val NETWORK_SWITCH_PROBE_TIMEOUT_MS = 3_000L
-        /** A host's client id idle longer than this is not offered to `reconnect` (see [hostAliveAtMs]). */
-        internal const val RECONNECT_TICKET_MAX_AGE_MS = 60 * 60_000L
+        /**
+         * A host's client id idle longer than this is not offered to `reconnect` (see [hostAliveAtMs]); a host's learned
+         * limit can only be shorter. Device: resumes after <=6 min idle worked, every host refused after 21-24 min.
+         */
+        internal const val RECONNECT_TICKET_MAX_AGE_MS = 20 * 60_000L
         /** A probe id rejected with -32008 younger than this means the host does not resume probes at all. */
         internal const val PROBE_RESUME_FRESH_MS = 15 * 60_000L
         /** A refusal after less idle than this is not learned as the host's limit (it restarted, or similar). */
