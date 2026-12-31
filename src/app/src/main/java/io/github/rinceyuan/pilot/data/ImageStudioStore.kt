@@ -39,6 +39,7 @@ class ImageStudioStore(context: Context) {
         // Backward-compat fields from v1 single-reference schema
         val sourceBlob: String? = null,
         val sourceLabel: String? = null,
+        val resultBlobs: List<String> = emptyList(),
         val resultBlob: String? = null,
         val errorMessage: String? = null
     )
@@ -82,6 +83,9 @@ class ImageStudioStore(context: Context) {
                             listOf(StudioReferenceImage(bytes = bytes, mimeType = detectMime(bytes), label = t.sourceLabel ?: "参考图"))
                         }.orEmpty()
                     }
+                    val results = t.resultBlobs.mapNotNull { readBlob(it) }.ifEmpty {
+                        listOfNotNull(readBlob(t.resultBlob))
+                    }
                     ImageStudioTurn(
                         id = t.id,
                         prompt = t.prompt,
@@ -89,7 +93,7 @@ class ImageStudioStore(context: Context) {
                         isEdit = t.isEdit,
                         sizeLabel = t.sizeLabel,
                         sourceImages = turnRefs,
-                        resultBytes = readBlob(t.resultBlob),
+                        resultImages = results,
                         isLoading = false,
                         errorMessage = t.errorMessage
                     )
@@ -127,8 +131,10 @@ class ImageStudioStore(context: Context) {
                             referencedBlobs.add(blob)
                             StoredRef(id = r.id, blob = blob, mimeType = r.mimeType, label = r.label)
                         }
-                        val resExt = if (t.resultBytes?.let { detectMime(it) } == "image/jpeg") "jpg" else "png"
-                        val resBlob = writeBlob("res_${t.id}.$resExt", t.resultBytes)?.also { referencedBlobs.add(it) }
+                        val resBlobs = t.resultImages.mapIndexedNotNull { idx, bytes ->
+                            val resExt = if (detectMime(bytes) == "image/jpeg") "jpg" else "png"
+                            writeBlob("res_${t.id}_$idx.$resExt", bytes)?.also { referencedBlobs.add(it) }
+                        }
                         StoredTurn(
                             id = t.id,
                             prompt = t.prompt,
@@ -136,7 +142,7 @@ class ImageStudioStore(context: Context) {
                             isEdit = t.isEdit,
                             sizeLabel = t.sizeLabel,
                             sourceRefs = turnRefs,
-                            resultBlob = resBlob,
+                            resultBlobs = resBlobs,
                             errorMessage = t.errorMessage
                         )
                     },

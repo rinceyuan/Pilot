@@ -23,10 +23,18 @@ data class ImageStylePreset(
     val generatePromptSuffix: String
 )
 
-enum class ImageAspectOption(val label: String, val apiSize: String) {
-    SQUARE("1:1 方形", "1024x1024"),
-    LANDSCAPE("横版 3:2", "1536x1024"),
-    PORTRAIT("竖版 2:3", "1024x1536")
+enum class ImageAspectOption(val label: String, val shortLabel: String, val apiSize: String) {
+    SQUARE("1:1 方形", "1:1", "1024x1024"),
+    LANDSCAPE("3:2 横版", "3:2", "1536x1024"),
+    PORTRAIT("2:3 竖版", "2:3", "1024x1536"),
+    WIDE_16_9("16:9 横屏", "16:9", "1824x1024"),
+    WALLPAPER_9_16("9:16 壁纸", "9:16", "1024x1824")
+}
+
+enum class ImageQualityOption(val label: String, val shortLabel: String, val apiValue: String) {
+    HIGH("高清精修", "高清", "high"),
+    STANDARD("标准速度", "标准", "medium"),
+    FAST("极速草图", "极速", "low")
 }
 
 /**
@@ -46,14 +54,25 @@ class CopilotImageClient(
     suspend fun generateImage(
         token: String,
         prompt: String,
-        size: String = ImageAspectOption.SQUARE.apiSize
-    ): ByteArray = withContext(Dispatchers.IO) {
-        onDiagEvent?.invoke("ImageStudio", "generate start model=$MODEL_ID size=$size promptLen=${prompt.length}")
+        size: String = ImageAspectOption.SQUARE.apiSize,
+        quality: ImageQualityOption = ImageQualityOption.HIGH
+    ): ByteArray = generateImages(token, prompt, size, quality, count = 1).first()
+
+    suspend fun generateImages(
+        token: String,
+        prompt: String,
+        size: String = ImageAspectOption.SQUARE.apiSize,
+        quality: ImageQualityOption = ImageQualityOption.HIGH,
+        count: Int = 1
+    ): List<ByteArray> = withContext(Dispatchers.IO) {
+        val n = count.coerceIn(1, 4)
+        onDiagEvent?.invoke("ImageStudio", "generate start model=$MODEL_ID n=$n size=$size quality=${quality.apiValue} promptLen=${prompt.length}")
         val bodyJson = buildJsonObject {
             put("model", MODEL_ID)
             put("prompt", prompt)
-            put("n", 1)
+            put("n", n)
             put("size", size)
+            put("quality", quality.apiValue)
             put("output_format", "jpeg")
             put("output_compression", 85)
         }.toString()
@@ -65,7 +84,7 @@ class CopilotImageClient(
             .header("Editor-Version", "copilot-cli/1.0.129")
             .post(bodyJson.toRequestBody(jsonMediaType))
             .build()
-        executeImageRequest(req, op = "generate")
+        executeImageRequestWithRetry(req, op = "generate")
     }
 
     suspend fun editImage(
@@ -73,32 +92,48 @@ class CopilotImageClient(
         prompt: String,
         sourceImageBytes: ByteArray,
         sourceMimeType: String = "image/png",
-        size: String = ImageAspectOption.SQUARE.apiSize
-    ): ByteArray = editImages(
+        size: String = ImageAspectOption.SQUARE.apiSize,
+        quality: ImageQualityOption = ImageQualityOption.HIGH
+    ): ByteArray = editImagesBatch(
         token = token,
         prompt = prompt,
         sourceImages = listOf(sourceImageBytes to sourceMimeType),
-        size = size
-    )
+        size = size,
+        quality = quality,
+        count = 1
+    ).first()
 
     suspend fun editImages(
         token: String,
         prompt: String,
         sourceImages: List<Pair<ByteArray, String>>,
-        size: String = ImageAspectOption.SQUARE.apiSize
-    ): ByteArray = withContext(Dispatchers.IO) {
+        size: String = ImageAspectOption.SQUARE.apiSize,
+        quality: ImageQualityOption = ImageQualityOption.HIGH
+    ): ByteArray = editImagesBatch(token, prompt, sourceImages, size, quality, count = 1).first()
+
+    suspend fun editImagesBatch(
+        token: String,
+        prompt: String,
+        sourceImages: List<Pair<ByteArray, String>>,
+        size: String = ImageAspectOption.SQUARE.apiSize,
+        quality: ImageQualityOption = ImageQualityOption.HIGH,
+        count: Int = 1
+    ): List<ByteArray> = withContext(Dispatchers.IO) {
         require(sourceImages.isNotEmpty()) { "至少需要 1 张参考图" }
+        val n = count.coerceIn(1, 4)
         val totalSrcBytes = sourceImages.sumOf { it.first.size }
         onDiagEvent?.invoke(
             "ImageStudio",
-            "edit start model=$MODEL_ID size=$size imgCount=${sourceImages.size} srcBytes=$totalSrcBytes promptLen=${prompt.length}"
+            "edit start model=$MODEL_ID n=$n size=$size quality=${quality.apiValue} imgCount=${sourceImages.size} srcBytes=$totalSrcBytes promptLen=${prompt.length}"
         )
         val fieldName = if (sourceImages.size > 1) "image[]" else "image"
         val builder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("model", MODEL_ID)
             .addFormDataPart("prompt", prompt)
+            .addFormDataPart("n", n.toString())
             .addFormDataPart("size", size)
+            .addFormDataPart("quality", quality.apiValue)
             .addFormDataPart("output_format", "jpeg")
             .addFormDataPart("output_compression", "85")
         sourceImages.forEachIndexed { idx, (bytes, mime) ->
@@ -121,10 +156,28 @@ class CopilotImageClient(
             .header("Editor-Version", "copilot-cli/1.0.129")
             .post(builder.build())
             .build()
-        executeImageRequest(req, op = "edit")
+        executeImageRequestWithRetry(req, op = "edit")
     }
 
-    private fun executeImageRequest(req: Request, op: String): ByteArray {
+    private suspend fun executeImageRequestWithRetry(req: Request, op: String): List<ByteArray> {
+        var lastErr: Exception? = null
+        for (attempt in 1..2) {
+            try {
+                return executeImageRequest(req, op = op, attempt = attempt)
+            } catch (e: Exception) {
+                lastErr = e
+                if (attempt < 2 && isTransientImageNetworkError(e)) {
+                    onDiagEvent?.invoke("ImageStudio", "$op transient error on attempt=$attempt (${e.javaClass.simpleName}), retrying...")
+                    kotlinx.coroutines.delay(1200L)
+                    continue
+                }
+                throw e
+            }
+        }
+        throw lastErr ?: IllegalStateException("生图失败")
+    }
+
+    private fun executeImageRequest(req: Request, op: String, attempt: Int): List<ByteArray> {
         val startedAt = System.currentTimeMillis()
         try {
             http.newCall(req).execute().use { resp ->
@@ -137,7 +190,7 @@ class CopilotImageClient(
                     val detail = extractErrorMessage(raw, json)
                     onDiagEvent?.invoke(
                         "ImageStudio",
-                        "$op failed http=${resp.code} ttfb=${ttfbMs}ms dl=${downloadMs}ms detail=${detail.take(120)}"
+                        "$op failed attempt=$attempt http=${resp.code} ttfb=${ttfbMs}ms dl=${downloadMs}ms detail=${detail.take(120)}"
                     )
                     val friendly = when (resp.code) {
                         401 -> "登录凭据已失效 (HTTP 401)，请重新登录"
@@ -147,19 +200,20 @@ class CopilotImageClient(
                     }
                     throw IllegalStateException(if (detail.isNotBlank()) "$friendly：$detail" else friendly)
                 }
-                val bytes = parseImageResponseBytes(raw, json)
+                val images = parseImageResponseBytesList(raw, json)
                 val decodeMs = System.currentTimeMillis() - bodyDoneAt
                 val totalMs = System.currentTimeMillis() - startedAt
+                val totalOutBytes = images.sumOf { it.size }
                 onDiagEvent?.invoke(
                     "ImageStudio",
-                    "$op ok http=${resp.code} rawLen=${raw.length} outBytes=${bytes.size} ttfb=${ttfbMs}ms dl=${downloadMs}ms decode=${decodeMs}ms total=${totalMs}ms"
+                    "$op ok attempt=$attempt http=${resp.code} count=${images.size} rawLen=${raw.length} outBytes=$totalOutBytes ttfb=${ttfbMs}ms dl=${downloadMs}ms decode=${decodeMs}ms total=${totalMs}ms"
                 )
-                return bytes
+                return images
             }
         } catch (e: Exception) {
             val elapsed = System.currentTimeMillis() - startedAt
             if (e !is IllegalStateException) {
-                onDiagEvent?.invoke("ImageStudio", "$op error elapsed=${elapsed}ms ${e.javaClass.simpleName}: ${e.message?.take(120)}")
+                onDiagEvent?.invoke("ImageStudio", "$op error attempt=$attempt elapsed=${elapsed}ms ${e.javaClass.simpleName}: ${e.message?.take(120)}")
             }
             throw e
         }
@@ -209,37 +263,59 @@ class CopilotImageClient(
             )
         )
 
+        internal fun isTransientImageNetworkError(err: Throwable): Boolean {
+            if (err is java.net.SocketException || err is java.io.EOFException || err is java.net.SocketTimeoutException) {
+                return true
+            }
+            val msg = err.message.orEmpty()
+            return msg.contains("connection abort", ignoreCase = true) ||
+                msg.contains("connection reset", ignoreCase = true) ||
+                msg.contains("unexpected end of stream", ignoreCase = true)
+        }
+
         internal fun buildEffectivePrompt(
             userPrompt: String,
             preset: ImageStylePreset?,
-            isEdit: Boolean
+            isEdit: Boolean,
+            quality: ImageQualityOption = ImageQualityOption.HIGH
         ): String {
             val trimmed = userPrompt.trim()
-            if (preset == null) return trimmed
-            return if (isEdit) {
+            val base = if (preset == null) {
+                trimmed
+            } else if (isEdit) {
                 if (trimmed.isEmpty()) preset.editPromptPrefix else "${preset.editPromptPrefix} 额外要求：$trimmed"
             } else {
                 if (trimmed.isEmpty()) preset.generatePromptSuffix else "$trimmed，${preset.generatePromptSuffix}"
             }
+            if (isEdit && quality == ImageQualityOption.HIGH && base.isNotBlank()) {
+                return "$base 请严格保持人物原有五官比例、自然对称的双眼与清晰目光，避免局部畸形变形。"
+            }
+            return base
         }
 
         internal fun parseImageResponseBytes(
             rawJson: String,
             json: Json = Json { ignoreUnknownKeys = true }
-        ): ByteArray {
+        ): ByteArray = parseImageResponseBytesList(rawJson, json).first()
+
+        internal fun parseImageResponseBytesList(
+            rawJson: String,
+            json: Json = Json { ignoreUnknownKeys = true }
+        ): List<ByteArray> {
             val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull()
                 ?: throw IllegalStateException("模型返回了无效的 JSON 响应")
-            val b64 = root["data"]
-                ?.jsonArray
-                ?.firstOrNull()
-                ?.jsonObject
-                ?.get("b64_json")
-                ?.jsonPrimitive
-                ?.contentOrNull
-                ?.takeIf { it.isNotBlank() }
-                ?: throw IllegalStateException("响应中未包含生成的图片数据 (b64_json)")
-            return runCatching { Base64.getDecoder().decode(b64) }
-                .getOrElse { throw IllegalStateException("图片 Base64 解码失败") }
+            val dataArr = root["data"]?.jsonArray
+                ?: throw IllegalStateException("响应中未包含生成的图片数据 (data)")
+            val decoded = dataArr.mapNotNull { el ->
+                val b64 = el.jsonObject["b64_json"]?.jsonPrimitive?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null
+                runCatching { Base64.getDecoder().decode(b64) }.getOrNull()
+            }
+            if (decoded.isEmpty()) {
+                throw IllegalStateException("响应中未包含有效的图片数据 (b64_json)")
+            }
+            return decoded
         }
 
         internal fun extractErrorMessage(

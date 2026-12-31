@@ -353,6 +353,7 @@ class MainActivity : ComponentActivity() {
                             onSelectSession = vm::selectImageStudioSession,
                             onDeleteSession = vm::deleteImageStudioSession,
                             onGenerateOrEdit = vm::generateOrEditStudioImage,
+                            onRetryTurn = vm::retryStudioTurn,
                             onPickReferenceUri = vm::setStudioReferenceFromUri,
                             onAddReferenceImage = { bytes, label -> vm.addStudioReferenceImage(bytes, label) },
                             onRemoveReferenceImage = vm::removeStudioReferenceImage,

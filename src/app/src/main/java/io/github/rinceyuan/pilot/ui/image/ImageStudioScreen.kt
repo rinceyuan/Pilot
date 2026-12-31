@@ -48,6 +48,8 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -85,6 +87,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.rinceyuan.pilot.network.CopilotImageClient
 import io.github.rinceyuan.pilot.network.ImageAspectOption
+import io.github.rinceyuan.pilot.network.ImageQualityOption
 import io.github.rinceyuan.pilot.network.ImageStylePreset
 import io.github.rinceyuan.pilot.ui.GhColors
 import io.github.rinceyuan.pilot.ui.LowPowerSpinner
@@ -102,11 +105,15 @@ data class ImageStudioTurn(
     val styleLabel: String? = null,
     val isEdit: Boolean = false,
     val sizeLabel: String = ImageAspectOption.SQUARE.label,
+    val requestedCount: Int = 1,
     val sourceImages: List<StudioReferenceImage> = emptyList(),
-    val resultBytes: ByteArray? = null,
+    val resultImages: List<ByteArray> = emptyList(),
     val isLoading: Boolean = false,
     val errorMessage: String? = null
-)
+) {
+    val resultBytes: ByteArray?
+        get() = resultImages.firstOrNull()
+}
 
 data class ImageStudioSession(
     val id: String,
@@ -146,7 +153,8 @@ fun ImageStudioScreen(
     onNewSession: () -> Unit,
     onSelectSession: (String) -> Unit,
     onDeleteSession: (String) -> Unit,
-    onGenerateOrEdit: (prompt: String, preset: ImageStylePreset?, aspect: ImageAspectOption) -> Unit,
+    onGenerateOrEdit: (prompt: String, preset: ImageStylePreset?, aspect: ImageAspectOption, quality: ImageQualityOption, count: Int) -> Unit,
+    onRetryTurn: (ImageStudioTurn) -> Unit,
     onPickReferenceUri: (Uri) -> Unit,
     onAddReferenceImage: (bytes: ByteArray, label: String) -> Unit,
     onRemoveReferenceImage: (refId: String) -> Unit,
@@ -156,6 +164,8 @@ fun ImageStudioScreen(
 ) {
     var prompt by remember { mutableStateOf("") }
     var selectedAspect by remember { mutableStateOf(ImageAspectOption.SQUARE) }
+    var selectedQuality by remember { mutableStateOf(ImageQualityOption.HIGH) }
+    var selectedCount by remember { mutableStateOf(1) }
     var selectedPreset by remember { mutableStateOf<ImageStylePreset?>(null) }
     var previewBytes by remember { mutableStateOf<ByteArray?>(null) }
     var showSessionsSheet by remember { mutableStateOf(false) }
@@ -471,25 +481,118 @@ fun ImageStudioScreen(
                         }
                     }
 
-                    // Aspect ratio & Style / Beautify chips
+                    // Tier 1: Compact parameter bar (Aspect / Quality / Count) — always visible in one row without scrolling
+                    var showAspectMenu by remember { mutableStateOf(false) }
+                    var showQualityMenu by remember { mutableStateOf(false) }
+                    var showCountMenu by remember { mutableStateOf(false) }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box {
+                            StudioChip(
+                                label = "比例 ${selectedAspect.shortLabel} ▾",
+                                selected = true,
+                                accent = GhColors.TextPrimary,
+                                onClick = { showAspectMenu = true }
+                            )
+                            DropdownMenu(
+                                expanded = showAspectMenu,
+                                onDismissRequest = { showAspectMenu = false },
+                                containerColor = GhColors.Surface
+                            ) {
+                                ImageAspectOption.entries.forEach { opt ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "${opt.label} (${opt.apiSize})",
+                                                fontSize = 13.sp,
+                                                fontWeight = if (selectedAspect == opt) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (selectedAspect == opt) GhColors.Primary else GhColors.TextPrimary
+                                            )
+                                        },
+                                        onClick = {
+                                            selectedAspect = opt
+                                            showAspectMenu = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        Box {
+                            StudioChip(
+                                label = "画质 ${selectedQuality.shortLabel} ▾",
+                                selected = selectedQuality == ImageQualityOption.HIGH,
+                                accent = GhColors.Green,
+                                onClick = { showQualityMenu = true }
+                            )
+                            DropdownMenu(
+                                expanded = showQualityMenu,
+                                onDismissRequest = { showQualityMenu = false },
+                                containerColor = GhColors.Surface
+                            ) {
+                                ImageQualityOption.entries.forEach { q ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = q.label,
+                                                fontSize = 13.sp,
+                                                fontWeight = if (selectedQuality == q) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (selectedQuality == q) GhColors.Primary else GhColors.TextPrimary
+                                            )
+                                        },
+                                        onClick = {
+                                            selectedQuality = q
+                                            showQualityMenu = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        Box {
+                            StudioChip(
+                                label = "${selectedCount}张 ▾",
+                                selected = selectedCount > 1,
+                                accent = GhColors.Primary,
+                                onClick = { showCountMenu = true }
+                            )
+                            DropdownMenu(
+                                expanded = showCountMenu,
+                                onDismissRequest = { showCountMenu = false },
+                                containerColor = GhColors.Surface
+                            ) {
+                                listOf(1, 2, 4).forEach { cnt ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "一次出 ${cnt} 张",
+                                                fontSize = 13.sp,
+                                                fontWeight = if (selectedCount == cnt) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (selectedCount == cnt) GhColors.Primary else GhColors.TextPrimary
+                                            )
+                                        },
+                                        onClick = {
+                                            selectedCount = cnt
+                                            showCountMenu = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Tier 2: Dedicated Style / Beautify preset chips row
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 5.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        ImageAspectOption.entries.forEach { opt ->
-                            val selected = selectedAspect == opt
-                            StudioChip(
-                                label = opt.label,
-                                selected = selected,
-                                accent = GhColors.TextPrimary,
-                                onClick = { selectedAspect = opt }
-                            )
-                        }
-                        Spacer(Modifier.width(4.dp))
                         CopilotImageClient.STYLE_PRESETS.forEach { preset ->
                             val selected = selectedPreset?.id == preset.id
                             StudioChip(
@@ -560,7 +663,7 @@ fun ImageStudioScreen(
                         IconButton(
                             onClick = {
                                 if (canSubmit) {
-                                    onGenerateOrEdit(prompt, selectedPreset, selectedAspect)
+                                    onGenerateOrEdit(prompt, selectedPreset, selectedAspect, selectedQuality, selectedCount)
                                     prompt = ""
                                 }
                             },
@@ -630,16 +733,15 @@ fun ImageStudioScreen(
                         activeChatTitle = activeChatTitle,
                         onPreview = { bytes -> previewBytes = bytes },
                         onSave = onSaveToGallery,
-                        onContinueEdit = {
-                            turn.resultBytes?.let { bytes ->
-                                onAddReferenceImage(bytes, turn.prompt.take(12))
-                                runCatching { promptFocusRequester.requestFocus() }
-                            }
+                        onContinueEdit = { bytes ->
+                            onAddReferenceImage(bytes, turn.prompt.take(12))
+                            runCatching { promptFocusRequester.requestFocus() }
                         },
                         onReuseSourceImage = { src ->
                             onAddReferenceImage(src.bytes, src.label)
                             runCatching { promptFocusRequester.requestFocus() }
                         },
+                        onRetry = { onRetryTurn(turn) },
                         onAttachToChat = onAttachToActiveChat
                     )
                 }
@@ -680,8 +782,9 @@ private fun ImageStudioTurnCard(
     activeChatTitle: String?,
     onPreview: (ByteArray) -> Unit,
     onSave: (ByteArray) -> Unit,
-    onContinueEdit: () -> Unit,
+    onContinueEdit: (ByteArray) -> Unit,
     onReuseSourceImage: (StudioReferenceImage) -> Unit,
+    onRetry: () -> Unit,
     onAttachToChat: (ByteArray) -> Unit
 ) {
     Surface(
@@ -802,28 +905,100 @@ private fun ImageStudioTurnCard(
                     }
                 }
                 turn.errorMessage != null -> {
-                    Text(
-                        text = turn.errorMessage,
-                        fontSize = 12.sp,
-                        color = GhColors.Red
-                    )
-                }
-                turn.resultBytes != null -> {
-                    val bmp = remember(turn.resultBytes) {
-                        BitmapFactory.decodeByteArray(turn.resultBytes, 0, turn.resultBytes.size)
-                    }
-                    if (bmp != null) {
-                        val ratio = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1).toFloat()).coerceIn(0.5f, 2.0f)
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = turn.prompt,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .aspectRatio(ratio)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onPreview(turn.resultBytes) }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = turn.errorMessage,
+                            fontSize = 12.sp,
+                            color = GhColors.Red
                         )
+                        OutlinedButton(
+                            onClick = onRetry,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) {
+                            Text("重试本次请求", fontSize = 12.sp)
+                        }
+                    }
+                }
+                turn.resultImages.isNotEmpty() -> {
+                    var selectedIdx by remember(turn.id, turn.resultImages.size) { mutableStateOf(0) }
+                    val safeIdx = selectedIdx.coerceIn(0, turn.resultImages.lastIndex)
+                    val activeBytes = turn.resultImages[safeIdx]
+
+                    if (turn.resultImages.size == 1) {
+                        val bmp = remember(activeBytes) {
+                            BitmapFactory.decodeByteArray(activeBytes, 0, activeBytes.size)
+                        }
+                        if (bmp != null) {
+                            val ratio = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1).toFloat()).coerceIn(0.5f, 2.0f)
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = turn.prompt,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(ratio)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onPreview(activeBytes) }
+                            )
+                        }
+                    } else {
+                        // 2-column selectable candidate grid; tap selects candidate, tap again previews full-screen
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            turn.resultImages.chunked(2).forEachIndexed { rowIdx, rowItems ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    rowItems.forEachIndexed { colIdx, bytes ->
+                                        val idx = rowIdx * 2 + colIdx
+                                        val isSelected = idx == safeIdx
+                                        val bmp = remember(bytes) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .aspectRatio(1f)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(GhColors.Bg)
+                                                .clickable {
+                                                    if (isSelected) onPreview(bytes) else selectedIdx = idx
+                                                }
+                                        ) {
+                                            if (bmp != null) {
+                                                Image(
+                                                    bitmap = bmp.asImageBitmap(),
+                                                    contentDescription = "方案 ${idx + 1}",
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                            }
+                                            Surface(
+                                                color = if (isSelected) GhColors.Primary else Color.Black.copy(alpha = 0.55f),
+                                                shape = RoundedCornerShape(6.dp),
+                                                modifier = Modifier
+                                                    .align(Alignment.TopStart)
+                                                    .padding(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (isSelected) "✓ 方案 ${idx + 1}" else "方案 ${idx + 1}",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Color.White,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (rowItems.size == 1) {
+                                        Spacer(Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "已选「方案 ${safeIdx + 1}」（再点一次全屏预览，下方操作作用于已选方案）",
+                                fontSize = 11.sp,
+                                color = GhColors.TextSecondary
+                            )
+                        }
                     }
                     Row(
                         modifier = Modifier
@@ -832,7 +1007,7 @@ private fun ImageStudioTurnCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedButton(
-                            onClick = { onSave(turn.resultBytes) },
+                            onClick = { onSave(activeBytes) },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                         ) {
                             Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -840,7 +1015,7 @@ private fun ImageStudioTurnCard(
                             Text("存相册", fontSize = 12.sp)
                         }
                         OutlinedButton(
-                            onClick = onContinueEdit,
+                            onClick = { onContinueEdit(activeBytes) },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                         ) {
                             Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -849,7 +1024,7 @@ private fun ImageStudioTurnCard(
                         }
                         if (canSendToActiveChat) {
                             OutlinedButton(
-                                onClick = { onAttachToChat(turn.resultBytes) },
+                                onClick = { onAttachToChat(activeBytes) },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(14.dp))
