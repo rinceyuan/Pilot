@@ -1035,6 +1035,10 @@ class AhpSessionClient(
         resumeIdleLimits.clear()
         bigReplays.clear()
         staleCloudHistories.clear()
+        // Also cleared from disk (TokenStore.clearCacheOnly); kept here, the next drop saved them all back.
+        replayDrops.clear()
+        onReplayDropsChanged?.invoke(emptyMap())
+        heavyPrewarmChars.clear()
         onProbeResumeUnsupportedChanged?.invoke(emptyMap())
         prewarmReplayDroppedAtMs.clear()
     }

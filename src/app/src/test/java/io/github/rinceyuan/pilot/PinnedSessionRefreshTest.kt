@@ -534,6 +534,29 @@ class PinnedSessionRefreshTest {
     }
 
     @Test
+    fun aResumedProbeWhoseReplayIsCutOff_isNotReplayedAgainAfterAFullHandshake() = runBlocking {
+        val host = FakeAhpHost("cut2")
+        val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
+        try {
+            host.snapshotTurns += host.turn("t1", "first", "m1" to "reply 1")
+            withTimeout(15_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Chat") }
+            client.cacheCurrentSessionSnapshot()
+            client.unsubscribeCurrent()
+            delay(150L)
+            // A prewarm that works leaves a probe client id for the next one to resume.
+            assertNotNull(withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) })
+            host.beforeAnswer = { method, _ -> if (method == "reconnect") { host.relayClose(); true } else false }
+            val reconnects = host.receivedMethods().count { it == "reconnect" }
+            assertNull(withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) })
+            assertEquals("the backlog is not requested twice", reconnects + 1, host.receivedMethods().count { it == "reconnect" })
+        } finally {
+            runCatching { client.closeAllParkedConnections("test end") }
+            runCatching { client.closeSocketInternal() }
+            host.close()
+        }
+    }
+
+    @Test
     fun resumeTicketsExpireByIdleTime_andOnlyAFreshProbeIdRefusedMarksTheHost() {
         val host = FakeAhpHost("idle")
         val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
@@ -571,6 +594,12 @@ class PinnedSessionRefreshTest {
             assertEquals(20 * 60_000L, client.resumeIdleLimitMs("h5"))
             client.noteProbeResumeRefused("h2", idAgeMs = 2 * 60_000L)
             assertFalse(client.probeResumeSupported("h2"))
+
+            // A cache clear forgets the replays the host dropped too (they were saved back on the next drop).
+            client.recordReplayDrop("s9", 5_000L)
+            assertNotNull(client.replayDropBacklog("s9"))
+            client.forgetPrewarmProbeClients()
+            assertNull(client.replayDropBacklog("s9"))
         } finally {
             host.close()
         }

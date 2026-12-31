@@ -3638,18 +3638,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             if (_uiState.value.deferredSend != held || _uiState.value.screen == AppScreen.CHAT) return@launch
-            if (settled?.phase == ConnectionPhase.CONNECTED) {
-                if (flushDeferredSend(held)) {
-                    _uiState.update { if (it.toastMessage == null) it.copy(toastMessage = "离开前的消息已发出") else it }
-                    // As after leaving a connected chat (backToSessions); that grace ran out while this one connected.
-                    delay(REOPEN_GRACE_MS)
-                    if (_uiState.value.screen == AppScreen.SESSIONS && attachJob?.isActive != true &&
-                        liveState.value.sessionUri == uri && !ahpClient.holdsQueuedSend()
-                    ) ahpClient.unsubscribeCurrent()
-                }
+            val sent = settled?.phase == ConnectionPhase.CONNECTED && flushDeferredSend(held)
+            if (sent) {
+                _uiState.update { if (it.toastMessage == null) it.copy(toastMessage = "离开前的消息已发出") else it }
+                // As after leaving a connected chat (backToSessions), whose grace ran out while this one connected.
+                // unsubscribeCurrent lingers by itself while the reply waits in the host's queue.
+                delay(REOPEN_GRACE_MS)
             } else {
-                returnDeferredSendToDraft("没能连上会话")
+                if (_uiState.value.deferredSend == held) returnDeferredSendToDraft("没能连上会话")
+                // Still connecting: nothing on the list watches that attach any more.
+                if (_uiState.value.screen == AppScreen.SESSIONS) attachJob?.cancel()
             }
+            if (_uiState.value.screen == AppScreen.SESSIONS && attachJob?.isActive != true &&
+                liveState.value.sessionUri == uri
+            ) ahpClient.unsubscribeCurrent()
         }
     }
 

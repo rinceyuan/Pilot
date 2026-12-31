@@ -226,7 +226,10 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
     val startedAtMs = System.currentTimeMillis()
     // Resumes the previous probe's client (AWPS reconnect, no initialize / authenticate first) like the main
     // client's fast reconnect: every prewarm used to open a brand-new client with the full handshake.
+    // Set once the `reconnect` replay itself is under way: a failure after that is the backlog's, not the resume's.
+    var replayStarted = false
     suspend fun connectAndReplay(resumeClientId: String?): Triple<JsonObject, Long, String> {
+        replayStarted = false
         val clientId = if (resumeClientId != null) {
             val conn = api.reconnectEnvironment(token, env.id, resumeClientId)
             probe.openSocketAndJoinGroups(conn)
@@ -251,6 +254,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
                 add(JsonPrimitive(chatUri))
             })
         }
+        replayStarted = true
         val reply = probe.rpcCall(
             "reconnect",
             reconnectParams,
@@ -268,7 +272,10 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            if (resumeId == null) throw t
+            // Only a refused or broken resume is worth a full handshake: a replay the relay cut off or that timed out
+            // would fail the same way again, for the same backlog (twice the data on the heaviest chats).
+            val resumeRefused = t.message.orEmpty().contains("-32008")
+            if (resumeId == null || (replayStarted && !resumeRefused)) throw t
             onDiagEvent?.invoke(
                 "PinnedPrewarm",
                 "probe resume failed env=${env.id} idAge=${(resumeTicket?.second ?: 0L) / 60_000}min (${t.message?.take(80)}); full handshake"
