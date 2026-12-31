@@ -136,4 +136,14 @@ class FastReentryTest {
         val idle = sampleSnapshot(turns = listOf(ChatTurn(id = "t1"), ChatTurn(id = "t2")))
         assertEquals(idle.cachedAtMs, idle.completeAtMs)
     }
+
+    @Test
+    fun savedHistoryFillsTheGapOnlyWhenItReachesTheFirstLiveTurn() {
+        val current = listOf(ChatTurn(id = "c1"), ChatTurn(id = "c2"), ChatTurn(id = "live1"))
+        val reachesLive = listOf(ChatTurn(id = "c2"), ChatTurn(id = "missed"), ChatTurn(id = "live1"))
+        val stopsShort = listOf(ChatTurn(id = "c2"), ChatTurn(id = "missed"))
+        assertTrue(io.github.rinceyuan.pilot.network.cloudHistoryFillsGap(reachesLive, current, "c2"))
+        assertFalse(io.github.rinceyuan.pilot.network.cloudHistoryFillsGap(stopsShort, current, "c2"))
+        assertFalse("no live turn yet: nothing proves the gap closed", io.github.rinceyuan.pilot.network.cloudHistoryFillsGap(reachesLive, current.take(2), "c2"))
+    }
 }

@@ -1397,6 +1397,20 @@ private fun loadJoiningCloudHistory(
     return saved.takeIf { cloudHistoryJoins(it, current) }
 }
 
+/**
+ * Whether [history] covers the gap after turn [gapAfterId] in [current]: it holds the first turn after the gap (the
+ * first live one), so every turn in between is in it too.
+ */
+internal fun cloudHistoryFillsGap(
+    history: List<io.github.rinceyuan.pilot.data.ChatTurn>,
+    current: List<io.github.rinceyuan.pilot.data.ChatTurn>,
+    gapAfterId: String
+): Boolean {
+    val idx = current.indexOfFirst { it.id == gapAfterId }
+    val firstAfter = current.getOrNull(idx + 1)?.takeIf { idx >= 0 } ?: return false
+    return history.any { it.id == firstAfter.id }
+}
+
 internal fun cloudHistoryJoins(
     saved: List<io.github.rinceyuan.pilot.data.ChatTurn>,
     current: List<io.github.rinceyuan.pilot.data.ChatTurn>
@@ -1508,11 +1522,15 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
     activeHistoryBackfillJob = backfillScope.launch {
         var download: CloudHistoryDownload? = null
         try {
-            // The saved copy predates the gap (the attach found it older than the host's chat), so it cannot fill it.
-            val gap = _state.value.unsyncedAfterTurnId != null
-            val saved = if (gap && userRequested) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 loadJoiningCloudHistory(cloudHistoryDiskCache, chatUri, _state.value.turns)
             }
+            // A tap on the gap downloads unless the saved copy already reaches past it (device: 25 MB for no new turn).
+            val onScreen = _state.value
+            val gapId = onScreen.unsyncedAfterTurnId
+            val saved = if (userRequested && gapId != null && loaded != null &&
+                !cloudHistoryFillsGap(loaded, onScreen.turns, gapId)
+            ) null else loaded
             if (saved == null && !autoDownload) {
                 _state.update { s ->
                     if (historyBackfillGen.get() != gen || s.sessionUri != sessionUri || s.chatUri != chatUri) return@update s
@@ -1577,7 +1595,9 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
                     isOversizedWithoutHistory = merged.isEmpty(),
                     historyBackfillMissing = historicalTurns.isEmpty() && fetchFailed,
                     cloudHistoryOnDemand = false,
-                    unsyncedAfterTurnId = s.unsyncedAfterTurnId.takeUnless { fetched && historicalTurns.isNotEmpty() },
+                    unsyncedAfterTurnId = s.unsyncedAfterTurnId.takeUnless {
+                        historicalTurns.isNotEmpty() && (fetched || cloudHistoryFillsGap(historicalTurns, s.turns, it))
+                    },
                     turnsNextCursor = s.turnsNextCursor.takeUnless {
                         historicalTurns.isNotEmpty() && it == io.github.rinceyuan.pilot.data.TRIMMED_HISTORY_CURSOR
                     }
