@@ -172,6 +172,7 @@ fun SessionListScreen(
     onSendDiagnosticLogsToHost: () -> Unit = {},
     onToggleSteerByDefault: () -> Unit = {},
     onToggleAutoDownloadHistoryOnMobile: () -> Unit = {},
+    onToggleScreenOffHostKeepAlive: () -> Unit = {},
     onAddQuickPhrase: (String) -> Unit = {},
     onRemoveQuickPhrase: (String) -> Unit = {},
     onMoveQuickPhrase: (String, Int) -> Unit = { _, _ -> },
@@ -335,6 +336,7 @@ fun SessionListScreen(
             },
             onToggleSteerByDefault = onToggleSteerByDefault,
             onToggleAutoDownloadHistoryOnMobile = onToggleAutoDownloadHistoryOnMobile,
+        onToggleScreenOffHostKeepAlive = onToggleScreenOffHostKeepAlive,
             onForceRefresh = {
                 showAccountSheet = false
                 onRefresh()
@@ -2683,6 +2685,7 @@ private fun AccountMenuBottomSheet(
     onSendDiagnosticLogsToHost: () -> Unit,
     onToggleSteerByDefault: () -> Unit,
     onToggleAutoDownloadHistoryOnMobile: () -> Unit,
+    onToggleScreenOffHostKeepAlive: () -> Unit,
     onForceRefresh: () -> Unit,
     onRequestLogout: () -> Unit,
     onDismiss: () -> Unit
@@ -2879,6 +2882,19 @@ private fun AccountMenuBottomSheet(
                         },
                         showChevron = false,
                         onClick = onToggleAutoDownloadHistoryOnMobile
+                    )
+                    HorizontalDivider(color = GhColors.Border.copy(alpha = 0.6f))
+                    AccountMenuRow(
+                        icon = Icons.Default.Cable,
+                        iconTint = GhColors.Primary,
+                        title = "锁屏保持主机连接：" + if (state.screenOffHostKeepAlive) "开" else "关",
+                        subtitle = if (state.screenOffHostKeepAlive) {
+                            "锁屏后约每 12 分钟为最近用过的主机（最多 3 台）续一次连接，解锁后约 1 秒打开（流量很少，稍多耗电）；点此关闭"
+                        } else {
+                            "锁屏超过约 20 分钟后，首次打开需重新握手（5–7 秒）；点此开启"
+                        },
+                        showChevron = false,
+                        onClick = onToggleScreenOffHostKeepAlive
                     )
                     HorizontalDivider(color = GhColors.Border.copy(alpha = 0.6f))
                     AccountMenuRow(

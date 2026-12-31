@@ -456,6 +456,11 @@ class TokenStore internal constructor(
     }
 
     /** Download cloud history on mobile data as on Wi-Fi; off: only on a tap there (a long chat is ~10 MB). */
+    /** While the screen is off, renew the recently used hosts' memory of this client (on by default). */
+    var screenOffHostKeepAlive: Boolean
+        get() = prefs.getBoolean(KEY_SCREEN_OFF_HOST_KEEP_ALIVE, true)
+        set(value) = prefs.edit { putBoolean(KEY_SCREEN_OFF_HOST_KEEP_ALIVE, value) }
+
     var autoDownloadHistoryOnMobile: Boolean
         get() = prefs.getBoolean(KEY_AUTO_DOWNLOAD_HISTORY_ON_MOBILE, false)
         set(value) = prefs.edit { putBoolean(KEY_AUTO_DOWNLOAD_HISTORY_ON_MOBILE, value) }
@@ -819,6 +824,7 @@ class TokenStore internal constructor(
         internal const val KEY_PARKED_CONNECTION_LIMIT = "parked_connection_limit_v1"
         internal const val KEY_STEER_BY_DEFAULT = "steer_by_default_v1"
         internal const val KEY_AUTO_DOWNLOAD_HISTORY_ON_MOBILE = "auto_download_history_on_mobile_v1"
+        internal const val KEY_SCREEN_OFF_HOST_KEEP_ALIVE = "screen_off_host_keep_alive_v1"
         internal const val KEY_LAST_CREATE_SESSION_MODE = "last_create_session_mode_v1"
         private val VALID_CREATE_SESSION_MODES = setOf("interactive", "plan", "autopilot")
         internal const val KEY_PARKED_CONNECTION_MINUTES = "parked_connection_minutes_v1"

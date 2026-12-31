@@ -668,6 +668,27 @@ class AhpSessionClient(
         onResumeIdleLimitsChanged?.invoke(resumeIdleLimits.toMap())
     }
 
+    /** Idle time of [envId]'s remembered client while no socket to it is open (current or parked); else null. */
+    internal fun closedHostClientIdleMs(envId: String): Long? {
+        if ((webSocket != null && connectedEnvId == envId) || parkedPool.containsKey(envId)) return null
+        val ticketAtMs = reconnectTickets[envId]?.atMs ?: 0L
+        reconnectClientIdFor(envId) ?: return null
+        return hostIdleMs(envId, ticketAtMs)
+    }
+
+    /**
+     * Screen-off keep-alive: a host forgets a client ~20 min after its last connection, and the next open then pays
+     * the whole handshake (device: 5-7 s after a longer screen-off, ~1 s on a resume). Resumes [env] with its
+     * remembered client id, which renews it, and closes that socket again unless an open took it over meanwhile.
+     */
+    suspend fun refreshHostClient(token: String, env: EnvironmentInfo, stillAsleep: () -> Boolean): Boolean {
+        val ok = runCatchingActive { tryFastPrewarm(token, env) }.getOrDefault(false)
+        if (ok) connectMutex.withLock {
+            if (stillAsleep() && webSocket != null && connectedEnvId == env.id && currentSessionUri == null) closeSocketInternal()
+        }
+        return ok
+    }
+
     /** How long [envId]'s connection has been gone; 0 while its socket is open. */
     internal fun hostIdleMs(envId: String, ticketAtMs: Long): Long {
         if ((webSocket != null && connectedEnvId == envId) || parkedPool.containsKey(envId)) return 0L

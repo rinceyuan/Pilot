@@ -1261,6 +1261,26 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun screenOffKeepAlive_renewsTheHostsMemoryOfTheClientAndClosesTheSocket() {
+        attach()
+        awaitState("on 1") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }
+        client.suspendForScreenOff()
+        client.closeAllParkedConnections("test")
+        // Asleep for 15 min: the host would forget the client in a few more.
+        client.hostAliveAtMs[host.env.id] = System.currentTimeMillis() - 15 * 60_000L
+        client.reconnectTickets[host.env.id]?.let { t ->
+            client.reconnectTickets[host.env.id] = AhpSessionClient.ReconnectTicket(t.clientId, t.atMs - 15 * 60_000L)
+        }
+        assertTrue((client.closedHostClientIdleMs(host.env.id) ?: 0L) >= 15 * 60_000L)
+        val initializes = host.receivedMethods().count { it == "initialize" }
+
+        assertTrue("renewed", runBlocking { client.refreshHostClient("gh-token", host.env.also { routeTo = host }) { true } })
+        assertFalse("socket closed again", client.isConnectedToHost(host.env.id))
+        assertTrue("idle again from now", (client.closedHostClientIdleMs(host.env.id) ?: Long.MAX_VALUE) < 60_000L)
+        assertEquals("a resume, not a new client", initializes, host.receivedMethods().count { it == "initialize" })
+    }
+
+    @Test
     fun slowReconnect_explainsThatTheHostMayBeWakingTheSession() {
         val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
         attach()

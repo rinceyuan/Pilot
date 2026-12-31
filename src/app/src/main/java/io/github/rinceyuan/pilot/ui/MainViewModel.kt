@@ -138,6 +138,7 @@ data class MainUiState(
     val steerByDefault: Boolean = true,
     /** Cloud history downloads on mobile data as on Wi-Fi (off: only on a tap there). */
     val autoDownloadHistoryOnMobile: Boolean = false,
+    val screenOffHostKeepAlive: Boolean = true,
     /** Remembered mode selection for the "New remote session" dialog (`interactive`, `plan`, `autopilot`). */
     val lastCreateSessionMode: String = "interactive",
     val completions: List<ChatCompletionItem> = emptyList(),
@@ -476,6 +477,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var isScreenInteractive = true
     @Volatile
     private var ahpSuspendedForScreenOff = false
+        set(value) {
+            field = value
+            if (!value) hostKeepAliveJob?.cancel()
+        }
+
+    private var hostKeepAliveJob: Job? = null
     private val powerManager =
         application.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private val screenStateReceiver = object : BroadcastReceiver() {
@@ -1006,6 +1013,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 lastPinnedBgRefreshAtMs = savedLastBgAt,
                 steerByDefault = tokenStore.isSteerByDefault(),
                 autoDownloadHistoryOnMobile = tokenStore.autoDownloadHistoryOnMobile,
+            screenOffHostKeepAlive = tokenStore.screenOffHostKeepAlive,
                 lastCreateSessionMode = tokenStore.getLastCreateSessionMode(),
                 localPinnedSessionIds = tokenStore.getLocalPinnedSessionIds(),
                 pcNotOpenMarks = tokenStore.getPcNotOpenMarks(),
@@ -2761,6 +2769,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setSteerByDefault(enabled: Boolean) {
         tokenStore.setSteerByDefault(enabled)
         _uiState.update { it.copy(steerByDefault = enabled) }
+    }
+
+    fun setScreenOffHostKeepAlive(enabled: Boolean) {
+        tokenStore.screenOffHostKeepAlive = enabled
+        _uiState.update { it.copy(screenOffHostKeepAlive = enabled) }
+        if (!enabled) hostKeepAliveJob?.cancel() else if (ahpSuspendedForScreenOff) startHostKeepAlive()
     }
 
     fun setAutoDownloadHistoryOnMobile(enabled: Boolean) {
@@ -6272,7 +6286,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             )
         }
+        startHostKeepAlive()
         android.util.Log.i("MainViewModel", "Entered screen-off sleep mode (AHP stream paused, TaskFeed kept)")
+    }
+
+    /**
+     * While asleep, renews the recently used hosts' memory of this client before they forget it (~20 min), so the
+     * first opens after unlocking resume (~1 s) instead of a full handshake (5-7 s). Best effort: it runs when the
+     * process is awake (TaskFeed traffic, alerts), for at most [HOST_KEEPALIVE_MAX_SLEEP_MS] of one sleep.
+     */
+    private fun startHostKeepAlive() {
+        if (!tokenStore.screenOffHostKeepAlive) return
+        hostKeepAliveJob?.cancel()
+        val sleptAt = System.currentTimeMillis()
+        hostKeepAliveJob = viewModelScope.launch {
+            while (ahpSuspendedForScreenOff && System.currentTimeMillis() - sleptAt < HOST_KEEPALIVE_MAX_SLEEP_MS) {
+                delay(HOST_KEEPALIVE_CHECK_MS)
+                if (!ahpSuspendedForScreenOff || !tokenStore.screenOffHostKeepAlive) break
+                val st = _uiState.value
+                if (st.isNetworkOffline) continue
+                val token = tokenStore.token?.takeIf { it.isNotBlank() } ?: break
+                val recent = synchronized(recentlyOpenedHostIds) { recentlyOpenedHostIds.toList() }
+                val hosts = (recent + ahpClient.preferredParkHostIds).distinct()
+                    .mapNotNull { id -> st.environments.firstOrNull { it.id == id && it.status == "online" && it.findAuthHpkeKey() != null } }
+                    .take(HOST_KEEPALIVE_MAX_HOSTS)
+                for (env in hosts) {
+                    if (!ahpSuspendedForScreenOff) break
+                    val idleMs = ahpClient.closedHostClientIdleMs(env.id) ?: continue
+                    if (idleMs < HOST_KEEPALIVE_AFTER_IDLE_MS) continue
+                    val startedAt = System.currentTimeMillis()
+                    val ok = ahpClient.refreshHostClient(token, env) { ahpSuspendedForScreenOff }
+                    diagnosticsLog.record(
+                        "AhpPerf",
+                        "screen-off keep-alive env=${env.id} idle=${idleMs / 60_000}min ok=$ok ms=${System.currentTimeMillis() - startedAt}"
+                    )
+                }
+            }
+        }
     }
 
     private fun handleNetworkTransition() {
@@ -6433,6 +6483,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val BAND_DONE_REPEAT_MS = 2 * 60_000L
         /** How long a band notification waits for its text (filled ~6 s after the alert: 3 s settle + a catch-up). */
         private const val BAND_ALERT_TEXT_WAIT_MS = 12_000L
+        /** Screen-off keep-alive: checked every minute, a host renewed after 12 min idle (it forgets at ~20). */
+        private const val HOST_KEEPALIVE_CHECK_MS = 60_000L
+        private const val HOST_KEEPALIVE_AFTER_IDLE_MS = 12 * 60_000L
+        private const val HOST_KEEPALIVE_MAX_HOSTS = 3
+        private const val HOST_KEEPALIVE_MAX_SLEEP_MS = 4 * 60 * 60_000L
         private const val PENDING_HANDED_OFF_TOAST = "这条消息已交给 Copilot，撤不回了；它会在这一轮结束后作为新一轮执行"
         /** A connecting attach whose progress has not changed this long is treated as hung (host `initialize` can take ~45 s). */
         private const val ATTACH_STALL_MS = 75_000L
