@@ -632,6 +632,13 @@ class TokenStore internal constructor(
         prefs.edit { if (set.isEmpty()) remove(KEY_PREWARM_PROBE_CLIENT_IDS) else putStringSet(KEY_PREWARM_PROBE_CLIENT_IDS, set) }
     }
 
+    /** Per-host resume tickets and host profiles (AhpSessionClient.exportReconnectState), kept across restarts. */
+    fun getReconnectState(): String? = prefs.getString(KEY_RECONNECT_STATE, null)
+
+    fun setReconnectState(json: String) {
+        prefs.edit { if (json.isBlank() || json == "{}") remove(KEY_RECONNECT_STATE) else putString(KEY_RECONNECT_STATE, json) }
+    }
+
     /** The sessions opened last (id to when), kept across restarts so their prewarming resumes at once. */
     fun getRecentlyOpenedSessions(): Map<String, Long> =
         prefs.getStringSet(KEY_RECENT_OPENED_SESSIONS, emptySet()).orEmpty().mapNotNull { entry ->
@@ -658,6 +665,7 @@ class TokenStore internal constructor(
             remove(KEY_HISTORY_UNAVAILABLE_CHATS)
             remove(KEY_SESSIONS_WITH_BG_WORK)
             remove(KEY_PREWARM_PROBE_CLIENT_IDS)
+            remove(KEY_RECONNECT_STATE)
             remove("disposed_sessions")
             remove(KEY_PINNED_OBSERVED_STATES)
             remove(KEY_PENDING_PINNED_ATTENTION)
@@ -725,6 +733,7 @@ class TokenStore internal constructor(
         internal const val KEY_HISTORY_UNAVAILABLE_CHATS = "history_unavailable_chats_v1"
         internal const val KEY_SESSIONS_WITH_BG_WORK = "sessions_with_bg_work_v1"
         internal const val KEY_PREWARM_PROBE_CLIENT_IDS = "prewarm_probe_client_ids_v1"
+        internal const val KEY_RECONNECT_STATE = "reconnect_state_v1"
         internal const val KEY_PARKED_CONNECTION_LIMIT = "parked_connection_limit_v1"
         internal const val KEY_STEER_BY_DEFAULT = "steer_by_default_v1"
         internal const val KEY_LAST_CREATE_SESSION_MODE = "last_create_session_mode_v1"

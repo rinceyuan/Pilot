@@ -890,6 +890,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ahpClient.seedHistoryUnavailableChatUris(tokenStore.getHistoryUnavailableChats())
         tokenStore.getSessionsWithBackgroundWork().forEach { backgroundStatusCheckedAt[it] = 0L to true }
         ahpClient.seedPrewarmProbeClientIds(tokenStore.getPrewarmProbeClientIds())
+        ahpClient.importReconnectState(tokenStore.getReconnectState())
         ahpClient.onPrewarmProbeClientIdsChanged = { ids -> tokenStore.setPrewarmProbeClientIds(ids) }
         // A chat whose cloud history was empty may still get one exported later; ask again after a day.
         ahpClient.onHistoryUnavailable = { chatUri -> tokenStore.addHistoryUnavailableChat(chatUri, 24 * 60 * 60_000L) }
@@ -3233,12 +3234,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return io.github.rinceyuan.pilot.network.isProactivelyHeavySession(live.usageInfo, live.checkpoints.size, historyId)
     }
 
+    /** A process killed in the background otherwise forgot every host's resume ticket (see exportReconnectState). */
+    private fun persistReconnectState() {
+        val state = ahpClient.exportReconnectState()
+        viewModelScope.launch(Dispatchers.IO) { tokenStore.setReconnectState(state) }
+    }
+
     fun onAppBackgrounded() {
         Log.i(CONN_LOG_TAG, "app backgrounded")
         diagnosticsLog.record("Lifecycle", "app backgrounded phase=${liveState.value.phase}")
         isAppInForeground = false
         PinnedSessionRefreshWorker.isForegroundAppActive = false
         lastBackgroundedAtMs = System.currentTimeMillis()
+        // A host prewarm started during a brief visit (a notification tapped and left) went on handshaking in the
+        // background, and the socket was suspended at screen-off soon after (device: 3 of 6 host prewarms unused).
+        if (_uiState.value.screen == AppScreen.SESSIONS && prewarmJob?.isActive == true) {
+            prewarmJob?.cancel()
+            diagnosticsLog.record("AhpPerf", "host prewarm cancelled: app backgrounded")
+        }
+        prewarmRetryJob?.cancel()
+        persistReconnectState()
         // The snapshot reached disk only on leaving the chat or screen-off. An app update or a background kill
         // right after switching apps lost it, and a long chat then reopened empty behind a 10+ MB history download.
         // Not while a history backfill runs: the visible turns are then a stale preview that must not be paired
@@ -6018,6 +6033,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!isScreenInteractive && (ahpSuspendedForScreenOff || screenOffSuspendJob?.isActive == true)) return
         Log.i(CONN_LOG_TAG, "screen off")
         diagnosticsLog.record("Lifecycle", "screen off phase=${liveState.value.phase}")
+        persistReconnectState()
         isScreenInteractive = false
         screenOffSuspendJob?.cancel()
         screenOffSuspendJob = viewModelScope.launch {

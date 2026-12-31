@@ -427,6 +427,65 @@ class AhpSessionClient(
 
     internal val hostProfiles = ConcurrentHashMap<String, HostProfile>()
 
+    /**
+     * [reconnectTickets] and [hostProfiles] as JSON, so the first open of each host after a process restart (an app
+     * update, a background kill) resumes too instead of the full handshake (device: 12 of 68 opens, ~5.4 s vs ~1.5 s).
+     */
+    fun exportReconnectState(): String = kotlinx.serialization.json.buildJsonObject {
+        val now = System.currentTimeMillis()
+        for ((envId, ticket) in reconnectTickets) {
+            if (now - ticket.atMs > RECONNECT_TICKET_MAX_AGE_MS) continue
+            val profile = hostProfiles[envId] ?: continue
+            put(envId, kotlinx.serialization.json.buildJsonObject {
+                put("clientId", ticket.clientId)
+                put("at", ticket.atMs)
+                put("dir", profile.defaultDirectory)
+                put("models", kotlinx.serialization.json.buildJsonArray {
+                    profile.availableModels.forEach { m ->
+                        add(kotlinx.serialization.json.buildJsonObject {
+                            put("id", m.id)
+                            put("name", m.name)
+                            put("vendor", m.vendor)
+                            m.maxContextWindow?.let { put("ctx", it) }
+                            put("efforts", kotlinx.serialization.json.JsonArray(m.reasoningEfforts.map { kotlinx.serialization.json.JsonPrimitive(it) }))
+                            put("tiers", kotlinx.serialization.json.JsonArray(m.contextTiers.map { kotlinx.serialization.json.JsonPrimitive(it) }))
+                        })
+                    }
+                })
+            })
+        }
+    }.toString()
+
+    fun importReconnectState(raw: String?) {
+        if (raw.isNullOrBlank()) return
+        val root = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return
+        val now = System.currentTimeMillis()
+        for ((envId, el) in root) {
+            val o = el as? JsonObject ?: continue
+            val clientId = o["clientId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
+            val at = o["at"]?.jsonPrimitive?.longOrNull ?: continue
+            if (now - at > RECONNECT_TICKET_MAX_AGE_MS) continue
+            fun strings(key: String, m: JsonObject) = (m[key] as? kotlinx.serialization.json.JsonArray)
+                ?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+            val models = (o["models"] as? kotlinx.serialization.json.JsonArray)?.mapNotNull { me ->
+                val m = me as? JsonObject ?: return@mapNotNull null
+                val id = m["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                io.github.rinceyuan.pilot.data.ModelOption(
+                    id = id,
+                    name = m["name"]?.jsonPrimitive?.contentOrNull ?: id,
+                    vendor = m["vendor"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    maxContextWindow = m["ctx"]?.jsonPrimitive?.intOrNull,
+                    reasoningEfforts = strings("efforts", m),
+                    contextTiers = strings("tiers", m)
+                )
+            }.orEmpty()
+            // A host without its model list would leave the chat's model picker empty after a resume.
+            if (models.isEmpty()) continue
+            reconnectTickets.putIfAbsent(envId, ReconnectTicket(clientId, at))
+            hostProfiles.putIfAbsent(envId, HostProfile(models, o["dir"]?.jsonPrimitive?.contentOrNull.orEmpty()))
+        }
+    }
+
     internal fun reconnectClientIdFor(envId: String): String? {
         if (lastReconnectEnvId == envId) lastReconnectClientId?.let { return it }
         val ticket = reconnectTickets[envId] ?: return null

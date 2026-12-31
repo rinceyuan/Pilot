@@ -43,6 +43,7 @@ class FakeHostConnectionTest {
 
     private lateinit var host: FakeAhpHost
     private lateinit var client: AhpSessionClient
+    private lateinit var http: okhttp3.OkHttpClient
     private val extraHosts = mutableListOf<FakeAhpHost>()
 
     /** Host that GitHub API calls currently reach (the REST endpoints carry no usable host id in JVM tests). */
@@ -53,7 +54,7 @@ class FakeHostConnectionTest {
         host = FakeAhpHost("a")
         host.snapshotTurns += host.turn("t1", "hello", "t1-m" to "hi there")
         routeTo = host
-        val http = okhttp3.OkHttpClient.Builder()
+        http = okhttp3.OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val req = chain.request()
                 val target = routeTo
@@ -986,6 +987,32 @@ class FakeHostConnectionTest {
         val s = awaitState("back on A") { st -> st.phase == ConnectionPhase.CONNECTED && st.sessionUri == host.sessionUri }
         assertEquals("hi there", text(s, "t1-m"))
         assertEquals("fresh connection", 2, host.connectCount.get())
+    }
+
+    @Test
+    fun processRestart_resumesWithTheSavedClientIdInsteadOfAFullHandshake() {
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }
+        client.cacheCurrentSessionSnapshot()
+        val snapshot = client.getCachedSessionSnapshot(host.sessionUri)!!
+        client.hostProfiles[host.env.id] = AhpSessionClient.HostProfile(
+            listOf(io.github.rinceyuan.pilot.data.ModelOption(id = "m1", name = "Model 1")), "C:\\work"
+        )
+        val saved = client.exportReconnectState()
+        // The process dies: its sockets go, only what was saved survives.
+        client.closeAllParkedConnections("process death")
+        client.closeSocketInternal()
+        host.emit(host.chatUri, turnStarted("t2", "while away"))
+        host.emit(host.chatUri, part("t2", "t2-m", "done"))
+
+        client = AhpSessionClient(http, CmcApiClient(http))
+        client.importReconnectState(saved)
+        synchronized(client.sessionSnapshotCacheLock) { client.sessionSnapshotCache[host.sessionUri] = snapshot }
+        attach()
+        val s = awaitState("resumed") { st -> st.phase == ConnectionPhase.CONNECTED && text(st, "t2-m") == "done" }
+        assertEquals("hi there", text(s, "t1-m"))
+        assertEquals("no second initialize", 1, host.receivedMethods().count { it == "initialize" })
+        assertEquals(listOf("m1"), s.availableModels.map { it.id })
     }
 
     @Test
