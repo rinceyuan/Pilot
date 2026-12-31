@@ -2541,9 +2541,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     envKeysSuspect = true
                     // Clear stuck CONNECTING progress and surface ERROR/offline state before scheduling retry
                     ahpClient.failSessionTransition(e.message ?: "连接失败")
+                    // The host restart loop retries on its own and shows its progress: no second retry schedule, and
+                    // no toast per attempt (device: 7 「连接失败，正在自动重连」 in 2 min while the host came back up).
+                    val restarting = hostRestartJob?.isActive == true
                     // Transient reconnect failure on a live session: keep retrying instead of downgrading to read-only
-                    maybeScheduleAutoReconnect(session, e.message)
-                    if (!fromAutoReconnect && !_uiState.value.isNetworkOffline) {
+                    if (!restarting) maybeScheduleAutoReconnect(session, e.message)
+                    if (!fromAutoReconnect && !restarting && !_uiState.value.isNetworkOffline) {
                         // Device logs: a host busy with an active turn can leave `initialize` unanswered for
                         // ~45 s and then recover; say so instead of reporting a generic connection failure.
                         val toast = if (e.message.orEmpty().contains("宿主机响应超时")) {
@@ -3197,7 +3200,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 while (System.currentTimeMillis() < dropDeadline && liveState.value.phase == ConnectionPhase.CONNECTED) {
                     delay(300L)
                 }
-                ahpClient.prepareForHostRestart(live.sessionUri ?: "ahp-session:/$sessionId")
+                ahpClient.prepareForHostRestart(live.sessionUri ?: "ahp-session:/$sessionId", hostId)
                 delay(3_000L)
 
                 var recovered = false
@@ -3232,7 +3235,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             break
                         }
                         // Host may still be finishing startup or session catalog hydration; reset and retry.
-                        ahpClient.prepareForHostRestart("ahp-session:/$sessionId")
+                        ahpClient.prepareForHostRestart("ahp-session:/$sessionId", hostId)
                     }
                     delay(2_500L)
                 }

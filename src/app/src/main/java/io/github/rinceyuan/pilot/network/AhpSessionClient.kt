@@ -1313,8 +1313,12 @@ class AhpSessionClient(
      * Tears down the stale socket and clears zombie-turn tracking before reconnecting to a freshly restarted host,
      * while preserving the rendered chat transcript on screen during the transition.
      */
-    fun prepareForHostRestart(sessionUri: String? = currentSessionUri) {
-        closeAllParkedConnections("host restart")
+    fun prepareForHostRestart(sessionUri: String? = currentSessionUri, hostEnvId: String? = null) {
+        // Only the restarting host's sockets: the other hosts' parked ones were closed too (device: three hosts,
+        // each next open a full handshake).
+        val restartingEnvId = hostEnvId ?: connectedEnvId ?: lastReconnectEnvId
+        if (restartingEnvId == null) closeAllParkedConnections("host restart")
+        else parkedPool.values.filter { it.env.id == restartingEnvId }.forEach { closeParked(it, "host restart") }
         closeSocketInternal()
         lastReconnectEnvId?.let { reconnectTickets.remove(it) }
         lastReconnectEnvId = null
@@ -1535,6 +1539,7 @@ class AhpSessionClient(
                 if (this@AhpSessionClient.webSocket === webSocket) {
                     if (awpsSessionLostAtMs == 0L) awpsSessionLostAtMs = System.currentTimeMillis()
                     stopAhpKeepAliveTimer()
+                    cacheBeforeLosingSocket()
                     failAllPending(t)
                     this@AhpSessionClient.webSocket = null
                     connectedEnvId = null
@@ -1561,6 +1566,7 @@ class AhpSessionClient(
                         awpsConnectionId = null
                         awpsReconnectionToken = null
                     }
+                    cacheBeforeLosingSocket()
                     failAllPending(IllegalStateException("WebSocket 已关闭 ($code)"))
                     this@AhpSessionClient.webSocket = null
                     connectedEnvId = null
@@ -1720,6 +1726,7 @@ class AhpSessionClient(
                     if (this@AhpSessionClient.webSocket === webSocket) {
                         if (awpsSessionLostAtMs == 0L) awpsSessionLostAtMs = System.currentTimeMillis()
                         stopAhpKeepAliveTimer()
+                        cacheBeforeLosingSocket()
                         failAllPending(t)
                         this@AhpSessionClient.webSocket = null
                         connectedEnvId = null
@@ -1745,6 +1752,7 @@ class AhpSessionClient(
                             awpsConnectionId = null
                             awpsReconnectionToken = null
                         }
+                        cacheBeforeLosingSocket()
                         failAllPending(IllegalStateException("WebSocket 已关闭 ($code)"))
                         this@AhpSessionClient.webSocket = null
                         connectedEnvId = null
@@ -1892,6 +1900,15 @@ class AhpSessionClient(
                 disk.save(snapshot, generation)
             }
         }
+    }
+
+    /**
+     * Saves the live chat (turns and seq) before its socket is lost. Saved later, in ERROR, the seq is no longer
+     * trusted and the older snapshot is kept: the retry then replayed everything again (device: a 22 MB snapshot
+     * replay, its re-authentication timed out, and the next two retries fetched the same 22 MB from the old seq).
+     */
+    private fun cacheBeforeLosingSocket() {
+        runCatching { cacheCurrentSessionSnapshot() }
     }
 
     /** Keeps [failed]'s turns for display but never replays from its seq again (see the hot-replay failure path). */
@@ -2650,6 +2667,7 @@ class AhpSessionClient(
     internal fun failCurrentSocket(ws: WebSocket, reason: String, diag: String) {
         if (webSocket !== ws) return
         onDiagEvent?.invoke("AhpPerf", "$diag; dropping socket")
+        cacheBeforeLosingSocket()
         closeSocketInternal()
         _state.update {
             if (it.phase == ConnectionPhase.READ_ONLY_HISTORY) it

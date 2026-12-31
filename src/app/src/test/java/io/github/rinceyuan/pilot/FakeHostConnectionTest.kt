@@ -180,6 +180,22 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun aDroppedSocket_keepsWhatItReceivedForTheNextReplay() {
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, part("t2", "t2-m", "a"))
+        host.emit(host.chatUri, complete("t2"))
+        awaitState("t2 done") { st -> st.turns.any { it.id == "t2" && !it.isActive } }
+        val seq = client.lastSeenServerSeq.get()
+        host.dropConnection()
+        awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+        val cached = client.getCachedSessionSnapshot(host.sessionUri)
+        assertEquals("the retry resumes after what was received, not from an older save", seq, cached?.lastServerSeq)
+        assertTrue(cached!!.turns.any { it.id == "t2" })
+    }
+
+    @Test
     fun attach_loadsSnapshotAndConnects() {
         attach()
         val s = awaitState("connected with snapshot") { it.phase == ConnectionPhase.CONNECTED && it.turns.isNotEmpty() }
