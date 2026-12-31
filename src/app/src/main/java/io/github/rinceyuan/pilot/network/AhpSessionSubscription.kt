@@ -1680,6 +1680,7 @@ suspend fun AhpSessionClient.attachToSession(
     val attachStartMs = System.currentTimeMillis()
     if (cloudHistoryDownload?.let { it.sessionUri != sessionUri } == true) cancelCloudHistoryDownload()
     val previous = lastSubscription
+    cancelPrewarmProbe(sessionUri)
     val cachedBeforeUnsub = loadCachedSessionSnapshot(sessionUri)
     onDiagEvent?.invoke(
         "AhpPerf",

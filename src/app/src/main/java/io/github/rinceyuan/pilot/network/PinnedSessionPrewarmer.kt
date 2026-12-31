@@ -10,6 +10,8 @@ import io.github.rinceyuan.pilot.data.isPlaceholderSessionTitle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -155,9 +157,44 @@ internal suspend fun AhpSessionClient.prewarmPinnedSessionSnapshot(
                 ?.takeIf { System.currentTimeMillis() - it.cachedAtMs < PREWARM_REUSE_MS }
                 ?.let { return@withLock it }
         }
-        probePinnedSessionSnapshot(token, env, sessionUri)
+        // A probe that just failed is not repeated at once: device, an alert-text fill started a second 12 s
+        // timeout right after the prewarm's, still holding the host when the user opened the session.
+        prewarmFailedAtMs[sessionUri]?.let { failedAt ->
+            val agoMs = System.currentTimeMillis() - failedAt
+            if (agoMs < PREWARM_RETRY_AFTER_FAILURE_MS) {
+                onDiagEvent?.invoke("PinnedPrewarm", "skipped $sessionUri: its last prewarm failed ${agoMs / 1000}s ago")
+                return@withLock null
+            }
+        }
+        // Run as a child the user's open can cancel (cancelPrewarmProbe) without cancelling the caller's loop.
+        val probe = backfillScope.async { probePinnedSessionSnapshot(token, env, sessionUri) }
+        prewarmProbeJobs[sessionUri] = probe
+        try {
+            probe.await()
+        } catch (ce: CancellationException) {
+            if (!probe.isCancelled || !currentCoroutineContext().isActive) throw ce
+            onDiagEvent?.invoke("PinnedPrewarm", "cancelled $sessionUri: the session was opened")
+            null
+        } finally {
+            prewarmProbeJobs.remove(sessionUri, probe)
+            // The caller went away (its loop cancelled): the probe runs outside it, so stop it too.
+            if (!currentCoroutineContext().isActive) probe.cancel()
+        }
     }
 }
+
+/** In-flight prewarm probes by session, so opening the session stops its probe at once. */
+private val prewarmProbeJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<CachedSessionSnapshot?>>()
+
+/** The user opens [sessionUri]: its probe would only compete with the open for the same host (device: 33.6 s open). */
+internal fun cancelPrewarmProbe(sessionUri: String) {
+    prewarmProbeJobs.remove(sessionUri)?.cancel()
+}
+
+/** When each session's last prewarm failed (a timeout, the relay closed, ...). */
+private val prewarmFailedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+private const val PREWARM_RETRY_AFTER_FAILURE_MS = 2 * 60_000L
 
 private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
     token: String,
@@ -367,6 +404,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         // made the next open skip it and download the cloud history again (device: 24 MB twice within 34 s).
         hotReplayFailedAtMs.remove(sessionUri)
         noteReplayWentThrough(sessionUri)
+        prewarmFailedAtMs.remove(sessionUri)
         val receivedChars = probe.receivedFrameChars.get()
         if (receivedChars >= PREWARM_HEAVY_CHARS) heavyPrewarmChars[sessionUri] = receivedChars
         else heavyPrewarmChars.remove(sessionUri)
@@ -380,6 +418,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         throw ce
     } catch (t: Throwable) {
         Log.d("PinnedPrewarm", "Prewarm skipped for $sessionUri: ${t.message}")
+        prewarmFailedAtMs[sessionUri] = System.currentTimeMillis()
         if (t is RelayClosedException) {
             // The host cuts off this backlog: an open would wait for the same cut before its full subscribe.
             prewarmReplayDroppedAtMs[sessionUri] = System.currentTimeMillis()

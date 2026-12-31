@@ -21,14 +21,9 @@
     <list class="dlist" if="{{ sid && !reading }}">
       <!-- Every list-item has a fixed height: on the band an item sized only by its text collapses to nothing
            (1.0.13 showed only the buttons). Long texts are wrapped here into one fixed-height item per line. -->
-      <!-- The title is wrapped here, one text per line: the band draws a multi-line text as one line, so a two-line
-           slot showed one line and a blank band under it. The head is as tall as the lines it has. -->
-      <list-item type="head2" class="dhead" if="{{ titleLines.length > 1 }}">
-        <text class="dtitle1">{{ titleLines[0] }}</text>
-        <text class="dtitle1">{{ titleLines[1] }}</text>
-        <text class="meta" style="color: {{ metaColor }}">{{ meta }}</text>
-      </list-item>
-      <list-item type="head1" class="dhead1" if="{{ titleLines.length <= 1 }}">
+      <!-- One title line, ellipsized by the band: it draws a multi-line text as one line, and a title wrapped here by
+           estimated glyph widths came out wider (the band cut the first line short and still showed a second). -->
+      <list-item type="head1" class="dhead1">
         <text class="dtitle1">{{ dTitle }}</text>
         <text class="meta" style="color: {{ metaColor }}">{{ meta }}</text>
       </list-item>
@@ -121,8 +116,6 @@ const SNIPPET_UNITS = 11.8
 const LINE_UNITS = 13
 const STEP_UNITS = 14.2
 const MAX_SNIPPET_LINES = 16
-// The detail title: 296 px at 28 px.
-const TITLE_UNITS = 10.5
 // How far a drag down from the top of the list has to go to refresh it.
 const PULL_PX = 70
 // The last list, shown at once on the next launch while the link is still opening (up to a minute).
@@ -264,7 +257,6 @@ export default {
     page: 0,
     pages: 0,
     pageInfo: '',
-    titleLines: [],
     pageLines: []
   },
   rt() {
@@ -723,7 +715,6 @@ export default {
   },
   setTitle(title) {
     this.dTitle = title || ''
-    this.titleLines = wrap(this.dTitle, TITLE_UNITS, 2, false)
   },
   /** The reader's single head line: the page and the session title. */
   readerHead(state) {
@@ -912,22 +903,16 @@ export default {
   width: 336px;
   height: 480px;
 }
-.dhead {
-  width: 336px;
-  height: 124px;
-  padding: 12px 20px 0 20px;
-  flex-direction: column;
-}
 .dhead1 {
   width: 336px;
-  height: 92px;
+  height: 80px;
   padding: 12px 20px 0 20px;
   flex-direction: column;
 }
 .dtitle1 {
   width: 296px;
-  height: 36px;
-  font-size: 28px;
+  height: 32px;
+  font-size: 24px;
   color: #ffffff;
   font-weight: bold;
   lines: 1;
@@ -1000,15 +985,6 @@ export default {
   height: 80px;
   padding: 8px 20px 8px 20px;
   flex-direction: column;
-}
-.dtitle {
-  width: 296px;
-  height: 72px;
-  font-size: 28px;
-  color: #ffffff;
-  font-weight: bold;
-  lines: 2;
-  text-overflow: ellipsis;
 }
 .meta {
   width: 296px;
