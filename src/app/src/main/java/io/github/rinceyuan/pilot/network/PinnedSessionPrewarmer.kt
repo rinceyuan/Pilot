@@ -135,6 +135,7 @@ private val prewarmLocks = java.util.concurrent.ConcurrentHashMap<String, kotlin
 
 /** A prewarm that received this much (~2 MB) is not repeated on mobile data. */
 internal const val PREWARM_HEAVY_CHARS = 2L * 1024 * 1024
+internal const val ALERT_TEXT_MAX_PREWARM_CHARS = 16L * 1024 * 1024
 
 /** A snapshot cached this recently is as good as a new probe. */
 private const val PREWARM_REUSE_MS = 3_000L
@@ -344,7 +345,10 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
             // later prewarms and attaches do not keep trying dead sequence numbers from the old host PID.
             invalidateHostSeqs(env.id)
         }
-        if (resultType != "replay" || cached.sessionUri in missing || chatUri in missing || hostRestarted) {
+        // A snapshot answer is already here in full: dropped, the next prewarm asked from the same old seq and got the
+        // same snapshot again (device: one session skipped 3 times in 6 min, ~5 MB each), and so did the open.
+        val isSnapshot = resultType == "snapshot" && !hostRestarted
+        if (!isSnapshot && (resultType != "replay" || cached.sessionUri in missing || chatUri in missing || hostRestarted)) {
             probe.discardReplayGate(gateToken)
             onDiagEvent?.invoke(
                 "PinnedPrewarm",
@@ -353,10 +357,10 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
             return null
         }
 
-        val actions = (result["actions"] as? JsonArray)
+        val actions = if (isSnapshot) emptyList() else (result["actions"] as? JsonArray)
             ?.mapNotNull { it as? JsonObject }
             .orEmpty()
-        val replayServerSeq = result["serverSeq"]?.jsonPrimitive?.longOrNull
+        val replayServerSeq = if (isSnapshot) null else result["serverSeq"]?.jsonPrimitive?.longOrNull
 
         // Stop the probe socket BEFORE reducing `actions` so no concurrent OkHttp callback can race
         // with `_state` or `lastSeenServerSeq` while we assemble the cached snapshot.
@@ -366,6 +370,10 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         probe.currentSessionUri = cached.sessionUri
         probe.currentChatUri = chatUri
         probe.lastSeenServerSeq.set(cached.lastServerSeq)
+        if (isSnapshot && !probe.applyReconnectSnapshots(result, cached.sessionUri, chatUri, cached.sessionTitle)) {
+            onDiagEvent?.invoke("PinnedPrewarm", "skipped $sessionUri: type=snapshot without both channels resumed=$resumed")
+            return null
+        }
         for (actionParams in actions) {
             probe.handleActionParams(actionParams, bypassReplayGate = true)
         }
@@ -376,7 +384,9 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         if (finalTurns.isEmpty()) return null
         // From the replay itself: the probe's shared seq could also count a live frame that slipped in as it closed.
         val replayedSeq = actions.mapNotNull { it["serverSeq"]?.jsonPrimitive?.longOrNull }.maxOrNull() ?: 0L
-        val finalSeq = maxOf(replayedSeq, replayServerSeq ?: 0L, cached.lastServerSeq)
+        // A snapshot holds the state as of its fromSeq (applyReconnectSnapshots adopted it).
+        val finalSeq = if (isSnapshot) probe.lastSeenServerSeq.get()
+        else maxOf(replayedSeq, replayServerSeq ?: 0L, cached.lastServerSeq)
 
         val resolvedTitle = when {
             !isPlaceholderSessionTitle(finalState.sessionTitle) -> finalState.sessionTitle
@@ -431,7 +441,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         else heavyPrewarmChars.remove(sessionUri)
         onDiagEvent?.invoke(
             "PinnedPrewarm",
-            "prewarmed $sessionUri actions=${actions.size} seq=${cached.lastServerSeq}->$finalSeq turns=${finalTurns.size} " +
+            "prewarmed $sessionUri ${if (isSnapshot) "snapshot" else "actions=${actions.size}"} seq=${cached.lastServerSeq}->$finalSeq turns=${finalTurns.size} " +
                 "resumed=$resumed ms=${System.currentTimeMillis() - startedAtMs} kb=${receivedChars / 1024}"
         )
         prewarmed

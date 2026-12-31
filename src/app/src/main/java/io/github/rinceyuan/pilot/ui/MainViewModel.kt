@@ -731,6 +731,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!isLive) {
             // No catch-up will run: the band need not wait for the settle delay either.
             _uiState.value.let { st -> if (st.isNetworkOffline || (st.pinnedPrewarmWifiOnly && !isUnmeteredNetwork())) return false }
+            session0.ahpResourceUri?.takeIf { ahpClient.alertTextTooCostly(it) }?.let {
+                diagnosticsLog.record("Attention", "alert text skipped ${alert.sessionId.take(8)}: catching it up is too heavy")
+                return false
+            }
             delay(ALERT_DETAIL_SETTLE_MS)
         }
         val st = _uiState.value

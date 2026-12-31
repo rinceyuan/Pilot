@@ -1112,6 +1112,17 @@ class AhpSessionClient(
     /** Sessions whose last prewarm received at least [PREWARM_HEAVY_CHARS]: not prewarmed on mobile data. */
     internal val heavyPrewarmChars = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
+    /**
+     * Catching [sessionUri] up only for an alert's text costs more than the text is worth: its chat is too big for the
+     * relay, or its last prewarm brought [ALERT_TEXT_MAX_PREWARM_CHARS] or more (device: 20 MB, 21 s, for a band
+     * notification that still went out generic, and the next session's alert waited behind it).
+     */
+    internal fun alertTextTooCostly(sessionUri: String): Boolean {
+        if ((heavyPrewarmChars[sessionUri] ?: 0L) >= ALERT_TEXT_MAX_PREWARM_CHARS) return true
+        val chatUri = getCachedSessionSnapshot(sessionUri)?.chatUri ?: return false
+        return chatUri in definitiveOversizedChatUris
+    }
+
     internal val historyBackfillGen = AtomicLong(0L)
 
     /** The cloud history download of the chat in view, shared by every attach of that chat. */

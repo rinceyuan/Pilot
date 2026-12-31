@@ -548,6 +548,32 @@ class PinnedSessionRefreshTest {
     }
 
     @Test
+    fun aSnapshotAnswer_isKeptAsTheNewCache() = runBlocking {
+        val host = FakeAhpHost("snap")
+        val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
+        try {
+            host.snapshotTurns += host.turn("t1", "first", "m1" to "reply 1")
+            withTimeout(15_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Chat") }
+            client.cacheCurrentSessionSnapshot()
+            client.unsubscribeCurrent()
+            delay(150L)
+            val seqBefore = client.getCachedSessionSnapshot(host.sessionUri)!!.lastServerSeq
+            // Out of the host's replay window: it answers with full snapshots, here holding a newer turn.
+            host.snapshotTurns += host.turn("t2", "second", "m2" to "reply 2")
+            host.reconnectMode = "snapshot"
+            val updated = withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) }
+            assertNotNull("the snapshot was already downloaded: kept, not thrown away", updated)
+            assertEquals(listOf("t1", "t2"), updated!!.turns.map { it.id })
+            assertTrue(updated.lastServerSeq >= seqBefore)
+            assertEquals(updated.lastServerSeq, client.getCachedSessionSnapshot(host.sessionUri)?.lastServerSeq)
+        } finally {
+            runCatching { client.closeAllParkedConnections("test end") }
+            runCatching { client.closeSocketInternal() }
+            host.close()
+        }
+    }
+
+    @Test
     fun noPrewarmStartsWhileTheSessionIsBeingOpened() = runBlocking {
         val host = FakeAhpHost("opening")
         val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))

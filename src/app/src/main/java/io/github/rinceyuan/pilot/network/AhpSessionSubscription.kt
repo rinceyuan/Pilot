@@ -1091,7 +1091,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
 }
 
 /** Applies a `reconnect` result of type `snapshot`; false (nothing applied) unless it holds both channels. */
-private fun AhpSessionClient.applyReconnectSnapshots(
+internal fun AhpSessionClient.applyReconnectSnapshots(
     result: JsonObject,
     sessionUri: String,
     chatUri: String,
