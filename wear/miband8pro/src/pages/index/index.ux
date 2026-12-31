@@ -21,12 +21,14 @@
     <list class="dlist" if="{{ sid && !reading }}">
       <!-- Every list-item has a fixed height: on the band an item sized only by its text collapses to nothing
            (1.0.13 showed only the buttons). Long texts are wrapped here into one fixed-height item per line. -->
-      <!-- A one-line title gets a shorter head: the two-line slot left a blank band under it. -->
-      <list-item type="head" class="dhead" if="{{ !titleOneLine }}">
-        <text class="dtitle">{{ dTitle }}</text>
+      <!-- The title is wrapped here, one text per line: the band draws a multi-line text as one line, so a two-line
+           slot showed one line and a blank band under it. The head is as tall as the lines it has. -->
+      <list-item type="head2" class="dhead" if="{{ titleLines.length > 1 }}">
+        <text class="dtitle1">{{ titleLines[0] }}</text>
+        <text class="dtitle1">{{ titleLines[1] }}</text>
         <text class="meta" style="color: {{ metaColor }}">{{ meta }}</text>
       </list-item>
-      <list-item type="head1" class="dhead1" if="{{ titleOneLine }}">
+      <list-item type="head1" class="dhead1" if="{{ titleLines.length <= 1 }}">
         <text class="dtitle1">{{ dTitle }}</text>
         <text class="meta" style="color: {{ metaColor }}">{{ meta }}</text>
       </list-item>
@@ -262,7 +264,7 @@ export default {
     page: 0,
     pages: 0,
     pageInfo: '',
-    titleOneLine: false,
+    titleLines: [],
     pageLines: []
   },
   rt() {
@@ -721,7 +723,7 @@ export default {
   },
   setTitle(title) {
     this.dTitle = title || ''
-    this.titleOneLine = wrap(this.dTitle, TITLE_UNITS, 2, false).length <= 1
+    this.titleLines = wrap(this.dTitle, TITLE_UNITS, 2, false)
   },
   /** The reader's single head line: the page and the session title. */
   readerHead(state) {
@@ -912,7 +914,7 @@ export default {
 }
 .dhead {
   width: 336px;
-  height: 128px;
+  height: 124px;
   padding: 12px 20px 0 20px;
   flex-direction: column;
 }
