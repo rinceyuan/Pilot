@@ -22,4 +22,16 @@ class BandAlertCoalescerTest {
         assertEquals(BandAlertCoalescer.Offer.QUEUED, c.offer("[PC] 已完成 · B", "y", 10L))
         assertEquals("2 个会话有更新" to "已完成 · A\n已完成 · B", c.drain())
     }
+
+    @Test
+    fun drainedNotificationNamesItsSessionOnlyWhenThereIsOne() {
+        val c = BandAlertCoalescer()
+        c.offer("已完成 · A", "x", 0L, sid = "a")
+        c.drain()
+        assertEquals("a", c.lastDrainedSid)
+        c.offer("已完成 · A", "y", 1L, sid = "a")
+        c.offer("已完成 · B", "z", 2L, sid = "b")
+        c.drain()
+        assertNull("a batch of several opens the list", c.lastDrainedSid)
+    }
 }

@@ -296,9 +296,9 @@ class CopilotIslandService : Service() {
         /** requestId: the ask_user request the alert was posted for (null for a plain quick reply). */
         var directReplyHandler: ((text: String, requestId: String?) -> Unit)? = null
 
-        /** Also receives each attention alert (title, body), e.g. to mirror it to the band. */
+        /** Also receives each attention alert (title, body, its session id if known), e.g. to mirror it to the band. */
         @Volatile
-        var bandAlertSink: ((title: String, body: String) -> Unit)? = null
+        var bandAlertSink: ((title: String, body: String, sessionId: String?) -> Unit)? = null
 
         @Volatile
         private var isRunning = false
@@ -444,12 +444,13 @@ class CopilotIslandService : Service() {
             approvalToolCallId: String? = null,
             allowDirectReply: Boolean = false,
             replyPlaceholder: String = "快捷回复 Copilot…",
-            replyRequestId: String? = null
+            replyRequestId: String? = null,
+            sessionId: String? = null
         ) {
             if (alertKey == lastAttentionAlertKey && hasPostedAttentionAlert) return
             lastAttentionAlertKey = alertKey
             hasPostedAttentionAlert = true
-            bandAlertSink?.invoke(title, body)
+            bandAlertSink?.invoke(title, body, sessionId)
             val appCtx = context.applicationContext
             ensureAlertChannel(appCtx)
             val launchIntent = Intent(appCtx, MainActivity::class.java).apply {
@@ -688,7 +689,7 @@ class CopilotIslandService : Service() {
             } else {
                 System.currentTimeMillis().also { crossHostAlertTimes[sessionId] = it }
             }
-            if (!update && !flapped) bandAlertSink?.invoke(title, body)
+            if (!update && !flapped) bandAlertSink?.invoke(title, body, sessionId)
 
             val builder = Notification.Builder(appCtx, channelId)
                 .setSmallIcon(R.mipmap.ic_launcher)

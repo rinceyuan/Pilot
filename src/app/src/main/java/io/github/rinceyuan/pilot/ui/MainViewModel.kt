@@ -1365,6 +1365,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val isResultConfirm = pendingTool.status == ToolCallStatus.PENDING_RESULT_CONFIRMATION
                         CopilotIslandService.notifyAttentionNeeded(
                             context = getApplication(),
+                            sessionId = activeSession.id,
                             alertKey = "tool:${pendingTool.id}:${pendingTool.status}",
                             title = "需要远程审批 · $titleForAlert",
                             body = pendingTool.confirmationTitle.ifBlank { pendingTool.displayName },
@@ -1376,6 +1377,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val (_, authTool) = authRequiredPair
                         CopilotIslandService.notifyAttentionNeeded(
                             context = getApplication(),
+                            sessionId = activeSession.id,
                             alertKey = "auth:${authTool.id}",
                             title = "需要完成工具授权 · $titleForAlert",
                             body = authTool.authDescription.ifBlank { "${authTool.displayName} 需要二次授权认证" }
@@ -1385,6 +1387,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val replyHint = inputRequestReplyHint(pendingInputReq)
                         CopilotIslandService.notifyAttentionNeeded(
                             context = getApplication(),
+                            sessionId = activeSession.id,
                             alertKey = "input:${pendingInputReq.id}",
                             title = "Copilot 正在等你回答 · $titleForAlert",
                             body = pendingInputReq.message.ifBlank {
@@ -1398,6 +1401,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     sessionAlert != null -> {
                         CopilotIslandService.notifyAttentionNeeded(
                             context = getApplication(),
+                            sessionId = activeSession.id,
                             alertKey = "alert:${sessionAlert.id}",
                             title = "需要远程介入 · $titleForAlert",
                             body = sessionAlert.message.ifBlank { sessionAlert.title.ifBlank { "电脑端 Copilot 正在等待你的确认" } },
@@ -5013,12 +5017,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** The session of the last band notification and when it was sent; see [WearProtocol.listMessage]'s focus. */
+    @Volatile private var bandAlertFocus: Pair<String, Long>? = null
+
     private fun applyBandAlertSink() {
         CopilotIslandService.bandAlertSink = if (tokenStore.wearBridgeEnabled && tokenStore.wearNotifyEnabled) {
             // While Pilot's band app is open it buzzes for these itself (sendWearAlerts): no second notification.
-            { title, body ->
+            { title, body, sessionId ->
                 if (!wearBridge.bandActive(WEAR_APP_OPEN_MS)) {
-                    when (bandAlertCoalescer.offer(title, body, System.currentTimeMillis())) {
+                    when (bandAlertCoalescer.offer(title, body, System.currentTimeMillis(), sessionId)) {
                         io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.DUPLICATE ->
                             diagnosticsLog.record("Wear", "notify \"${title.take(30)}\" skipped: sent already")
                         io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.QUEUED -> Unit
@@ -5026,6 +5033,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             delay(BAND_ALERT_BATCH_MS)
                             val (t, b) = bandAlertCoalescer.drain() ?: return@launch
                             val result = wearBridge.notify(t, b)
+                            // A band notification cannot open the band app (Mi Fitness shows it, the app is not told):
+                            // opening Pilot on the band soon after goes straight to this session instead.
+                            if (result.isSuccess) bandAlertFocus = bandAlertCoalescer.lastDrainedSid?.let { it to System.currentTimeMillis() }
                             diagnosticsLog.record("Wear", "notify \"${t.take(30)}\" -> ${result.exceptionOrNull()?.message ?: "ok"}")
                         }
                     }
@@ -5350,11 +5360,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return if (s < 60L) s / 15L * 15L else s / 60L * 60L
     }
 
-    private suspend fun pushWearUpdate(force: Boolean = false) {
+    private suspend fun pushWearUpdate(force: Boolean = false, focus: String? = null) {
         val sid = bandViewingSid
         val detail = sid?.let { wearDetail(it) }
         val bytes = detail?.let { io.github.rinceyuan.pilot.wear.WearProtocol.detailMessage(it) }
-        val payload = bytes ?: io.github.rinceyuan.pilot.wear.WearProtocol.listMessage(wearListItems())
+        val payload = bytes ?: io.github.rinceyuan.pilot.wear.WearProtocol.listMessage(wearListItems(), focus)
         val key = payload.decodeToString()
         if (!force && key == lastWearPush) return
         lastWearPush = key
@@ -5409,7 +5419,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update { it.copy(bandAppVersion = v) }
                     }
                     bandViewingSid = null
-                    pushWearUpdate(force = true)
+                    // Kept until the band opens a session: a hello repeats until a list gets through.
+                    val focus = bandAlertFocus?.takeIf { System.currentTimeMillis() - it.second < BAND_ALERT_FOCUS_MS }?.first
+                        ?.takeIf { wearSession(it) != null }
+                    if (focus != null) diagnosticsLog.record("Wear", "band opened after a notification: focus ${focus.take(8)}")
+                    pushWearUpdate(force = true, focus = focus)
                 }
                 is io.github.rinceyuan.pilot.wear.WearProtocol.Incoming.Refresh -> {
                     bandViewingSid = null
@@ -5422,6 +5436,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     pushWearUpdate(force = true)
                 }
                 is io.github.rinceyuan.pilot.wear.WearProtocol.Incoming.Open -> {
+                    bandAlertFocus = null
                     bandViewingSid = msg.sid
                     val session = wearSession(msg.sid)
                     if (session != null && session.isLiveCapable && wearBlockedReason(msg.sid) == null) ensureWearSessionLive(session)
@@ -6312,6 +6327,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         /** A stop the host neither confirms nor refuses within this long means the turn was not running there. */
         private const val UNANSWERED_CANCEL_MS = 6_000L
         private const val BACKGROUND_WAIT_SETTLE_MS = 15_000L
+        /** Opening Pilot on the band this soon after its notification opens that notification's session. */
+        private const val BAND_ALERT_FOCUS_MS = 10 * 60_000L
         private const val PENDING_HANDED_OFF_TOAST = "这条消息已交给 Copilot，撤不回了；它会在这一轮结束后作为新一轮执行"
         /** A connecting attach whose progress has not changed this long is treated as hung (host `initialize` can take ~45 s). */
         private const val ATTACH_STALL_MS = 75_000L

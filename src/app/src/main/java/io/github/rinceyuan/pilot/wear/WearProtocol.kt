@@ -156,9 +156,11 @@ object WearProtocol {
         }
     }
 
-    fun listMessage(items: List<ListItem>): ByteArray = frame {
+    /** [focus]: the band app opens this session at once (it was just opened after a notification about it). */
+    fun listMessage(items: List<ListItem>, focus: String? = null): ByteArray = frame {
         put("v", VERSION)
         put("t", "list")
+        focus?.let { put("focus", it) }
         put("items", buildJsonArray {
             items.take(MAX_LIST_ITEMS).forEach { item ->
                 add(buildJsonObject {

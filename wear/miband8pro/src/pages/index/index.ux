@@ -316,6 +316,8 @@ export default {
       this.requestDetail()
     } else {
       rt.tries = 0
+      // Also an app brought back from the background may open a notified session (the phone drops it once a session is opened).
+      rt.gotList = false
       this.refresh()
     }
     rt.heartbeat = setInterval(() => send({ t: 'ping', v: 1 }), HEARTBEAT_MS)
@@ -357,6 +359,20 @@ export default {
       this.statusColor = '#3fb950'
       this.emptyText = '没有在线会话'
       this.saveList(msg.items || [])
+      // Opened soon after a notification (a band notification cannot open the app itself): the phone names its
+      // session, opened at once. Only the first list after launch, so a later one never pulls the user away.
+      const firstList = !rt.gotList
+      rt.gotList = true
+      if (firstList && msg.focus && !this.sid) {
+        let row = null
+        this.items.forEach((r) => {
+          if (r.sid === msg.focus) row = r
+        })
+        if (row) {
+          this.open(row)
+          return
+        }
+      }
       // The detail is open but the phone went back to the list (e.g. it restarted): ask for the session again.
       if (this.sid && !rt.openTimer) this.requestDetail()
     } else if (msg.t === 'session') {
