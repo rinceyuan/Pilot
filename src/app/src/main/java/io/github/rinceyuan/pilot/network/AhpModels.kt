@@ -131,6 +131,12 @@ internal suspend fun ChangesetFileDiff.loadDiff(read: suspend (String) -> JsonOb
     }.getOrElse { copy(diff = "", diffError = "无法读取文件差异，请重试") }
 }
 
+/**
+ * [chatUri]'s last cloud history download ([atMs], [bytes] decoded) brought nothing the chat did not show: its cloud
+ * export lags the host, so downloading it again to fill the gap most likely brings nothing either.
+ */
+data class CloudHistoryLag(val chatUri: String, val atMs: Long, val bytes: Long)
+
 data class LiveSessionState(
     val phase: ConnectionPhase = ConnectionPhase.DISCONNECTED,
     val environmentName: String = "",
@@ -188,6 +194,8 @@ data class LiveSessionState(
     val historyBackfillBytes: Long = 0L,
     /** Retry number of the running cloud history download (0 = first try); a retry starts again from 0 bytes. */
     val historyBackfillRetry: Int = 0,
+    /** Set when the open chat's cloud history is known to lag the host (see [CloudHistoryLag]). */
+    val cloudHistoryLag: CloudHistoryLag? = null,
     /** A live-only (lightweight) chat whose cloud history download failed or was interrupted; can be retried. */
     val historyBackfillMissing: Boolean = false,
     /** A lightweight chat showing only its cached / live turns; the older ones are in the cloud, loaded on request. */

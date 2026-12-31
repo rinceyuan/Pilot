@@ -441,6 +441,8 @@ class AhpSessionClient(
      * nothing). Their lightweight open waits for a tap, as on mobile data; a download that adds turns clears it.
      */
     internal val staleCloudHistories = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>()
+    /** Decoded size of those useless downloads, for the gap card (this process only). */
+    private val staleCloudHistoryBytes = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     @Volatile var onStaleCloudHistoriesChanged: ((Map<String, Pair<Long, Long>>) -> Unit)? = null
 
@@ -463,13 +465,24 @@ class AhpSessionClient(
         val onScreen = HashSet(shown)
         _state.value.takeIf { it.chatUri == chatUri }?.turns?.mapTo(onScreen) { it.id }
         getCachedSessionSnapshot(sessionUri)?.takeIf { it.chatUri == chatUri }?.turns?.mapTo(onScreen) { it.id }
+        val bytes = _state.value.takeIf { it.chatUri == chatUri }?.historyBackfillBytes ?: 0L
         val changed = if (onScreen.isNotEmpty() && history.all { it.id in onScreen }) {
             staleCloudHistories[chatUri] = history.size.toLong() to System.currentTimeMillis()
+            if (bytes > 0L) staleCloudHistoryBytes[chatUri] = bytes
             onDiagEvent?.invoke("ChatPerf", "cloud history of $chatUri added nothing (${history.size} turns, all on screen): next opens wait for a tap")
             true
-        } else staleCloudHistories.remove(chatUri) != null
+        } else {
+            staleCloudHistoryBytes.remove(chatUri)
+            staleCloudHistories.remove(chatUri) != null
+        }
         if (changed) onStaleCloudHistoriesChanged?.invoke(staleCloudHistories.toMap())
+        val lag = cloudHistoryLag(chatUri)
+        _state.update { s -> if (s.chatUri == chatUri && s.cloudHistoryLag != lag) s.copy(cloudHistoryLag = lag) else s }
     }
+
+    internal fun cloudHistoryLag(chatUri: String): CloudHistoryLag? =
+        staleCloudHistories[chatUri]?.takeIf { cloudHistoryStale(chatUri) }
+            ?.let { CloudHistoryLag(chatUri, it.second, staleCloudHistoryBytes[chatUri] ?: 0L) }
 
     internal fun cloudHistoryStale(chatUri: String): Boolean =
         staleCloudHistories[chatUri]?.let { System.currentTimeMillis() - it.second < REPLAY_DROP_MEMORY_MS } == true

@@ -926,6 +926,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                 historyBackfillMissing = historyFailed,
                 cloudHistoryOnDemand = (cachedComplete || deferLatest) && chatUri !in historyUnavailableChatUris,
                 unsyncedAfterTurnId = if (deferLatest) mergedTurns.lastOrNull()?.id else null,
+                cloudHistoryLag = if (deferLatest && historyStale) cloudHistoryLag(chatUri) else null,
                 pendingMessages = emptyList(),
                 stuckTurnId = knownUnrecoverable ?: s.stuckTurnId,
                 unrecoverableStuckTurnId = knownUnrecoverable,

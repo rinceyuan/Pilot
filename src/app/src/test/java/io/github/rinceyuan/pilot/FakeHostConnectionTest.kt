@@ -1113,10 +1113,12 @@ class FakeHostConnectionTest {
         assertEquals("the gap follows the last cached turn", "t1", s.unsyncedAfterTurnId)
         Thread.sleep(500)
         assertEquals("not downloaded on Wi-Fi", 0, host.historyRequests.get())
+        assertEquals("the gap card says the cloud copy lags", host.chatUri, s.cloudHistoryLag?.chatUri)
 
         // A download that brings a turn the screen lacks makes the chat download as usual again.
         client.noteCloudHistoryDownloaded(host.chatUri, host.sessionUri, s.turns + first.turns.first().copy(id = "t0"))
         assertFalse(client.cloudHistoryStale(host.chatUri))
+        assertNull(client.state.value.cloudHistoryLag)
     }
 
     @Test

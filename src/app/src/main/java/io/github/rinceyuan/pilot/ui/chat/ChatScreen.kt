@@ -335,6 +335,16 @@ fun ChatScreen(
         else displayTurns.subList(totalTurns - visibleCount, totalTurns)
     }
 
+    val cloudLag = liveState.cloudHistoryLag?.takeIf { it.chatUri == liveState.chatUri }
+    // A chat whose last cloud download added nothing: a second tap confirms downloading it again.
+    var cloudLoadArmed by remember(cloudLag) { mutableStateOf(false) }
+    LaunchedEffect(cloudLoadArmed) {
+        if (cloudLoadArmed) {
+            delay(6_000L)
+            cloudLoadArmed = false
+        }
+    }
+
     fun loadMoreOlder() {
         if (hiddenCount > 0) {
             val toAdd = minOf(loadStep, hiddenCount)
@@ -345,7 +355,12 @@ fun ChatScreen(
             visibleCount += 20
             onLoadOlderTurns()
         } else if ((liveState.historyBackfillMissing || liveState.cloudHistoryOnDemand) && !liveState.isLoadingOlderTurns) {
-            onLoadCloudHistory()
+            if (cloudLag != null && !liveState.historyBackfillMissing && !cloudLoadArmed) {
+                cloudLoadArmed = true
+            } else {
+                cloudLoadArmed = false
+                onLoadCloudHistory()
+            }
         }
     }
 
@@ -2217,6 +2232,11 @@ fun ChatScreen(
                                                     "↑ 还有 $hiddenCount 轮已缓存历史，上滑或点此展开"
                                                 } else if (hasRemoteOlder) {
                                                     "↑ 点此从宿主机加载更早对话"
+                                                } else if (liveState.cloudHistoryOnDemand && cloudLag != null) {
+                                                    if (cloudLoadArmed) "再点一次确认下载" +
+                                                        (cloudLag.bytes.takeIf { it > 0L }?.let { "（约 %.0f MB）".format(it / (1024.0 * 1024.0)) } ?: "") +
+                                                        "，可能仍没有新内容"
+                                                    else "↑ 云端记录落后于电脑，上次下载没有新内容；仍要下载请点此"
                                                 } else if (liveState.cloudHistoryOnDemand) {
                                                     "↑ 更早的记录在云端，点此加载"
                                                 } else {
@@ -2282,6 +2302,7 @@ fun ChatScreen(
                                     loading = liveState.isLoadingOlderTurns,
                                     receivedBytes = liveState.historyBackfillBytes,
                                     failed = liveState.historyBackfillMissing,
+                                    lag = liveState.cloudHistoryLag?.takeIf { it.chatUri == liveState.chatUri },
                                     onLoad = onLoadCloudHistory
                                 )
                             }
@@ -2461,11 +2482,45 @@ private fun BackToPreviousChip(title: String, onClick: () -> Unit) {
 
 private val QUICK_SIDE_WIDTH = 92.dp
 
+private fun formatLagAge(atMs: Long): String {
+    val min = ((System.currentTimeMillis() - atMs) / 60_000L).coerceAtLeast(0L)
+    return when {
+        min < 1 -> "刚才"
+        min < 60 -> "$min 分钟前"
+        else -> "${min / 60} 小时前"
+    }
+}
+
 /** Marks where the turns after the cached ones are missing (not downloaded on mobile data); a tap loads them. */
 @Composable
-private fun UnsyncedTurnsNotice(loading: Boolean, receivedBytes: Long, failed: Boolean, onLoad: () -> Unit) {
+private fun UnsyncedTurnsNotice(
+    loading: Boolean,
+    receivedBytes: Long,
+    failed: Boolean,
+    lag: io.github.rinceyuan.pilot.network.CloudHistoryLag?,
+    onLoad: () -> Unit
+) {
+    // The cloud copy lagged the host last time (device: 102-122 MB, ~15 s, for no new turn, then tapped again):
+    // say so, and let a second tap confirm the download.
+    var armed by remember(lag) { mutableStateOf(false) }
+    LaunchedEffect(armed) {
+        if (armed) {
+            delay(6_000L)
+            armed = false
+        }
+    }
+    val lagSize = lag?.bytes?.takeIf { it > 0L }?.let { "%.0f MB".format(it / (1024.0 * 1024.0)) }
     Surface(
-        onClick = { if (!loading) onLoad() },
+        onClick = {
+            when {
+                loading -> Unit
+                lag != null && !failed && !armed -> armed = true
+                else -> {
+                    armed = false
+                    onLoad()
+                }
+            }
+        },
         color = GhColors.Surface,
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(1.dp, GhColors.Yellow.copy(alpha = 0.6f)),
@@ -2486,6 +2541,11 @@ private fun UnsyncedTurnsNotice(loading: Boolean, receivedBytes: Long, failed: B
                         "正在下载离开期间的对话 %.1f MB...".format(receivedBytes / (1024.0 * 1024.0))
                     loading -> "正在下载离开期间的对话..."
                     failed -> "离开期间的对话下载失败，点此重试"
+                    lag != null && armed ->
+                        "再点一次确认下载" + (lagSize?.let { "（约 $it）" } ?: "") + "，可能仍没有新内容"
+                    lag != null ->
+                        "离开期间的对话未同步：云端记录落后于电脑，${formatLagAge(lag.atMs)}下载的云端记录" +
+                            (lagSize?.let { "（$it）" } ?: "") + "没有新内容，请在电脑上查看。仍要下载请点此"
                     else -> "离开期间的对话未同步（云端记录较大，未自动下载；移动网络下可在设置中改为自动），点此下载"
                 },
                 style = MaterialTheme.typography.labelMedium,
