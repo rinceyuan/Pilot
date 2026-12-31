@@ -617,16 +617,18 @@ class TokenStore internal constructor(
     }
 
     /** Per host, the prewarm probe's last client id (host id to client id), resumed by the next probe. */
-    fun getPrewarmProbeClientIds(): Map<String, String> =
+    fun getPrewarmProbeClientIds(): Map<String, Pair<String, Long>> =
         prefs.getStringSet(KEY_PREWARM_PROBE_CLIENT_IDS, emptySet()).orEmpty().mapNotNull { entry ->
-            val env = entry.substringBefore('|')
-            val id = entry.substringAfter('|', "")
-            if (env.isNotBlank() && id.isNotBlank()) env to id else null
+            val parts = entry.split('|')
+            val env = parts.getOrNull(0).orEmpty()
+            val id = parts.getOrNull(1).orEmpty()
+            val at = parts.getOrNull(2)?.toLongOrNull() ?: return@mapNotNull null
+            if (env.isNotBlank() && id.isNotBlank()) env to (id to at) else null
         }.toMap()
 
-    fun setPrewarmProbeClientIds(ids: Map<String, String>) {
-        val set = ids.entries.filter { it.key.isNotBlank() && it.value.isNotBlank() }.take(16)
-            .mapTo(LinkedHashSet()) { "${it.key}|${it.value}" }
+    fun setPrewarmProbeClientIds(ids: Map<String, Pair<String, Long>>) {
+        val set = ids.entries.filter { it.key.isNotBlank() && it.value.first.isNotBlank() }.take(16)
+            .mapTo(LinkedHashSet()) { "${it.key}|${it.value.first}|${it.value.second}" }
         prefs.edit { if (set.isEmpty()) remove(KEY_PREWARM_PROBE_CLIENT_IDS) else putStringSet(KEY_PREWARM_PROBE_CLIENT_IDS, set) }
     }
 

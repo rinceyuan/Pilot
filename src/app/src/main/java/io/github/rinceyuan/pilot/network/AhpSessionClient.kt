@@ -672,14 +672,29 @@ class AhpSessionClient(
 
     private val hostActiveSessionsReadAtMs = ConcurrentHashMap<String, Long>()
 
-    /** Per host, the client id of the last prewarm probe; the next probe resumes it instead of a full handshake. */
-    internal val prewarmProbeClientIds = ConcurrentHashMap<String, String>()
+    /**
+     * Per host, the client id of the last prewarm probe and when it was re-authenticated; the next probe resumes it
+     * instead of a full handshake. Older than [RECONNECT_TICKET_MAX_AGE_MS] it is not offered, like the main client's.
+     */
+    internal val prewarmProbeClientIds = ConcurrentHashMap<String, Pair<String, Long>>()
 
     /** Persists [prewarmProbeClientIds] so the first prewarm after a restart can resume too. */
-    @Volatile var onPrewarmProbeClientIdsChanged: ((Map<String, String>) -> Unit)? = null
+    @Volatile var onPrewarmProbeClientIdsChanged: ((Map<String, Pair<String, Long>>) -> Unit)? = null
 
-    fun seedPrewarmProbeClientIds(ids: Map<String, String>) {
-        prewarmProbeClientIds.putAll(ids.filter { it.key.isNotBlank() && it.value.isNotBlank() })
+    fun seedPrewarmProbeClientIds(ids: Map<String, Pair<String, Long>>) {
+        prewarmProbeClientIds.putAll(ids.filter { it.key.isNotBlank() && it.value.first.isNotBlank() })
+    }
+
+    /** Takes the host's probe client id if still fresh enough to resume. */
+    internal fun takePrewarmProbeClientId(envId: String): String? {
+        val (id, at) = prewarmProbeClientIds.remove(envId) ?: return null
+        return id.takeIf { System.currentTimeMillis() - at < RECONNECT_TICKET_MAX_AGE_MS }
+    }
+
+    /** Logout / cache clear: nothing of the old login may be resumed. */
+    fun forgetPrewarmProbeClients() {
+        prewarmProbeClientIds.clear()
+        onPrewarmProbeClientIdsChanged?.invoke(emptyMap())
     }
 
     /** True on a metered (mobile) network: the cloud history is then only downloaded when the user asks for it. */

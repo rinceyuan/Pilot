@@ -207,7 +207,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         return Triple(reply, gate, clientId)
     }
     return try {
-        val resumeId = prewarmProbeClientIds.remove(env.id)
+        val resumeId = takePrewarmProbeClientId(env.id)
         var resumed = resumeId != null
         val (result, gateToken, probeClientId) = try {
             connectAndReplay(resumeId)
@@ -245,7 +245,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
                     timeoutMs = 8_000
                 )
             }.onSuccess {
-                prewarmProbeClientIds[env.id] = probeClientId
+                prewarmProbeClientIds[env.id] = probeClientId to System.currentTimeMillis()
                 onPrewarmProbeClientIdsChanged?.invoke(prewarmProbeClientIds.toMap())
             }
         }

@@ -1684,6 +1684,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         liveTitleCache.clear()
         hydratedCloudSessionCache.clear()
         hydratedCloudLookupAtMs.clear()
+        backgroundStatusCheckedAt.clear()
+        ahpClient.forgetPrewarmProbeClients()
         lastHostDiscoveryAtMs.clear()
         _uiState.update {
             it.copy(
@@ -1724,6 +1726,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         diagnosticsLog.clear()
         hydratedCloudSessionCache.clear()
         hydratedCloudLookupAtMs.clear()
+        backgroundStatusCheckedAt.clear()
+        ahpClient.forgetPrewarmProbeClients()
         lastCloudSessions = emptyList()
         lastActiveTasksSummary = null
         lastActiveTasksAtMs = 0L
