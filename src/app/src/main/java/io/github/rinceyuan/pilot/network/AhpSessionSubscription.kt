@@ -2749,7 +2749,13 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
  * a screen-off sleep. Needs the host's profile (models, default directory) and a cached seq of one of its sessions;
  * false lets the caller do the full handshake.
  */
-internal suspend fun AhpSessionClient.tryFastPrewarm(token: String, env: EnvironmentInfo): Boolean = connectMutex.withLock {
+internal suspend fun AhpSessionClient.tryFastPrewarm(
+    token: String,
+    env: EnvironmentInfo,
+    // Screen-off keep-alive: true at the end closes the socket again, and only the renewed client id is kept. The
+    // chat on screen (maybe another host's) keeps its models, client id and auth; nothing reads the host's sessions.
+    closeAfterIf: (() -> Boolean)? = null
+): Boolean = connectMutex.withLock {
     if (webSocket != null && connectedEnvId == env.id) return@withLock true
     val clientId = reconnectClientIdFor(env.id) ?: return@withLock false
     val idleMs = hostIdleMs(env.id, reconnectTickets[env.id]?.atMs ?: 0L)
@@ -2811,6 +2817,10 @@ internal suspend fun AhpSessionClient.tryFastPrewarm(token: String, env: Environ
         connectedEnvId = env.id
         lastReconnectEnvId = env.id
         lastReconnectClientId = conn.clientId
+        if (closeAfterIf?.invoke() == true) {
+            closeSocketInternal()
+            return@withLock true
+        }
         lastAuthToken = token
         lastAuthEnv = env
         lastAuthChallenge = challenge

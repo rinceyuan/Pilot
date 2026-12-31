@@ -483,6 +483,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
     private var hostKeepAliveJob: Job? = null
+
+    /** When the screen-off keep-alive last failed for each host: it waits [HOST_KEEPALIVE_RETRY_MS] before the next try. */
+    private val hostKeepAliveFailedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val powerManager =
         application.getSystemService(Context.POWER_SERVICE) as? PowerManager
     private val screenStateReceiver = object : BroadcastReceiver() {
@@ -6314,8 +6317,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (!ahpSuspendedForScreenOff) break
                     val idleMs = ahpClient.closedHostClientIdleMs(env.id) ?: continue
                     if (idleMs < HOST_KEEPALIVE_AFTER_IDLE_MS) continue
+                    // A failure (no cached seq, network) retried every minute logged and dialed every minute.
                     val startedAt = System.currentTimeMillis()
+                    if (startedAt - (hostKeepAliveFailedAtMs[env.id] ?: 0L) < HOST_KEEPALIVE_RETRY_MS) continue
                     val ok = ahpClient.refreshHostClient(token, env) { ahpSuspendedForScreenOff }
+                    if (ok) hostKeepAliveFailedAtMs.remove(env.id) else hostKeepAliveFailedAtMs[env.id] = System.currentTimeMillis()
                     diagnosticsLog.record(
                         "AhpPerf",
                         "screen-off keep-alive env=${env.id} idle=${idleMs / 60_000}min ok=$ok ms=${System.currentTimeMillis() - startedAt}"
@@ -6488,6 +6494,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val HOST_KEEPALIVE_AFTER_IDLE_MS = 12 * 60_000L
         private const val HOST_KEEPALIVE_MAX_HOSTS = 3
         private const val HOST_KEEPALIVE_MAX_SLEEP_MS = 4 * 60 * 60_000L
+        private const val HOST_KEEPALIVE_RETRY_MS = 5 * 60_000L
         private const val PENDING_HANDED_OFF_TOAST = "这条消息已交给 Copilot，撤不回了；它会在这一轮结束后作为新一轮执行"
         /** A connecting attach whose progress has not changed this long is treated as hung (host `initialize` can take ~45 s). */
         private const val ATTACH_STALL_MS = 75_000L

@@ -679,15 +679,11 @@ class AhpSessionClient(
     /**
      * Screen-off keep-alive: a host forgets a client ~20 min after its last connection, and the next open then pays
      * the whole handshake (device: 5-7 s after a longer screen-off, ~1 s on a resume). Resumes [env] with its
-     * remembered client id, which renews it, and closes that socket again unless an open took it over meanwhile.
+     * remembered client id, which renews it, and closes that socket again in the same step; woken meanwhile, the
+     * socket stays as after a prewarm.
      */
-    suspend fun refreshHostClient(token: String, env: EnvironmentInfo, stillAsleep: () -> Boolean): Boolean {
-        val ok = runCatchingActive { tryFastPrewarm(token, env) }.getOrDefault(false)
-        if (ok) connectMutex.withLock {
-            if (stillAsleep() && webSocket != null && connectedEnvId == env.id && currentSessionUri == null) closeSocketInternal()
-        }
-        return ok
-    }
+    suspend fun refreshHostClient(token: String, env: EnvironmentInfo, stillAsleep: () -> Boolean): Boolean =
+        runCatchingActive { tryFastPrewarm(token, env, closeAfterIf = stillAsleep) }.getOrDefault(false)
 
     /** How long [envId]'s connection has been gone; 0 while its socket is open. */
     internal fun hostIdleMs(envId: String, ticketAtMs: Long): Long {
@@ -928,7 +924,7 @@ class AhpSessionClient(
      */
     @Volatile internal var cloudHistoryDiskCache: io.github.rinceyuan.pilot.data.SessionSnapshotDiskCache? = null
 
-    private val hostActiveSessionsReadAtMs = ConcurrentHashMap<String, Long>()
+    internal val hostActiveSessionsReadAtMs = ConcurrentHashMap<String, Long>()
 
     private val recentListSessions = ConcurrentHashMap<String, Pair<Long, JsonObject>>()
 
