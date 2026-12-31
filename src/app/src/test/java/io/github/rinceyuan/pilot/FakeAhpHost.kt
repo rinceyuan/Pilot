@@ -123,6 +123,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     private val connCounter = AtomicInteger(0)
     private val clientCounter = AtomicInteger(0)
     val connectCount = AtomicInteger(0)
+    /** Delay (ms) of the REST connect / reconnect answer (the relay ticket). */
+    @Volatile var restDelayMs = 0L
     val resumeCount = AtomicInteger(0)
 
     val env: EnvironmentInfo = EnvironmentInfo(
@@ -160,6 +162,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                             }
                         }
                         MockResponse().setResponseCode(200).setBody(body.toString())
+                            .setHeadersDelay(restDelayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
                     }
                     path.startsWith("/client/hubs/ahp") -> {
                         val resumeId = url.queryParameter("awps_connection_id")

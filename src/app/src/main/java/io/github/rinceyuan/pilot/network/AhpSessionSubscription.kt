@@ -464,6 +464,13 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
     chatUri: String,
     fallbackTitle: String
 ): Boolean = connectMutex.withLock {
+    // A prewarm of this host held the lock (it was still fetching its ticket, no socket yet, when this attach chose
+    // this path): its fresh connection serves the hot path. Resuming here closed it and connected again (device:
+    // 3-4 s waited, then the whole reconnect on top).
+    if (webSocket != null && connectedEnvId == env.id) {
+        onDiagEvent?.invoke("AhpPerf", "fast reconnect skipped: a prewarm just connected env=${env.id}")
+        return@withLock false
+    }
     val prevClientId = reconnectClientIdFor(env.id) ?: return@withLock false
     val idleMs = hostIdleMs(env.id, reconnectTickets[env.id]?.atMs ?: 0L)
     val idleMin = idleMs / 60_000

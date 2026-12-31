@@ -1238,6 +1238,29 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun attachWhileAPrewarmOfItsHostFetchesItsTicket_usesThePrewarmedSocket() {
+        attach()
+        awaitState("on 1") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }
+        // Back on the session list: the chat is cached, so its next open may resume.
+        client.cacheCurrentSessionSnapshot()
+        host.dropConnection()
+        host.forgetRelayConnections()
+        awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+        host.restDelayMs = 1_000
+        val prewarm = Thread {
+            runBlocking { client.prewarmHostConnection("gh-token", host.env.also { routeTo = host }, parkSubscribedSession = true) }
+        }.apply { start() }
+        Thread.sleep(300)
+        host.restDelayMs = 0
+        // The prewarm is still waiting for its relay ticket (no socket yet) when the session is opened.
+        val tickets = host.connectCount.get()
+        attach()
+        prewarm.join(10_000)
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        assertEquals("only the prewarm's ticket", tickets, host.connectCount.get())
+    }
+
+    @Test
     fun slowReconnect_explainsThatTheHostMayBeWakingTheSession() {
         val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
         attach()
