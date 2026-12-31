@@ -197,6 +197,11 @@ data class LiveSessionState(
      * attach after the host unloaded the chat). Shown at the bottom: the user waited seconds for new turns, unaware.
      */
     val isSyncingLatestTurns: Boolean = false,
+    /**
+     * The turns after this (cached) one up to the live ones were not loaded: on mobile data a lightweight attach no
+     * longer downloads the whole cloud history (~10 MB) just to fill them. The chat marks the gap; a tap loads it.
+     */
+    val unsyncedAfterTurnId: String? = null,
     val isOversizedWithoutHistory: Boolean = false,
     val projectionStoppedReason: String? = null,
     val modelCallFailure: String? = null,

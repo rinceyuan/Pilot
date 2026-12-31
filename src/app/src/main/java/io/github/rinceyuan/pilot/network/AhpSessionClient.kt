@@ -840,6 +840,12 @@ class AhpSessionClient(
     /** True on a metered (mobile) network: the cloud history is then only downloaded when the user asks for it. */
     @Volatile var isMeteredNetwork: () -> Boolean = { false }
 
+    /** Characters received on this client's sockets (~bytes: frames are JSON, mostly ASCII); sizes a prewarm. */
+    internal val receivedFrameChars = java.util.concurrent.atomic.AtomicLong()
+
+    /** Sessions whose last prewarm received at least [PREWARM_HEAVY_CHARS]: not prewarmed on mobile data. */
+    internal val heavyPrewarmChars = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     internal val historyBackfillGen = AtomicLong(0L)
 
     /** The cloud history download of the chat in view, shared by every attach of that chat. */
@@ -1574,7 +1580,7 @@ class AhpSessionClient(
         // replay p50 5.5 s against 2.2 s).
         // While the latest turns still come with the cloud history (a bypass attach), the cached turns plus the live
         // ones miss what happened in between: trusted, that gap would never be filled.
-        val seqTrusted = liveSubscription && !s.isSyncingLatestTurns &&
+        val seqTrusted = liveSubscription && !s.isSyncingLatestTurns && s.unsyncedAfterTurnId == null &&
             ((!s.isLoadingOlderTurns && !s.historyBackfillMissing) || extendsReplayableSnapshot(s.turns, existing))
         // Never replace a replayable (turns, seq) pair with an untrusted one; that forces a full snapshot.
         if (!seqTrusted && existing != null && existing.lastServerSeq > 0L) return
@@ -2710,6 +2716,7 @@ class AhpSessionClient(
 
     /** An exception escaping OkHttp's onMessage tears the socket down; one unexpected frame must not do that. */
     private fun handleIncomingFrameSafely(ws: WebSocket, raw: String) {
+        receivedFrameChars.addAndGet(raw.length.toLong())
         try {
             handleIncomingFrame(ws, raw)
         } catch (e: Exception) {

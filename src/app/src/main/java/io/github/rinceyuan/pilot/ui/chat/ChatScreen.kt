@@ -2244,6 +2244,7 @@ fun ChatScreen(
                                     (part as? ChatPart.Markdown)?.content?.let(AhpExtrasParser::byokUnavailableModel)
                                 }?.let { AhpExtrasParser.cloudFallbackModel(it, liveState.availableModels) }
                             } else null
+                            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(if (isLandscape) 8.dp else 14.dp)) {
                             TurnItem(
                                 turn = turn,
                                 isLandscape = isLandscape,
@@ -2276,6 +2277,15 @@ fun ChatScreen(
                                 onCompleteInputRequest = onCompleteInputRequest,
                                 onRejectPlanWithFeedback = onRejectPlanWithFeedback
                             )
+                            if (turn.id == liveState.unsyncedAfterTurnId) {
+                                UnsyncedTurnsNotice(
+                                    loading = liveState.isLoadingOlderTurns,
+                                    receivedBytes = liveState.historyBackfillBytes,
+                                    failed = liveState.historyBackfillMissing,
+                                    onLoad = onLoadCloudHistory
+                                )
+                            }
+                            }
                         }
                         if (liveState.isSyncingLatestTurns) {
                             item(key = "syncing_latest") {
@@ -2450,3 +2460,38 @@ private fun BackToPreviousChip(title: String, onClick: () -> Unit) {
 }
 
 private val QUICK_SIDE_WIDTH = 92.dp
+
+/** Marks where the turns after the cached ones are missing (not downloaded on mobile data); a tap loads them. */
+@Composable
+private fun UnsyncedTurnsNotice(loading: Boolean, receivedBytes: Long, failed: Boolean, onLoad: () -> Unit) {
+    Surface(
+        onClick = { if (!loading) onLoad() },
+        color = GhColors.Surface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, GhColors.Yellow.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (loading) {
+                LowPowerSpinner(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = GhColors.Primary)
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text = when {
+                    loading && receivedBytes > 0L ->
+                        "正在下载离开期间的对话 %.1f MB...".format(receivedBytes / (1024.0 * 1024.0))
+                    loading -> "正在下载离开期间的对话..."
+                    failed -> "离开期间的对话下载失败，点此重试"
+                    else -> "离开期间的对话未同步（移动网络下未自动下载，约 10 MB），点此下载"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = if (loading) GhColors.Primary else GhColors.Yellow,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
+        }
+    }
+}

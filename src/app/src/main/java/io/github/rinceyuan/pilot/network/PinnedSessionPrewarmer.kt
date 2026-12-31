@@ -131,6 +131,9 @@ internal fun shouldPrewarmPinnedSession(
 /** One prewarm per session at a time (see [prewarmPinnedSessionSnapshot]). */
 private val prewarmLocks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
 
+/** A prewarm that received this much (~2 MB) is not repeated on mobile data. */
+internal const val PREWARM_HEAVY_CHARS = 2L * 1024 * 1024
+
 /** A snapshot cached this recently is as good as a new probe. */
 private const val PREWARM_REUSE_MS = 3_000L
 
@@ -162,6 +165,12 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
     sessionUri: String
 ): CachedSessionSnapshot? {
     if (currentSessionUri == sessionUri) return null
+    // Only reachable on mobile data with "prewarm on Wi-Fi only" off: a heavy chat (device: 300-1057 actions,
+    // 13-17 s per prewarm) is then left to its own open.
+    heavyPrewarmChars[sessionUri]?.takeIf { isMeteredNetwork() }?.let { chars ->
+        onDiagEvent?.invoke("PinnedPrewarm", "skipped $sessionUri: metered, last prewarm ${chars / 1024} KB")
+        return null
+    }
     val cached = loadCachedSessionSnapshot(sessionUri) ?: return null
     if (!cached.canIncrementalReplayFor(env.id)) return null
     val chatUri = cached.chatUri ?: return null
@@ -343,10 +352,13 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
             onDiagEvent?.invoke("PinnedPrewarm", "not committed $sessionUri: session opened or cache changed meanwhile")
             return null
         }
+        val receivedChars = probe.receivedFrameChars.get()
+        if (receivedChars >= PREWARM_HEAVY_CHARS) heavyPrewarmChars[sessionUri] = receivedChars
+        else heavyPrewarmChars.remove(sessionUri)
         onDiagEvent?.invoke(
             "PinnedPrewarm",
             "prewarmed $sessionUri actions=${actions.size} seq=${cached.lastServerSeq}->$finalSeq turns=${finalTurns.size} " +
-                "resumed=$resumed ms=${System.currentTimeMillis() - startedAtMs}"
+                "resumed=$resumed ms=${System.currentTimeMillis() - startedAtMs} kb=${receivedChars / 1024}"
         )
         prewarmed
     } catch (ce: CancellationException) {

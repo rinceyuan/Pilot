@@ -1027,6 +1027,30 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun lightweightChatOnMobileData_marksTheGapInsteadOfDownloadingTheHistory() {
+        host.historyEvents = { historyOk() }
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        awaitState("on 1") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }
+        attach(sessionUri = second.sessionUri)
+        awaitState("on 2") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == second.sessionUri }
+        // Session 1 turned heavy while away and its replay is off: the return attaches live-only from the cloud.
+        client.seedOversizedChatUris(listOf(host.chatUri), definitive = listOf(host.chatUri))
+        client.hotReplayFailedAtMs[host.sessionUri] = System.currentTimeMillis()
+        client.isMeteredNetwork = { true }
+        attach()
+        val s = awaitState("back on 1") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        assertEquals("hi there", text(s, "t1-m"))
+        assertEquals("the gap follows the last cached turn", "t1", s.unsyncedAfterTurnId)
+        Thread.sleep(500)
+        assertEquals("nothing downloaded on mobile data", 0, host.historyRequests.get())
+
+        client.retryCloudHistoryBackfill("gh-token", null)
+        awaitState("download done") { !it.isLoadingOlderTurns }
+        assertEquals("a tap downloads it", 1, host.historyRequests.get())
+    }
+
+    @Test
     fun processRestart_resumesWithTheSavedClientIdInsteadOfAFullHandshake() {
         attach()
         awaitState("connected") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }

@@ -180,10 +180,13 @@ internal fun AhpSessionClient.buildFastReconnectProgress(hostLabel: String): Con
  * Runs a `reconnect` [block]; while it is still unanswered after a few seconds, the step explains why: the host is
  * most likely starting a dormant session's runtime (device: 10-20 s), and a reply can already be sent ahead.
  */
-internal suspend fun <T> AhpSessionClient.withDormantSessionHint(block: suspend () -> T): T {
+internal suspend fun <T> AhpSessionClient.withDormantSessionHint(
+    hintText: String = "宿主机响应较慢，可能在唤醒休眠的会话（通常 10–20 秒），可先输入消息",
+    block: suspend () -> T
+): T {
     val hint = backfillScope.launch {
         kotlinx.coroutines.delay(DORMANT_SESSION_HINT_AFTER_MS)
-        advanceStep("补齐增量状态", "宿主机响应较慢，可能在唤醒休眠的会话（通常 10–20 秒），可先输入消息")
+        advanceStep("补齐增量状态", hintText)
     }
     try {
         return block()
@@ -193,6 +196,9 @@ internal suspend fun <T> AhpSessionClient.withDormantSessionHint(block: suspend 
 }
 
 internal const val DORMANT_SESSION_HINT_AFTER_MS = 3_000L
+
+/** Host-wide seqs behind from which a hot replay says it is catching up (smaller ones answer within ~1 s). */
+internal const val CATCH_UP_HINT_MIN_BACKLOG = 1_000L
 
 internal const val REAUTH_TIMEOUT_MS = 25_000L
 
@@ -719,7 +725,13 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         }?.turns
     } else null
     if (savedHistory != null) onDiagEvent?.invoke("ChatPerf", "bypass history from disk chat=$chatUri turns=${savedHistory.size}")
-    val download = if (!cachedComplete && savedHistory == null && taskId.isNotBlank() && chatUri !in historyUnavailableChatUris) {
+    // On mobile data the cached turns stay on screen with a marked gap up to the live ones, loaded on a tap: the
+    // whole cloud history was downloaded just to fill it (device: 66-108 MB decoded, ~10 MB on the wire, per open).
+    val deferLatest = !cachedComplete && savedHistory == null && !acceptEmptyHistory &&
+        chatUri !in historyUnavailableChatUris && isMeteredNetwork() &&
+        _state.value.let { s -> s.chatUri == chatUri && s.turns.isNotEmpty() }
+    if (deferLatest) onDiagEvent?.invoke("ChatPerf", "bypass history deferred chat=$chatUri: metered, cached turns shown")
+    val download = if (!cachedComplete && !deferLatest && savedHistory == null && taskId.isNotBlank() && chatUri !in historyUnavailableChatUris) {
         obtainCloudHistoryDownload(token, taskId, sessionUri, chatUri, retryAllowed = isConfirmedOversized || acceptEmptyHistory)
     } else null
     val historyDeferred: kotlinx.coroutines.Deferred<List<io.github.rinceyuan.pilot.data.ChatTurn>> =
@@ -836,7 +848,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                 return false
             }
             Log.w("AhpClient", "Lightweight attach for $chatUri continues live-only; cloud history fetch failed")
-        } else if (cachedComplete) {
+        } else if (cachedComplete || deferLatest) {
             // Nothing was downloaded: says nothing about the cloud history.
         } else if (quickHistory != null && initialHistory.isEmpty()) {
             markHistoryUnavailable(chatUri)
@@ -851,7 +863,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
             Log.w("AhpClient", "Lightweight attach for $chatUri continues live-only without history")
         }
         // acceptEmptyHistory: chat/subscribe already failed, so falling back to it again would loop.
-        if (!cachedComplete && !isConfirmedOversized && !acceptEmptyHistory && chatUri !in cloudGapTooLargeChatUris && cloudHistoryMissesHostTurns(initialHistory, hostChatModifiedAt)) {
+        if (!cachedComplete && !deferLatest && !isConfirmedOversized && !acceptEmptyHistory && chatUri !in cloudGapTooLargeChatUris && cloudHistoryMissesHostTurns(initialHistory, hostChatModifiedAt)) {
             // Device: a NAS session resumed by the CLI never exported its last two turns to the cloud; the phone
             // showed the chat without them even after a reload. The host snapshot has them.
             Log.w("AhpClient", "Cloud history for $chatUri ends before the host's last turn; using chat/subscribe")
@@ -866,7 +878,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         _state.update { s ->
             // A failed fetch keeps the cached turns. A genuinely empty history keeps the old behaviour: the stale
             // pre-reconnect turns are dropped and the chat is flagged as live-only without history.
-            val mergedTurns = if ((quickHistory == null || historyFailed || cachedComplete) && s.chatUri == chatUri && s.turns.isNotEmpty()) {
+            val mergedTurns = if ((quickHistory == null || historyFailed || cachedComplete || deferLatest) && s.chatUri == chatUri && s.turns.isNotEmpty()) {
                 s.turns
             } else {
                 AhpParser.mergeDeltaBypassTurns(
@@ -903,7 +915,8 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                 isSyncingLatestTurns = quickHistory == null && mergedTurns.isNotEmpty(),
                 isOversizedWithoutHistory = (quickHistory != null && mergedTurns.isEmpty()),
                 historyBackfillMissing = historyFailed,
-                cloudHistoryOnDemand = cachedComplete && chatUri !in historyUnavailableChatUris,
+                cloudHistoryOnDemand = (cachedComplete || deferLatest) && chatUri !in historyUnavailableChatUris,
+                unsyncedAfterTurnId = if (deferLatest) mergedTurns.lastOrNull()?.id else null,
                 pendingMessages = emptyList(),
                 stuckTurnId = knownUnrecoverable ?: s.stuckTurnId,
                 unrecoverableStuckTurnId = knownUnrecoverable,
@@ -1228,6 +1241,7 @@ internal fun AhpSessionClient.applyChatSnapshot(chatUri: String, chatState: Json
             historyBackfillMissing = false,
             cloudHistoryOnDemand = false,
             isSyncingLatestTurns = false,
+            unsyncedAfterTurnId = null,
             pendingMessages = pendingMessages,
             selectedModelId = resolved.modelId,
             selectedReasoningEffort = resolved.reasoningEffort,
@@ -1337,7 +1351,7 @@ private suspend fun kotlinx.coroutines.Deferred<List<io.github.rinceyuan.pilot.d
 /** Loads the cloud history of the live chat on request, or again after it failed or was interrupted. */
 fun AhpSessionClient.retryCloudHistoryBackfill(token: String, historyTaskId: String?) {
     val s = _state.value
-    if (!s.historyBackfillMissing && !s.cloudHistoryOnDemand) return
+    if (!s.historyBackfillMissing && !s.cloudHistoryOnDemand && s.unsyncedAfterTurnId == null) return
     val sessionUri = s.sessionUri ?: return
     val chatUri = s.chatUri ?: return
     // The failed job may still be finishing; ensureOversizedHistoryBackfill would just wait on it.
@@ -1488,7 +1502,9 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
     activeHistoryBackfillJob = backfillScope.launch {
         var download: CloudHistoryDownload? = null
         try {
-            val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            // The saved copy predates the gap (the attach found it older than the host's chat), so it cannot fill it.
+            val gap = _state.value.unsyncedAfterTurnId != null
+            val saved = if (gap && userRequested) null else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 loadJoiningCloudHistory(cloudHistoryDiskCache, chatUri, _state.value.turns)
             }
             if (saved == null && !autoDownload) {
@@ -1555,6 +1571,7 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
                     isOversizedWithoutHistory = merged.isEmpty(),
                     historyBackfillMissing = historicalTurns.isEmpty() && fetchFailed,
                     cloudHistoryOnDemand = false,
+                    unsyncedAfterTurnId = s.unsyncedAfterTurnId.takeUnless { fetched && historicalTurns.isNotEmpty() },
                     turnsNextCursor = s.turnsNextCursor.takeUnless {
                         historicalTurns.isNotEmpty() && it == io.github.rinceyuan.pilot.data.TRIMMED_HISTORY_CURSOR
                     }
@@ -2098,6 +2115,7 @@ suspend fun AhpSessionClient.attachToSession(
                 historyBackfillMissing = false,
                 cloudHistoryOnDemand = false,
                 isSyncingLatestTurns = false,
+                unsyncedAfterTurnId = null,
                 pendingMessages = pendingMessages,
                 stuckTurnId = knownUnrecoverable ?: s.stuckTurnId?.takeIf { it == activeSnapshotTurnId },
                 unrecoverableStuckTurnId = knownUnrecoverable,
@@ -2569,7 +2587,14 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
         // timing out earlier resets the socket and redoes the whole handshake on top of that wait. Unless the
         // host's active list (unknown right after app start) confirms it is loaded, allow for that start.
         val confirmedLoaded = _state.value.hostActiveSessionUris[env.id]?.let { cached.sessionUri in it } == true
-        val result = withDormantSessionHint {
+        // A loaded session's slow answer is a large backlog the host packs first (device: 5-9 s, then 3 chunks).
+        // The backlog counts host-wide seqs up to the last one seen, so it is at least this large.
+        val largeBacklog = backlog >= CATCH_UP_HINT_MIN_BACKLOG
+        if (largeBacklog) advanceStep("补齐增量状态", "离开期间有较多更新（至少 $backlog 条），正在追赶...")
+        val hint = if (confirmedLoaded && largeBacklog) {
+            "离开期间有较多更新（至少 $backlog 条），宿主机正在打包补发，可先输入消息"
+        } else "宿主机响应较慢，可能在唤醒休眠的会话（通常 10–20 秒），可先输入消息"
+        val result = withDormantSessionHint(hint) {
             rpcCall(
                 "reconnect",
                 reconnectParams,
