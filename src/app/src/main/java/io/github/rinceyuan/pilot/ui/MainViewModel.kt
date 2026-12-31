@@ -5040,40 +5040,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** The session of the last band notification and when it was sent; see [WearProtocol.listMessage]'s focus. */
     @Volatile private var bandAlertFocus: Pair<String, Long>? = null
 
+    /**
+     * Band notifications waiting for their text, by session. A background session's alert is posted with generic text
+     * and filled in ~6 s later (fillCrossHostAlertDetail); the band only ever got the generic one (device: every 已完成
+     * went out 5-6 s before its text was filled), so it waits for the text, or sends the generic one after a while.
+     */
+    private val pendingBandAlerts = java.util.concurrent.ConcurrentHashMap<String, Job>()
+
     private fun applyBandAlertSink() {
         CopilotIslandService.bandAlertSink = if (tokenStore.wearBridgeEnabled && tokenStore.wearNotifyEnabled) {
-            // While Pilot's band app is open it buzzes for these itself (sendWearAlerts): no second notification.
-            { title, body, sessionId ->
-                val now = System.currentTimeMillis()
-                // Pilot is on screen: the alert is in front of the user already (device: 23 of 64 band buzzes).
-                val onScreen = isAppInForeground && isScreenInteractive
-                // A session finishing turn after turn while the user works it buzzed each time (device: 11 in an hour,
-                // some under a minute apart); a wait for the user always does.
-                val completed = title.contains("已完成")
-                val recentDone = completed && sessionId != null &&
-                    bandDoneNotifiedAt[sessionId]?.let { now - it < BAND_DONE_REPEAT_MS } == true
-                if (onScreen || recentDone) {
-                    diagnosticsLog.record("Wear", "notify \"${title.take(30)}\" skipped: ${if (onScreen) "Pilot on screen" else "done again within 2 min"}")
-                } else if (!wearBridge.bandActive(WEAR_APP_OPEN_MS)) {
-                    if (completed && sessionId != null) bandDoneNotifiedAt[sessionId] = now
-                    val bandBody = io.github.rinceyuan.pilot.wear.WearProtocol.notifyBody(body, keepEnd = completed)
-                    when (bandAlertCoalescer.offer(title, bandBody, now, sessionId)) {
-                        io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.DUPLICATE ->
-                            diagnosticsLog.record("Wear", "notify \"${title.take(30)}\" skipped: sent already")
-                        io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.QUEUED -> Unit
-                        io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.QUEUED_FIRST -> viewModelScope.launch {
-                            delay(BAND_ALERT_BATCH_MS)
-                            val (t, b) = bandAlertCoalescer.drain() ?: return@launch
-                            val result = wearBridge.notify(t, b)
-                            // A band notification cannot open the band app (Mi Fitness shows it, the app is not told):
-                            // opening Pilot on the band soon after goes straight to this session instead.
-                            if (result.isSuccess) bandAlertFocus = bandAlertCoalescer.lastDrainedSid?.let { it to System.currentTimeMillis() }
-                            diagnosticsLog.record("Wear", "notify \"${t.take(30)}\" -> ${result.exceptionOrNull()?.message ?: "ok"}")
+            { title, body, sessionId, text ->
+                when {
+                    sessionId == null || text == CopilotIslandService.Companion.BandAlertText.FINAL -> {
+                        sessionId?.let { pendingBandAlerts.remove(it)?.cancel() }
+                        sendBandAlert(title, body, sessionId)
+                    }
+                    text == CopilotIslandService.Companion.BandAlertText.FILLED -> {
+                        // Only a waiting one: the text of an alert already sent (or skipped) is not sent again.
+                        if (pendingBandAlerts.remove(sessionId)?.also { it.cancel() } != null) sendBandAlert(title, body, sessionId)
+                    }
+                    else -> {
+                        pendingBandAlerts.remove(sessionId)?.cancel()
+                        val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                            delay(BAND_ALERT_TEXT_WAIT_MS)
+                            val self = coroutineContext[Job]
+                            if (self != null && pendingBandAlerts.remove(sessionId, self)) {
+                                diagnosticsLog.record("Wear", "notify text not filled in ${BAND_ALERT_TEXT_WAIT_MS / 1000} s: generic")
+                                sendBandAlert(title, body, sessionId)
+                            }
                         }
+                        pendingBandAlerts[sessionId] = job
+                        job.start()
                     }
                 }
             }
         } else null
+    }
+
+    private fun sendBandAlert(title: String, body: String, sessionId: String?) {
+        // While Pilot's band app is open it buzzes for these itself (sendWearAlerts): no second notification.
+        val now = System.currentTimeMillis()
+        // Pilot is on screen: the alert is in front of the user already (device: 23 of 64 band buzzes).
+        val onScreen = isAppInForeground && isScreenInteractive
+        // A session finishing turn after turn while the user works it buzzed each time (device: 11 in an hour,
+        // some under a minute apart); a wait for the user always does.
+        val completed = title.contains("已完成")
+        val recentDone = completed && sessionId != null &&
+            bandDoneNotifiedAt[sessionId]?.let { now - it < BAND_DONE_REPEAT_MS } == true
+        if (onScreen || recentDone) {
+            diagnosticsLog.record("Wear", "notify \"${title.take(30)}\" skipped: ${if (onScreen) "Pilot on screen" else "done again within 2 min"}")
+        } else if (!wearBridge.bandActive(WEAR_APP_OPEN_MS)) {
+            if (completed && sessionId != null) bandDoneNotifiedAt[sessionId] = now
+            val bandBody = io.github.rinceyuan.pilot.wear.WearProtocol.notifyBody(body, keepEnd = completed)
+            when (bandAlertCoalescer.offer(title, bandBody, now, sessionId)) {
+                io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.DUPLICATE ->
+                    diagnosticsLog.record("Wear", "notify \"${title.take(30)}\" skipped: sent already")
+                io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.QUEUED -> Unit
+                io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.QUEUED_FIRST -> viewModelScope.launch {
+                    delay(BAND_ALERT_BATCH_MS)
+                    val (t, b) = bandAlertCoalescer.drain() ?: return@launch
+                    val result = wearBridge.notify(t, b)
+                    // A band notification cannot open the band app (Mi Fitness shows it, the app is not told):
+                    // opening Pilot on the band soon after goes straight to this session instead.
+                    if (result.isSuccess) bandAlertFocus = bandAlertCoalescer.lastDrainedSid?.let { it to System.currentTimeMillis() }
+                    diagnosticsLog.record("Wear", "notify \"${t.take(30)}\" -> ${result.exceptionOrNull()?.message ?: "ok"}")
+                }
+            }
+        }
     }
 
     fun setWearBridgeEnabled(enabled: Boolean) {
@@ -6362,6 +6395,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         /** Opening Pilot on the band this soon after its notification opens that notification's session. */
         private const val BAND_ALERT_FOCUS_MS = 10 * 60_000L
         private const val BAND_DONE_REPEAT_MS = 2 * 60_000L
+        /** How long a band notification waits for its text (filled ~6 s after the alert: 3 s settle + a catch-up). */
+        private const val BAND_ALERT_TEXT_WAIT_MS = 12_000L
         private const val PENDING_HANDED_OFF_TOAST = "这条消息已交给 Copilot，撤不回了；它会在这一轮结束后作为新一轮执行"
         /** A connecting attach whose progress has not changed this long is treated as hung (host `initialize` can take ~45 s). */
         private const val ATTACH_STALL_MS = 75_000L

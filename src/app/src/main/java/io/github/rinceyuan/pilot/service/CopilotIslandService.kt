@@ -296,9 +296,19 @@ class CopilotIslandService : Service() {
         /** requestId: the ask_user request the alert was posted for (null for a plain quick reply). */
         var directReplyHandler: ((text: String, requestId: String?) -> Unit)? = null
 
+        /** How an alert's text reaches [bandAlertSink]. */
+        enum class BandAlertText {
+            /** The alert's text as it will stay. */
+            FINAL,
+            /** Generic text; what the session concluded or asks follows as [FILLED] once it is caught up (~6 s). */
+            PENDING,
+            /** The text that replaces a [PENDING] one. */
+            FILLED
+        }
+
         /** Also receives each attention alert (title, body, its session id if known), e.g. to mirror it to the band. */
         @Volatile
-        var bandAlertSink: ((title: String, body: String, sessionId: String?) -> Unit)? = null
+        var bandAlertSink: ((title: String, body: String, sessionId: String?, text: BandAlertText) -> Unit)? = null
 
         @Volatile
         private var isRunning = false
@@ -450,7 +460,7 @@ class CopilotIslandService : Service() {
             if (alertKey == lastAttentionAlertKey && hasPostedAttentionAlert) return
             lastAttentionAlertKey = alertKey
             hasPostedAttentionAlert = true
-            bandAlertSink?.invoke(title, body, sessionId)
+            bandAlertSink?.invoke(title, body, sessionId, BandAlertText.FINAL)
             val appCtx = context.applicationContext
             ensureAlertChannel(appCtx)
             val launchIntent = Intent(appCtx, MainActivity::class.java).apply {
@@ -689,7 +699,13 @@ class CopilotIslandService : Service() {
             } else {
                 System.currentTimeMillis().also { crossHostAlertTimes[sessionId] = it }
             }
-            if (!update && !flapped) bandAlertSink?.invoke(title, body, sessionId)
+            when {
+                update -> bandAlertSink?.invoke(title, body, sessionId, BandAlertText.FILLED)
+                !flapped -> bandAlertSink?.invoke(
+                    title, body, sessionId,
+                    if (detail.isNullOrBlank()) BandAlertText.PENDING else BandAlertText.FINAL
+                )
+            }
 
             val builder = Notification.Builder(appCtx, channelId)
                 .setSmallIcon(R.mipmap.ic_launcher)
