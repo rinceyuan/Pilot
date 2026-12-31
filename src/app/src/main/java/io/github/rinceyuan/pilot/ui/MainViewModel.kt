@@ -489,63 +489,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     private val connectivityManager =
         application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-    /** Whether the default network last seen was Wi-Fi, and when Wi-Fi gave way to another network lately. */
-    @Volatile private var activeNetworkIsWifi = false
-    private val wifiDropTimes = java.util.ArrayDeque<Long>()
-    private var cellularPinCallback: ConnectivityManager.NetworkCallback? = null
-    private var cellularPinJob: Job? = null
-
-    /**
-     * The Wi-Fi gave way to mobile data. A second time within [WIFI_FLAP_WINDOW_MS] pins new host sockets to mobile
-     * data for [CELLULAR_PIN_MS] (extended by each further drop): sockets opened on a flapping Wi-Fi all died at its
-     * next drop (device: 3-5 sockets every 1-6 min, an open lost 7.9 s), while the mobile ones stayed up.
-     */
-    private fun onWifiDropped() {
-        val now = System.currentTimeMillis()
-        val flapping = synchronized(wifiDropTimes) {
-            wifiDropTimes.addLast(now)
-            while (wifiDropTimes.isNotEmpty() && now - wifiDropTimes.first() > WIFI_FLAP_WINDOW_MS) wifiDropTimes.removeFirst()
-            wifiDropTimes.size >= 2
-        }
-        if (!flapping) return
-        viewModelScope.launch(Dispatchers.Main) {
-            val cm = connectivityManager ?: return@launch
-            if (cellularPinCallback == null) {
-                val callback = object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) {
-                        ahpClient.socketNetwork = network
-                        diagnosticsLog.record(CONN_LOG_TAG, "Wi-Fi unstable: new host connections over mobile data (handle=${network.networkHandle})")
-                    }
-
-                    override fun onLost(network: Network) {
-                        if (ahpClient.socketNetwork == network) ahpClient.socketNetwork = null
-                    }
-                }
-                val request = android.net.NetworkRequest.Builder()
-                    .addTransportType(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
-                    .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .build()
-                if (runCatching { cm.requestNetwork(request, callback) }.isSuccess) cellularPinCallback = callback
-                else diagnosticsLog.record(CONN_LOG_TAG, "Wi-Fi unstable, but mobile data could not be requested")
-            }
-            cellularPinJob?.cancel()
-            cellularPinJob = launch {
-                delay(CELLULAR_PIN_MS)
-                releaseCellularPin("Wi-Fi stable for ${CELLULAR_PIN_MS / 60_000} min")
-            }
-        }
-    }
-
-    private fun releaseCellularPin(reason: String) {
-        cellularPinJob?.cancel()
-        cellularPinJob = null
-        val callback = cellularPinCallback ?: return
-        cellularPinCallback = null
-        runCatching { connectivityManager?.unregisterNetworkCallback(callback) }
-        ahpClient.socketNetwork = null
-        diagnosticsLog.record(CONN_LOG_TAG, "host connections follow the default network again: $reason")
-    }
-
     private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             val handle = network.networkHandle
@@ -554,10 +497,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             Log.i(CONN_LOG_TAG, "network available handle=$handle prev=$prevHandle wasOffline=$wasOffline")
             diagnosticsLog.record(CONN_LOG_TAG, "network available handle=$handle prev=$prevHandle wasOffline=$wasOffline")
             activeNetworkHandle = handle
-            val isWifi = connectivityManager?.getNetworkCapabilities(network)
-                ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
-            if (activeNetworkIsWifi && !isWifi && prevHandle != null && prevHandle != handle) onWifiDropped()
-            activeNetworkIsWifi = isWifi
             if (wasOffline) {
                 _uiState.update { it.copy(isNetworkOffline = false) }
             }
@@ -964,6 +903,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ahpClient.seedResumeIdleLimits(tokenStore.getResumeIdleLimits())
         ahpClient.onResumeIdleLimitsChanged = { limits -> tokenStore.setResumeIdleLimits(limits) }
         ahpClient.onReconnectTicketsChanged = { persistReconnectState() }
+        ahpClient.seedBigReplays(tokenStore.getBigReplays())
+        ahpClient.onBigReplaysChanged = { values -> tokenStore.setBigReplays(values) }
         ahpClient.onProbeResumeUnsupportedChanged = { marks -> tokenStore.setProbeResumeUnsupported(marks) }
         // A chat whose cloud history was empty may still get one exported later; ask again after a day.
         ahpClient.onHistoryUnavailable = { chatUri -> tokenStore.addHistoryUnavailableChat(chatUri, 24 * 60 * 60_000L) }
@@ -6316,7 +6257,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (networkCallbackRegistered) {
             runCatching { connectivityManager?.unregisterNetworkCallback(defaultNetworkCallback) }
-            releaseCellularPin("cleared")
             networkCallbackRegistered = false
         }
         runCatching { getApplication<Application>().unregisterComponentCallbacks(memoryCallbacks) }
@@ -6406,8 +6346,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val BACKGROUND_WAIT_SETTLE_MS = 15_000L
         /** Opening Pilot on the band this soon after its notification opens that notification's session. */
         private const val BAND_ALERT_FOCUS_MS = 10 * 60_000L
-        private const val WIFI_FLAP_WINDOW_MS = 10 * 60_000L
-        private const val CELLULAR_PIN_MS = 10 * 60_000L
         private const val PENDING_HANDED_OFF_TOAST = "这条消息已交给 Copilot，撤不回了；它会在这一轮结束后作为新一轮执行"
         /** A connecting attach whose progress has not changed this long is treated as hung (host `initialize` can take ~45 s). */
         private const val ATTACH_STALL_MS = 75_000L

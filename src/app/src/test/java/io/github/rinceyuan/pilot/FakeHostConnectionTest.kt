@@ -1069,6 +1069,27 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun bigReplayOnMobileData_opensLightWithAGapInsteadOfReplaying() {
+        host.historyEvents = { historyOk() }
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        awaitState("on 1") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }
+        attach(sessionUri = second.sessionUri)
+        awaitState("on 2") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == second.sessionUri }
+        assertTrue("a replay's size is recorded", client.lastReplayChars >= 0L)
+        client.bigReplays[host.sessionUri] = 3L * 1024 * 1024 to System.currentTimeMillis()
+        client.isMeteredNetwork = { true }
+        val reconnects = host.receivedMethods().count { it == "reconnect" }
+        attach()
+        val s = awaitState("back on 1") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        assertEquals("hi there", text(s, "t1-m"))
+        assertEquals("the gap follows the cached turns", "t1", s.unsyncedAfterTurnId)
+        assertEquals("nothing downloaded", 0, host.historyRequests.get())
+        assertEquals("one reconnect from the host's current seq, no replay from the cached one", reconnects + 1, host.receivedMethods().count { it == "reconnect" })
+        assertFalse("not lightweight for good", host.chatUri in client.proactiveBypassChatUris)
+    }
+
+    @Test
     fun processRestart_resumesWithTheSavedClientIdInsteadOfAFullHandshake() {
         attach()
         awaitState("connected") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }

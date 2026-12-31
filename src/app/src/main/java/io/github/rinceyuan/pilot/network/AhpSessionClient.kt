@@ -403,6 +403,36 @@ class AhpSessionClient(
     internal fun replayCutOffRepeatedly(sessionUri: String): Boolean =
         replayDropCounts[sessionUri]?.let { (n, at) -> n >= REPLAY_DROPS_TO_SKIP && System.currentTimeMillis() - at < REPLAY_DROP_MEMORY_MS } == true
 
+    /**
+     * Sessions whose last hot replay received at least [BIG_REPLAY_CHARS], with its size and when. On mobile data,
+     * while cloud history waits for a tap, they open like a lightweight chat (cached turns, live ones, a marked gap)
+     * instead of replaying again (device: 27 chunks, 15.9 s over mobile data for a chat left alone for a while).
+     */
+    internal val bigReplays = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>()
+
+    @Volatile var onBigReplaysChanged: ((Map<String, Pair<Long, Long>>) -> Unit)? = null
+
+    /** Size of the last hot replay, for the attach log. */
+    @Volatile internal var lastReplayChars = 0L
+
+    fun seedBigReplays(values: Map<String, Pair<Long, Long>>) {
+        val now = System.currentTimeMillis()
+        values.forEach { (uri, v) -> if (now - v.second < REPLAY_DROP_MEMORY_MS) bigReplays[uri] = v }
+    }
+
+    internal fun noteReplaySize(sessionUri: String, chars: Long) {
+        lastReplayChars = chars
+        val changed = if (chars >= BIG_REPLAY_CHARS) {
+            bigReplays[sessionUri] = chars to System.currentTimeMillis()
+            true
+        } else bigReplays.remove(sessionUri) != null
+        if (changed) onBigReplaysChanged?.invoke(bigReplays.toMap())
+    }
+
+    /** On mobile data (history waiting for a tap), [sessionUri] skips its replay: the last one was big. */
+    internal fun bigReplayDeferred(sessionUri: String): Boolean = historyDownloadsDeferred() &&
+        bigReplays[sessionUri]?.let { System.currentTimeMillis() - it.second < REPLAY_DROP_MEMORY_MS } == true
+
     internal fun hotReplayRecentlyFailed(sessionUri: String): Boolean =
         hotReplayFailedAtMs[sessionUri]?.let { System.currentTimeMillis() - it < HOT_REPLAY_FAILURE_BACKOFF_MS } == true
 
@@ -939,6 +969,7 @@ class AhpSessionClient(
         probeResumeUnsupportedAtMs.clear()
         replayDropCounts.clear()
         resumeIdleLimits.clear()
+        bigReplays.clear()
         onProbeResumeUnsupportedChanged?.invoke(emptyMap())
         prewarmReplayDroppedAtMs.clear()
     }
@@ -951,26 +982,6 @@ class AhpSessionClient(
 
     /** Cloud history downloads wait for a tap: on mobile data, unless the user allowed them there. */
     internal fun historyDownloadsDeferred(): Boolean = !autoDownloadHistoryOnMetered && isMeteredNetwork()
-
-    /**
-     * When set, new host sockets open over this network: mobile data while the Wi-Fi keeps dropping (device: a weak
-     * Wi-Fi dropped 3 times in 7 min, each time taking every socket opened on it down; the mobile ones stayed).
-     */
-    @Volatile var socketNetwork: android.net.Network? = null
-    @Volatile private var socketNetworkClient: Pair<android.net.Network, OkHttpClient>? = null
-
-    internal fun socketClient(): OkHttpClient {
-        val network = socketNetwork ?: return wsHttp
-        socketNetworkClient?.takeIf { it.first == network }?.let { return it.second }
-        val client = wsHttp.newBuilder()
-            .socketFactory(network.socketFactory)
-            .dns(object : okhttp3.Dns {
-                override fun lookup(hostname: String): List<java.net.InetAddress> = network.getAllByName(hostname).toList()
-            })
-            .build()
-        socketNetworkClient = network to client
-        return client
-    }
 
     /** Characters received on this client's sockets (~bytes: frames are JSON, mostly ASCII); sizes a prewarm. */
     internal val receivedFrameChars = java.util.concurrent.atomic.AtomicLong()
@@ -1373,7 +1384,7 @@ class AhpSessionClient(
 
         // 0 = connecting, 1 = opened, 2 = abandoned (timed out / failed / cancelled before the handshake finished)
         val openState = java.util.concurrent.atomic.AtomicInteger(0)
-        val ws = socketClient().newWebSocket(request, object : WebSocketListener() {
+        val ws = wsHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (!openState.compareAndSet(0, 1)) {
                     webSocket.cancel()
@@ -1560,7 +1571,7 @@ class AhpSessionClient(
                 .header("Sec-WebSocket-Protocol", subprotocol)
                 .build()
             val attemptState = resumeOpenState
-            ws = socketClient().newWebSocket(req, object : WebSocketListener() {
+            ws = wsHttp.newWebSocket(req, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     if (!attemptState.compareAndSet(0, 1)) {
                         webSocket.cancel()
@@ -3893,6 +3904,8 @@ internal const val SCREEN_OFF_PARKED_KEEP = 3
         internal const val RESUME_IDLE_LIMIT_MIN_MS = 8 * 60_000L
         internal const val RESUME_IDLE_LIMIT_MEMORY_MS = 7 * 24 * 60 * 60_000L
         internal const val REPLAY_DROPS_TO_SKIP = 2
+        /** ~2 MB received by one hot replay (JSON characters, ~bytes). */
+        internal const val BIG_REPLAY_CHARS = 2L * 1024 * 1024
         /** Azure Web PubSub keeps a dropped reliable connection's session for about a minute. */
         internal const val AWPS_RESUME_WINDOW_MS = 55_000L
         internal const val STREAMING_CHUNK_GAP_MS = 20_000L

@@ -1370,7 +1370,9 @@ fun AhpSessionClient.requestCloudHistory(token: String, historyTaskId: String?):
     val s = _state.value
     val sessionUri = s.sessionUri ?: return false
     val chatUri = s.chatUri ?: return false
-    val lightweight = chatUri in oversizedChatUris || chatUri in proactiveBypassChatUris || chatUri in slowSnapshotChatUris
+    // A chat opened light for a big replay on mobile data is lightweight for this visit (its gap needs the cloud).
+    val lightweight = chatUri in oversizedChatUris || chatUri in proactiveBypassChatUris || chatUri in slowSnapshotChatUris ||
+        s.unsyncedAfterTurnId != null
     if (!lightweight || chatUri in historyUnavailableChatUris) return false
     cancelHistoryBackfill(clearBackfilled = false)
     backfilledHistoryChatUri = null
@@ -1457,7 +1459,8 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
     userRequested: Boolean = false
 ) {
     // Chats only heuristically heavy (or slow once) also attach live-only; their interrupted backfill must resume too.
-    val lightweight = chatUri in oversizedChatUris || chatUri in proactiveBypassChatUris || chatUri in slowSnapshotChatUris
+    val lightweight = chatUri in oversizedChatUris || chatUri in proactiveBypassChatUris || chatUri in slowSnapshotChatUris ||
+        (_state.value.chatUri == chatUri && _state.value.unsyncedAfterTurnId != null)
     if (!lightweight || chatUri in historyUnavailableChatUris) {
         // Nothing to load: a tapped "load from the cloud" header would otherwise stay and do nothing.
         _state.update { s ->
@@ -1812,7 +1815,7 @@ suspend fun AhpSessionClient.attachToSession(
             noteReplayWentThrough(sessionUri)
             onDiagEvent?.invoke(
                 "AhpPerf",
-                "attach done session=$sessionUri path=hotIncremental totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size}"
+                "attach done session=$sessionUri path=hotIncremental totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size} kb=${lastReplayChars / 1024}"
             )
             ensureOversizedHistoryBackfill(token, sessionUri, cachedTarget.chatUri!!, historyTaskId)
             return
@@ -1839,7 +1842,7 @@ suspend fun AhpSessionClient.attachToSession(
         if (replayed) {
             onDiagEvent?.invoke(
                 "AhpPerf",
-                "attach done session=$sessionUri path=coldIncremental connectMs=$connectMs totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size}"
+                "attach done session=$sessionUri path=coldIncremental connectMs=$connectMs totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size} kb=${lastReplayChars / 1024}"
             )
             ensureOversizedHistoryBackfill(token, sessionUri, cachedTarget.chatUri!!, historyTaskId)
             return
@@ -1928,7 +1931,10 @@ suspend fun AhpSessionClient.attachToSession(
         val hostChatModifiedAt = ((chats.firstOrNull() as? JsonObject)?.get("modifiedAt") as? JsonPrimitive)
             ?.contentOrNull?.let(::parseIsoInstantOrNull)
         val cloudHistoryIncomplete = chatUri in cloudHistoryIncompleteChatUris && chatUri !in definitiveOversizedChatUris
-        if (!reloadFullHistory && !cloudHistoryIncomplete && (shouldUseLightweightAttach(chatUri) || proactivelyHeavy)) {
+        // Its last replay was big and this is mobile data: open it light (cached turns, live ones, a marked gap).
+        val bigReplayGap = bigReplayDeferred(sessionUri) && _state.value.let { it.sessionUri == sessionUri && it.turns.isNotEmpty() }
+        val lightweightChat = shouldUseLightweightAttach(chatUri) || proactivelyHeavy
+        if (!reloadFullHistory && !cloudHistoryIncomplete && (lightweightChat || bigReplayGap)) {
             Log.d(
                 "AhpClient",
                 "Using 0-byte delta-replay fast path for chat ($chatUri; cached=${shouldUseLightweightAttach(chatUri)}, proactivelyHeavy=$proactivelyHeavy, tokens=${parsedMeta.usageInfo?.currentTokens}, checkpoints=${parsedMeta.checkpoints.size})"
@@ -1955,7 +1961,8 @@ suspend fun AhpSessionClient.attachToSession(
                 hostChatModifiedAt = hostChatModifiedAt
             )
             if (bypassed) {
-                proactiveBypassChatUris += chatUri
+                // Only for this open on mobile data: on Wi-Fi the chat replays (or subscribes) as before.
+                if (lightweightChat) proactiveBypassChatUris += chatUri
                 return
             }
             // If direct delta bypass closed the socket (e.g. non-replay after host restart),
@@ -2554,6 +2561,14 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
     if (webSocket == null || connectedEnvId != env.id || cached.lastServerSeq <= 0L) return false
     // Host-wide seqs since the cached one: a rough size of the backlog this replay would carry.
     val backlog = (lastSeenServerSeq.get() - cached.lastServerSeq).coerceAtLeast(0L)
+    if (cached.turns.isNotEmpty() && bigReplayDeferred(cached.sessionUri)) {
+        onDiagEvent?.invoke(
+            "AhpPerf",
+            "skip incremental replay for ${cached.sessionUri}: its last replay was ${(bigReplays[cached.sessionUri]?.first ?: 0L) / 1024} KB, on mobile data"
+        )
+        return false
+    }
+    val charsAtStart = receivedFrameChars.get()
     if (replayCutOffRepeatedly(cached.sessionUri)) {
         onDiagEvent?.invoke("AhpPerf", "skip incremental replay for ${cached.sessionUri}: the host cut off its last replays")
         return false
@@ -2672,6 +2687,7 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
             )
         }
         announceActiveClient(cached.sessionUri)
+        noteReplaySize(cached.sessionUri, receivedFrameChars.get() - charsAtStart)
         true
     } catch (ce: kotlinx.coroutines.CancellationException) {
         throw ce
