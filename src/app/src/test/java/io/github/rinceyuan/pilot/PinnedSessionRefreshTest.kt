@@ -466,10 +466,12 @@ class PinnedSessionRefreshTest {
             )
 
             // Option B silent prewarm runs on an isolated probe
+            client.hotReplayFailedAtMs[host.sessionUri] = System.currentTimeMillis()
             val updated = withTimeout(15_000) {
                 client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri)
             }
             assertNotNull(updated)
+            assertFalse("the replay works again: the next open may use it", client.hotReplayRecentlyFailed(host.sessionUri))
             assertEquals(2, updated!!.turns.size)
             assertEquals("t2", updated.turns.last().id)
             assertFalse(updated.turns.last().isActive)

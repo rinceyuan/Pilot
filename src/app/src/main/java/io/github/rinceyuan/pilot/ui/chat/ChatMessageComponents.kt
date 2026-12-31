@@ -299,7 +299,17 @@ internal fun TurnItem(
                         onRejectPlanWithFeedback(part.request.id, fb)
                     }
                 )
-                is ChatPart.Markdown -> AssistantMarkdownBubble(part.content)
+                is ChatPart.Markdown -> {
+                    // A notification that arrives mid-turn can come back as a reply part of its own (device: a
+                    // finished shell command showed as a raw <system_notification> bubble with a copy button).
+                    val split = remember(part.content) { splitSystemNotices(part.content) }
+                    if (split.notices.isEmpty()) {
+                        AssistantMarkdownBubble(part.content)
+                    } else {
+                        SystemNoticesRow(split.notices)
+                        if (split.text.isNotBlank()) AssistantMarkdownBubble(split.text)
+                    }
+                }
             }
         }
 

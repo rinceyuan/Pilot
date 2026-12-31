@@ -271,16 +271,20 @@ object WearProtocol {
             if (turn.isInternal) continue
             for (part in turn.parts.asReversed()) {
                 val text = when {
-                    part is ChatPart.Markdown -> part.content
+                    // A notification can come back as a reply part of its own; the reply is the part before it.
+                    part is ChatPart.Markdown -> part.content.replace(SYSTEM_NOTICE_BLOCK, "").trim()
                     part is ChatPart.ToolCall && AhpParser.isTaskCompleteTool(part) -> AhpParser.extractTaskCompleteSummary(part)
                     else -> ""
                 }
                 if (text.isNotBlank()) return text
             }
-            if (turn.userText.isNotBlank()) return "你：" + turn.userText
+            val typed = turn.userText.replace(SYSTEM_NOTICE_BLOCK, "").trim()
+            if (typed.isNotBlank()) return "你：" + typed
         }
         return ""
     }
+
+    private val SYSTEM_NOTICE_BLOCK = Regex("""<system_notification>.*?</system_notification>""", RegexOption.DOT_MATCHES_ALL)
 
     /** The last sentence of [reply] (its conclusion), for one short list line. */
     fun lastSentence(reply: String): String {

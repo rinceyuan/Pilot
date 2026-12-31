@@ -60,6 +60,16 @@ class WearProtocolTest {
     }
 
     @Test
+    fun lastReplyText_skipsANotificationThatCameBackAsAReplyPart() {
+        val notice = "<system_notification>\nShell command \"x\" (shellId: 9) has completed successfully.\n</system_notification>"
+        val turns = listOf(
+            ChatTurn(id = "t1", userText = "做吧", parts = listOf(ChatPart.Markdown("m1", "真正的结论"), ChatPart.Markdown("m2", notice)))
+        )
+        assertEquals("真正的结论", WearProtocol.lastReplyText(turns))
+        assertEquals("你：继续", WearProtocol.lastReplyText(listOf(ChatTurn(id = "t2", userText = "$notice\n继续"))))
+    }
+
+    @Test
     fun detailMessage_keepsTheEndOfALongReplyAndFitsBluetooth() {
         val reply = "开头".repeat(400) + "```kotlin\nval x = 1\n```" + " **结论：已完成**"
         val turns = listOf(ChatTurn(id = "t1", userText = "做吧", parts = listOf(ChatPart.Markdown("m", reply))))
