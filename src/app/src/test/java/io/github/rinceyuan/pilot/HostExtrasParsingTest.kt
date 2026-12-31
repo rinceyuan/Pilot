@@ -70,6 +70,49 @@ class HostExtrasParsingTest {
     }
 
     @Test
+    fun hostListSessions_keepsArchivedOnlyWhenAsked() {
+        val res = Json.parseToJsonElement(
+            """{"items":[{"resource":"ahp-session:/live","title":"Live","status":33},
+              {"resource":"ahp-session:/old","title":"Old","status":97}]}"""
+        ).jsonObject
+        val env = EnvironmentInfo(id = "e", name = "NAS", kind = "user-local", status = "online")
+        assertEquals(listOf("live"), AhpParser.parseHostListSessions(res, env).map { it.id })
+        val all = AhpParser.parseHostListSessions(res, env, includeArchived = true).associateBy { it.id }
+        assertEquals("idle", all["live"]?.state)
+        assertEquals("archived", all["old"]?.state)
+    }
+
+    @Test
+    fun archivedSessionItems_joinHostSessionToItsArchivedTaskAndKeepLocallyHiddenOnes() {
+        val nas = EnvironmentInfo(id = "nas", name = "Copilot CLI on NAS", kind = "user-local", status = "online")
+        val tasks = listOf(
+            io.github.rinceyuan.pilot.network.ArchivedTaskInfo(
+                id = "t1", title = "任务 t1", archivedAt = "2026-12-30T10:00:00Z", updatedAt = null, environmentId = "nas"
+            )
+        )
+        val cloud = listOf(io.github.rinceyuan.pilot.data.SessionSummary(id = "s1", name = "Fix build", taskId = "t1"))
+        fun host(id: String, state: String) = io.github.rinceyuan.pilot.data.SessionSummary(
+            id = id, name = id, state = state, environmentId = "nas", ahpResourceUri = "ahp-session:/$id"
+        )
+        val items = io.github.rinceyuan.pilot.ui.buildArchivedSessionItems(
+            archivedTasks = tasks,
+            cloudSessions = cloud,
+            hostSessions = listOf(nas to listOf(host("s1", "archived"), host("s2", "idle"), host("s3", "idle"))),
+            removedKeys = setOf("s2"),
+            hostNameFor = { if (it == "nas") "NAS" else null }
+        ).associateBy { it.key }
+        assertEquals(setOf("task:t1", "host:nas:s2"), items.keys)
+        val joined = items.getValue("task:t1")
+        assertEquals("Fix build", joined.title)
+        assertEquals("NAS · 云端任务", joined.source)
+        assertTrue(joined.cloudArchived && joined.archivedOnHost)
+        assertEquals(setOf("s1"), joined.sessionIds)
+        val hidden = items.getValue("host:nas:s2")
+        assertEquals("NAS · 仅本机隐藏", hidden.source)
+        assertFalse(hidden.archivedOnHost)
+    }
+
+    @Test
     fun hostListSessions_ignoresModifiedAtFarInTheFuture() {
         val res = Json.parseToJsonElement(
             """{"items":[{"resource":"ahp-session:/s1","title":"A","status":33,

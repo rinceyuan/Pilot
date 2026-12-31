@@ -182,6 +182,20 @@ class PinnedSessionRefreshTest {
     }
 
     @Test
+    fun evaluatePinnedBackgroundRefresh_keepsAttentionOfSessionsItDidNotEvaluate() {
+        val outcome = evaluatePinnedBackgroundRefresh(
+            pinnedSessions = listOf(sampleSession(id = "s1", state = "in_progress")),
+            previousObservedStates = mapOf("s1" to "idle"),
+            previousSnapshotSessions = emptyList(),
+            previousPendingAttention = mapOf(
+                "s1" to SessionAttention.COMPLETED,
+                "local-pin" to SessionAttention.NEEDS_ATTENTION
+            )
+        )
+        assertEquals(mapOf("local-pin" to SessionAttention.NEEDS_ATTENTION), outcome.updatedPendingAttention)
+    }
+
+    @Test
     fun evaluatePinnedBackgroundRefresh_seedsFromSnapshot_detectsTransitions_dedupsAndEscalates() {
         val prevSnapshot = listOf(
             sampleSession(id = "s1", state = "in_progress"),

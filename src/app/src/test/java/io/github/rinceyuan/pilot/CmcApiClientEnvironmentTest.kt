@@ -70,6 +70,28 @@ class CmcApiClientEnvironmentTest {
     }
 
     @Test
+    fun listArchivedTasks_asksForArchivedOnlyAndSkipsDeletedOrActive() = runBlocking {
+        val seen = CopyOnWriteArrayList<Request>()
+        val body = """[{"id":"a1","name":"Fix build","archived_at":"2026-12-30T10:00:00Z","environment_id":"nas"},""" +
+            """{"id":"a2bcdefgh9","archived_at":"2026-12-31T10:00:00Z","deleted_at":null},""" +
+            """{"id":"gone","name":"Gone","archived_at":"2026-12-29T10:00:00Z","deleted_at":"2026-12-30T00:00:00Z"},""" +
+            """{"id":"live","name":"Live","archived_at":null}]"""
+        val client = CmcApiClient(
+            OkHttpClient.Builder().addInterceptor { chain ->
+                seen += chain.request()
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("x")
+                    .body(body.toResponseBody("application/json".toMediaType())).build()
+            }.build()
+        )
+        val tasks = client.listArchivedTasks("tok")
+        assertEquals("true", seen.single().url.queryParameter("archived"))
+        assertEquals(listOf("a2bcdefgh9", "a1"), tasks.map { it.id })
+        assertEquals("任务 a2bcdefg", tasks[0].title)
+        assertEquals("Fix build", tasks[1].title)
+        assertEquals("nas", tasks[1].environmentId)
+    }
+
+    @Test
     fun recentlyRemovedHosts_reappearAfterTheHideWindow() {
         val removed = mutableMapOf("gone" to 0L)
         val envs = listOf(EnvironmentInfo(id = "gone", status = "offline"))

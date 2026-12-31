@@ -225,6 +225,22 @@ class RecentDirectoriesTest {
     }
 
     @Test
+    fun unmarkSessionRemoved_dropsArchiveDeleteAndLegacyTombstonesOfOnlyThoseKeys() {
+        val prefs = InMemorySharedPreferences()
+        prefs.edit().putStringSet(TokenStore.KEY_DELETED_SESSION_KEYS, mutableSetOf("legacy", "other-legacy")).apply()
+        val store = TokenStore(prefs = prefs, cipher = null)
+        store.markSessionArchived("s1", "t1")
+        store.markSessionDeleted("s2", null)
+        store.markSessionDeleted("s3", null)
+        assertEquals(setOf("legacy", "other-legacy", "s1", "t1", "s2", "s3"), store.getDeletedSessionKeys())
+
+        store.unmarkSessionRemoved(listOf("s1", "t1", "s2", "legacy"))
+
+        assertEquals(setOf("other-legacy", "s3"), store.getDeletedSessionKeys())
+        assertEquals(setOf("other-legacy", "s3"), TokenStore(prefs = prefs, cipher = null).getDeletedSessionKeys())
+    }
+
+    @Test
     fun tokenWithoutWorkingKeystore_isKeptInMemoryNeverWrittenInPlaintext() {
         val prefs = InMemorySharedPreferences()
         val store = TokenStore(prefs = prefs, cipher = null)

@@ -191,7 +191,9 @@ class AhpSessionClient(
         val chatUri: String,
         val ws: WebSocket,
         val toHostGroup: String,
-        val clientId: String?
+        val clientId: String?,
+        /** Queued messages still waiting there (ours, possibly others'): kept until the last one started or left. */
+        val waitingIds: MutableSet<String>
     )
     private val lingering = ConcurrentHashMap<String, Lingering>()
     private val lingerTimer by lazy { java.util.Timer("ahp-linger", true) }
@@ -968,6 +970,11 @@ class AhpSessionClient(
     internal val hostActiveSessionsReadAtMs = ConcurrentHashMap<String, Long>()
 
     private val recentListSessions = ConcurrentHashMap<String, Pair<Long, JsonObject>>()
+
+    /** After a change to [envId]'s session list (e.g. an archive flag) the shared reply is stale. */
+    internal fun forgetSharedListSessions(envId: String) {
+        recentListSessions.remove(envId)
+    }
 
     /**
      * `listSessions` on the current socket ([envId]'s), answered from a reply under [LIST_SESSIONS_SHARE_MS] old:
@@ -2040,7 +2047,11 @@ class AhpSessionClient(
         val ws = webSocket ?: return false
         val group = toHostGroup ?: return false
         if (!currentChatMayHoldQueuedSend()) return false
-        val entry = Lingering(sessionUri, chatUri, ws, group, currentClientId)
+        val s = _state.value
+        val waiting = ConcurrentHashMap.newKeySet<String>()
+        if (s.chatUri == chatUri) s.pendingMessages.filterNot { it.handedOff }.mapTo(waiting) { it.id }
+        lastSend?.takeIf { it.chatUri == chatUri && !it.started }?.let { waiting += it.id }
+        val entry = Lingering(sessionUri, chatUri, ws, group, currentClientId, waiting)
         lingering[chatUri] = entry
         lingerTimer.schedule(object : java.util.TimerTask() {
             override fun run() = releaseLingering(entry, "timeout")
@@ -2065,7 +2076,23 @@ class AhpSessionClient(
         }
         if (lingering.isEmpty() || channel == currentChatUri) return
         val entry = lingering[channel] ?: return
-        if (type in LINGER_RELEASE_ACTIONS) releaseLingering(entry, type)
+        if (type !in LINGER_RELEASE_ACTIONS) return
+        val ids = when (type) {
+            "chat/turnStarted" -> listOf("turnId", "queuedMessageId", "steeringMessageId")
+            "chat/pendingMessageRemoved" -> listOf("id")
+            else -> null
+        }?.mapNotNull { action[it]?.jsonPrimitive?.contentOrNull }
+        if (ids == null || lingerWaitOver(entry, ids::contains)) releaseLingering(entry, type)
+    }
+
+    /**
+     * Takes the messages [matches] picks out of [entry]'s waiting ones; true when none is left to wait for. With two
+     * queued, the first one starting released the chat and the host dropped the second ("sponsor no longer available").
+     */
+    private fun lingerWaitOver(entry: Lingering, matches: (String) -> Boolean): Boolean {
+        if (entry.waitingIds.isEmpty()) return true
+        entry.waitingIds.removeAll { matches(it) }
+        return entry.waitingIds.isEmpty()
     }
 
     /** Parked sockets are not parsed; a kept chat on one is released when a frame names it with such an action. */
@@ -2075,7 +2102,8 @@ class AhpSessionClient(
             if (entry.ws !== ws || !raw.contains(entry.chatUri)) continue
             // The relay may carry the RPC as a JSON string (escaped quotes): match the bare names.
             val type = LINGER_RELEASE_ACTIONS.firstOrNull { raw.contains(it) } ?: continue
-            releaseLingering(entry, "$type (parked)")
+            val idAction = type == "chat/turnStarted" || type == "chat/pendingMessageRemoved"
+            if (!idAction || lingerWaitOver(entry) { raw.contains(it) }) releaseLingering(entry, "$type (parked)")
         }
     }
 
@@ -2093,6 +2121,7 @@ class AhpSessionClient(
         val entry = lingering.values.firstOrNull { it.sessionUri == sessionUri } ?: return false
         if (entry.chatUri == currentChatUri || !(entry.ws === webSocket || isParkedSocket(entry.ws))) return false
         val trimmed = text.trim().ifEmpty { if (attachments.isNotEmpty()) "请查看附带的图片" else return false }
+        val messageId = UUID.randomUUID().toString()
         val rpc = buildJsonObject {
             put("jsonrpc", "2.0")
             put("method", "dispatchAction")
@@ -2101,7 +2130,7 @@ class AhpSessionClient(
                 put("clientSeq", nextTrackedClientSeq())
                 putJsonObject("action") {
                     put("type", "chat/pendingMessageSet")
-                    put("id", UUID.randomUUID().toString())
+                    put("id", messageId)
                     put("kind", if (steering) "steering" else "queued")
                     putJsonObject("message") {
                         put("text", trimmed)
@@ -2124,7 +2153,9 @@ class AhpSessionClient(
                 }
             }
         }
-        return runCatching { sendRpcEnvelopes(entry.ws, entry.toHostGroup, rpc, trackAcks = false) }.isSuccess
+        val sent = runCatching { sendRpcEnvelopes(entry.ws, entry.toHostGroup, rpc, trackAcks = false) }.isSuccess
+        if (sent) entry.waitingIds += messageId
+        return sent
     }
 
     private fun releaseLingering(entry: Lingering, reason: String) {

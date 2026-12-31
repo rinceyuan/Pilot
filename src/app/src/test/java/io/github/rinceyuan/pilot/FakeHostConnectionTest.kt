@@ -154,6 +154,32 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun leavingAChatWithTwoQueuedSends_staysAttachedUntilTheLastOneStarts() {
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
+        for (id in listOf("m-a", "m-b")) host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/pendingMessageSet"); put("id", id); put("kind", "queued")
+            putJsonObject("message") { put("text", id) }
+        })
+        awaitState("both queued") { it.pendingMessages.size == 2 }
+        client.lastSend = AhpSessionClient.LastSend(host.chatUri, "m-b", System.currentTimeMillis())
+        client.unsubscribeCurrent()
+        host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/turnStarted"); put("turnId", "t-a"); put("queuedMessageId", "m-a")
+            putJsonObject("message") { put("text", "m-a") }
+        })
+        Thread.sleep(400)
+        assertTrue("the second one still needs us as its sponsor", host.receivedActions("session/activeClientRemoved").isEmpty())
+        host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/turnStarted"); put("turnId", "t-b"); put("queuedMessageId", "m-b")
+            putJsonObject("message") { put("text", "m-b") }
+        })
+        val deadline = System.currentTimeMillis() + 5_000
+        while (host.receivedActions("session/activeClientRemoved").isEmpty() && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        assertEquals(1, host.receivedActions("session/activeClientRemoved").size)
+    }
+
+    @Test
     fun attach_loadsSnapshotAndConnects() {
         attach()
         val s = awaitState("connected with snapshot") { it.phase == ConnectionPhase.CONNECTED && it.turns.isNotEmpty() }

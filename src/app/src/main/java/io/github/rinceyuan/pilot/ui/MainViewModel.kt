@@ -79,8 +79,44 @@ import java.util.concurrent.TimeUnit
 enum class AppScreen { LOGIN, SESSIONS, CHAT, IMAGE_STUDIO }
 
 /** [sessionKey] is the draft key of the chat it was typed in (session id). */
-data class DeferredSend(val sessionKey: String, val sessionUri: String?, val text: String, val steer: Boolean)
+data class DeferredSend(
+    val sessionKey: String,
+    val sessionUri: String?,
+    val text: String,
+    val steer: Boolean,
+    /** The composer's images at the time; the flush sends these, not whatever the composer holds by then. */
+    val attachments: List<PendingImageAttachment> = emptyList()
+)
 enum class SessionFilter { ALL, LIVE, HISTORY }
+
+/**
+ * One restorable entry of the archived-sessions browser: an archived cloud task, a host session archived on the
+ * host or hidden only here, or both when the host session belongs to that task.
+ */
+data class ArchivedSessionItem(
+    val key: String,
+    val title: String,
+    /** Where it lives, e.g. "云端任务", "NAS", "NAS · 云端任务", "NAS · 仅本机隐藏". */
+    val source: String,
+    val updatedAt: String?,
+    val archivedAt: String? = null,
+    val taskId: String? = null,
+    val sessionIds: Set<String> = emptySet(),
+    val cloudArchived: Boolean = false,
+    val hostEnvId: String? = null,
+    val hostSession: SessionSummary? = null,
+    val archivedOnHost: Boolean = false
+)
+
+data class ArchivedBrowserState(
+    val loading: Boolean = true,
+    val items: List<ArchivedSessionItem> = emptyList(),
+    /** Per-source load failures ("云端：…", "NAS：…"). */
+    val errors: List<String> = emptyList(),
+    /** Sources that could not be asked at all (offline hosts). */
+    val notes: List<String> = emptyList(),
+    val restoringKeys: Set<String> = emptySet()
+)
 
 data class MainUiState(
     val screen: AppScreen = AppScreen.LOGIN,
@@ -156,6 +192,8 @@ data class MainUiState(
     val projectOperation: String? = null,
     /** Non-null while a user-initiated host restart & original-session recovery is in progress. */
     val hostRestartStatus: String? = null,
+    /** Non-null while the 「已归档的会话」 browser is open. */
+    val archivedBrowser: ArchivedBrowserState? = null,
     val toastMessage: String? = null
 ) {
     fun recentDirectoriesForHost(envId: String?): List<String> {
@@ -632,6 +670,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val appCtx = getApplication<Application>()
         for (prevId in cancelIds) {
             CopilotIslandService.cancelCrossHostSessionAlert(appCtx, prevId)
+            // It ran again: its next alert is a new outcome and needs its own text, even within the dedup window.
+            alertDetailStartedAt.keys.removeIf { it.startsWith("$prevId:") }
         }
         for (alert in toPost) {
             CopilotIslandService.notifyCrossHostSessionAttention(
@@ -1149,7 +1189,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     latestEnvs = st.environments
                     st.copy(sessions = updated)
                 }
+                val archivedIds = if (ev.archivedAt.isNullOrBlank()) emptyList() else
+                    (_uiState.value.attentionSessions.keys.toList()).filter { sid ->
+                        (lastCloudSessions + discoveredHostSessions.values.flatten()).any { it.id == sid && it.taskId == ev.taskId }
+                    }
                 lastCloudSessions = patch(lastCloudSessions)
+                // Archived elsewhere (PC / web): the list drops it, but missing sessions keep their badge and alert.
+                archivedIds.forEach(::dropSessionAttention)
                 if (ev.archivedAt.isNullOrBlank() && (newState != null || newUpdatedAt != null)) {
                     latestSessions.filter { it.taskId == ev.taskId && (targetId == null || it.id == targetId) }
                         .forEach { feedSessionPatches[it.id] = FeedSessionPatch(newState, newUpdatedAt, nowMs) }
@@ -2600,6 +2646,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val displayTitle = initialTitle?.trim()?.takeIf { it.isNotEmpty() } ?: "新远程会话"
+        // Held for the chat being left: it would never be released (another session) and would block every later hold.
+        returnDeferredSendToDraft("切换了会话")
         autoReconnectJob?.cancel()
         probeJob?.cancel()
         ahpSuspendedForScreenOff = false
@@ -3625,7 +3673,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.deferredSend != deferred) return false
         _uiState.update { it.copy(deferredSend = null) }
         diagnosticsLog.record("ChatPerf", "deferred send released session=${deferred.sessionUri}")
-        val sent = sendReply(deferred.text, deferred.steer)
+        val sent = sendReply(deferred.text, deferred.steer, attachmentsOverride = deferred.attachments)
         if (!sent) restoreDeferredToDraft(deferred)
         return sent
     }
@@ -3680,15 +3728,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun restoreDeferredToDraft(deferred: DeferredSend) {
-        if (deferred.text.isBlank()) return
+        if (deferred.text.isBlank() && deferred.attachments.isEmpty()) return
         _uiState.update { st ->
-            val current = st.draftFor(deferred.sessionKey)
-            val merged = if (current.isBlank()) deferred.text else "${deferred.text}\n$current"
-            st.copy(draftMessages = st.draftMessages + (deferred.sessionKey to merged))
+            st.copy(
+                draftMessages = st.draftsWithRestored(deferred.sessionKey, deferred.text),
+                pendingImages = if (st.pendingImages.isEmpty()) deferred.attachments else st.pendingImages
+            )
         }
     }
 
-    fun sendReply(text: String, sendAsSteering: Boolean = false): Boolean {
+    /**
+     * Drafts with [text] (a message that did not go out) put back into [key]'s draft. What the user typed since is
+     * kept after it: only an empty draft used to take it back, so a failed send was lost while the toast said it
+     * was back in the input.
+     */
+    private fun MainUiState.draftsWithRestored(key: String, text: String): Map<String, String> {
+        if (key.isBlank() || text.isBlank()) return draftMessages
+        val current = draftFor(key)
+        val merged = when {
+            current.isBlank() -> text
+            current.contains(text) -> current
+            else -> "$text\n$current"
+        }
+        return draftMessages + (key to merged)
+    }
+
+    fun sendReply(
+        text: String,
+        sendAsSteering: Boolean = false,
+        attachmentsOverride: List<PendingImageAttachment>? = null
+    ): Boolean {
         if (isActiveCloudSteerable) {
             if (text.isBlank()) return false
             if (!steerCloudTask(text.trim())) return false
@@ -3696,7 +3765,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(draftMessages = it.draftMessages - key) }
             return true
         }
-        val attachments = _uiState.value.pendingImages
+        val attachments = attachmentsOverride ?: _uiState.value.pendingImages
         val draftKey = _uiState.value.activeSessionSummary?.id
             ?: liveState.value.sessionUri?.removePrefix("ahp-session:/").orEmpty()
         // Still connecting (e.g. the host is waking a dormant session, 10-20 s): hold the reply and send it once
@@ -3707,8 +3776,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (_uiState.value.deferredSend != null || _uiState.value.isNetworkOffline || draftKey.isBlank()) return false
             _uiState.update {
                 it.copy(
-                    deferredSend = DeferredSend(draftKey, liveNow.sessionUri, text, sendAsSteering),
-                    draftMessages = it.draftMessages - draftKey
+                    deferredSend = DeferredSend(draftKey, liveNow.sessionUri, text, sendAsSteering, attachments),
+                    draftMessages = it.draftMessages - draftKey,
+                    pendingImages = if (attachmentsOverride == null) emptyList() else it.pendingImages
                 )
             }
             diagnosticsLog.record("ChatPerf", "send deferred until connected session=${liveNow.sessionUri}")
@@ -3717,9 +3787,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val unrecoverableTurn = liveState.value.unrecoverableStuckTurnId
         if (!unrecoverableTurn.isNullOrBlank()) {
             _uiState.update { st ->
-                val keptDraft = if (draftKey.isNotBlank() && text.isNotBlank()) st.draftMessages + (draftKey to text) else st.draftMessages
                 st.copy(
-                    draftMessages = keptDraft,
+                    draftMessages = st.draftsWithRestored(draftKey, text),
                     toastMessage = "宿主机卡死在上一轮，请点「重启宿主机」原地恢复原会话，或点「新会话接力」继续"
                 )
             }
@@ -3747,7 +3816,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "send session=${liveState.value.sessionUri} outcome=${sendResult.outcome} " +
                     "steering=$steer occupied=$steeringOccupied attachments=${attachments.size}"
             )
-            if (attachments.isNotEmpty()) {
+            if (attachments.isNotEmpty() && attachmentsOverride == null) {
                 _uiState.update { it.copy(pendingImages = emptyList()) }
             }
             // Verify AWPS broker delivery ack asynchronously; restore draft & warn on timeout/rejection
@@ -3757,9 +3826,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val isUnrecoverable = liveState.value.unrecoverableStuckTurnId != null &&
                         ackErr.contains("宿主机卡死在上一轮")
                     _uiState.update { st ->
-                        val updatedDrafts = if (draftKey.isNotBlank() && st.draftFor(draftKey).isBlank()) {
-                            st.draftMessages + (draftKey to text)
-                        } else st.draftMessages
+                        val updatedDrafts = st.draftsWithRestored(draftKey, text)
                         val sameSession = st.screen == AppScreen.CHAT && (
                             st.activeSessionSummary?.id == draftKey ||
                                 liveState.value.sessionUri?.removePrefix("ahp-session:/") == draftKey
@@ -3802,7 +3869,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val draftKey = send.sessionUri.removePrefix("ahp-session:/")
         fun restoreDraft(message: String) {
             _uiState.update { st ->
-                val drafts = if (st.draftFor(draftKey).isBlank()) st.draftMessages + (draftKey to send.text) else st.draftMessages
+                val drafts = st.draftsWithRestored(draftKey, send.text)
                 // The composer was emptied on the first send; put its images back with the text.
                 val sameSession = st.screen == AppScreen.CHAT && st.activeSessionSummary?.id == draftKey
                 val images = if (sameSession && st.pendingImages.isEmpty()) send.attachments else st.pendingImages
@@ -3842,7 +3909,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val message = rawMessage.replace("，消息已放回输入框，消息已放回输入框", "，消息已放回输入框")
         val draftKey = send.sessionUri.removePrefix("ahp-session:/")
         _uiState.update { st ->
-            val drafts = if (st.draftFor(draftKey).isBlank()) st.draftMessages + (draftKey to send.text) else st.draftMessages
+            val drafts = st.draftsWithRestored(draftKey, send.text)
             // The composer was emptied on the first send; put its images back with the text.
             val sameSession = st.screen == AppScreen.CHAT && st.activeSessionSummary?.id == draftKey
             val images = if (sameSession && st.pendingImages.isEmpty()) send.attachments else st.pendingImages
@@ -4327,7 +4394,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             delay(60_000L)
             withdrawnPendingTexts.remove(id)
         }
-        cancelPendingMessage(id, kind)
+        // Not withdrawn (disconnected): it still runs on the host, so a copy in the composer would be sent twice.
+        if (!cancelPendingMessage(id, kind)) {
+            withdrawnPendingTexts.remove(id)
+            return
+        }
         _uiState.update { st ->
             val existing = st.draftFor(key)
             st.copy(
@@ -4337,16 +4408,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun cancelPendingMessage(id: String, kind: String = "queued") {
+    /** True when the withdrawal went out to the host. */
+    fun cancelPendingMessage(id: String, kind: String = "queued"): Boolean {
         if (liveState.value.pendingMessages.any { it.id == id && it.handedOff }) {
             _uiState.update { it.copy(toastMessage = PENDING_HANDED_OFF_TOAST) }
-            return
+            return false
         }
         userCancelledPendingIds += id
         val ok = runCatching { ahpClient.cancelPendingMessage(id, kind) }.getOrDefault(false)
         if (!ok) {
+            userCancelledPendingIds -= id
             _uiState.update { it.copy(toastMessage = "连接已断开，取消排队未发送") }
         }
+        return ok
     }
 
     /** The host refused to withdraw [id]: the runtime already has it, so take back the copy put in the composer. */
@@ -5068,6 +5142,120 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val afterRemove = _uiState.value
             persistPinnedBaselineAndAttention(afterRemove.sessions, afterRemove.attentionSessions)
             syncPinnedBackgroundSchedule()
+        }
+    }
+
+    private var archivedBrowserJob: Job? = null
+
+    /** Opens the 「已归档的会话」 browser and loads archived cloud tasks and every online host's hidden sessions. */
+    fun openArchivedBrowser() {
+        val token = tokenStore.token ?: return
+        archivedBrowserJob?.cancel()
+        val st = _uiState.value
+        val hosts = st.onlineHosts
+        val notes = buildList {
+            if (hosts.isEmpty()) add("没有在线的宿主机，只能列出云端归档的任务")
+            st.recentlyOfflineHosts.forEach { add("「${it.shortHostName}」已离线，无法列出它上面的会话") }
+        }
+        _uiState.update { it.copy(archivedBrowser = ArchivedBrowserState(loading = true, notes = notes)) }
+        archivedBrowserJob = viewModelScope.launch {
+            val removedKeys = tokenStore.getDeletedSessionKeys()
+            val (tasksResult, cloudSessionsResult, hostResults) = coroutineScope {
+                val tasks = async { runCatchingActive { api.listArchivedTasks(token) } }
+                val cloud = async { runCatchingActive { api.listSessions(token, pageSize = 50) } }
+                val perHost = hosts.map { host ->
+                    async {
+                        host to runCatchingActive {
+                            check(host.findAuthHpkeKey() != null) { "宿主机缺少加密公钥" }
+                            ahpClient.listHostSessionsIncludingArchived(token, host)
+                        }
+                    }
+                }
+                Triple(tasks.await(), cloud.await(), perHost.awaitAll())
+            }
+            val errors = buildList {
+                tasksResult.exceptionOrNull()?.let { add("云端：${it.message ?: it.javaClass.simpleName}") }
+                hostResults.forEach { (host, result) ->
+                    result.exceptionOrNull()?.let { add("${host.shortHostName}：${it.message ?: it.javaClass.simpleName}") }
+                }
+            }
+            val items = buildArchivedSessionItems(
+                archivedTasks = tasksResult.getOrNull().orEmpty(),
+                cloudSessions = cloudSessionsResult.getOrNull().orEmpty(),
+                hostSessions = hostResults.mapNotNull { (host, result) ->
+                    result.getOrNull()?.let { list ->
+                        host to list.map { applyHydratedCloudMetadata(it, hydratedCloudSessionCache[it.id]) }
+                    }
+                },
+                removedKeys = removedKeys,
+                hostNameFor = { st.hostShortNameFor(it) }
+            )
+            _uiState.update { cur ->
+                val browser = cur.archivedBrowser ?: return@update cur
+                cur.copy(archivedBrowser = browser.copy(loading = false, items = items, errors = errors))
+            }
+        }
+    }
+
+    fun closeArchivedBrowser() {
+        archivedBrowserJob?.cancel()
+        archivedBrowserJob = null
+        _uiState.update { it.copy(archivedBrowser = null) }
+    }
+
+    /** Unarchives [item] on its host and / or in the cloud, drops its local tombstones and refreshes the list. */
+    fun restoreArchivedSession(item: ArchivedSessionItem) {
+        val token = tokenStore.token ?: return
+        val browser = _uiState.value.archivedBrowser ?: return
+        if (item.key in browser.restoringKeys) return
+        fun setRestoring(on: Boolean) = _uiState.update { st ->
+            st.copy(archivedBrowser = st.archivedBrowser?.let { b ->
+                b.copy(restoringKeys = if (on) b.restoringKeys + item.key else b.restoringKeys - item.key)
+            })
+        }
+        setRestoring(true)
+        viewModelScope.launch {
+            try {
+                val hostSession = item.hostSession
+                val hostUri = hostSession?.ahpResourceUri
+                if (item.archivedOnHost && hostSession != null && hostUri != null) {
+                    val env = _uiState.value.onlineHosts.firstOrNull { it.id == item.hostEnvId }
+                        ?: error("宿主机已离线")
+                    ahpClient.setHostSessionArchived(token, env, hostUri, archived = false)
+                }
+                if (item.cloudArchived && item.taskId != null) {
+                    try {
+                        api.unarchiveTask(token, item.taskId)
+                    } catch (e: IllegalStateException) {
+                        // Unarchiving the host session can already unarchive its cloud task.
+                        if (!item.archivedOnHost || e.message?.contains("HTTP 409") != true) throw e
+                    }
+                }
+                tokenStore.unmarkSessionRemoved(item.sessionIds + listOfNotNull(item.taskId))
+                tokenStore.unmarkDisposedSessions(item.sessionIds)
+                // Shown at once from the host cache; the forced discovery below replaces it with the host's reading.
+                val envId = item.hostEnvId
+                if (hostSession != null && envId != null) {
+                    val restored = if (hostSession.state == "archived") hostSession.copy(state = "idle") else hostSession
+                    discoveredHostSessions[envId] = discoveredHostSessions[envId].orEmpty()
+                        .filterNot { it.id == restored.id } + restored
+                }
+                _uiState.update { st ->
+                    st.copy(
+                        archivedBrowser = st.archivedBrowser?.let { b ->
+                            b.copy(items = b.items.filterNot { it.key == item.key }, restoringKeys = b.restoringKeys - item.key)
+                        },
+                        toastMessage = "已恢复「${item.title}」"
+                    )
+                }
+                refreshDashboard(forceHostDiscovery = true)
+            } catch (e: CancellationException) {
+                setRestoring(false)
+                throw e
+            } catch (e: Exception) {
+                setRestoring(false)
+                _uiState.update { it.copy(toastMessage = "恢复失败: ${e.message ?: e.javaClass.simpleName}") }
+            }
         }
     }
 
@@ -6623,6 +6811,73 @@ internal fun isSessionLocallyRemoved(session: SessionSummary, removedKeys: Set<S
     if (removedKeys.isEmpty()) return false
     val taskId = session.taskId?.takeIf { it.isNotBlank() }
     return session.id in removedKeys || (taskId != null && taskId in removedKeys)
+}
+
+/**
+ * Entries of the archived-sessions browser: archived cloud tasks (with the ids of their cloud sessions), plus host
+ * sessions archived on the host or hidden here by a tombstone. A host session of an archived task joins its entry.
+ */
+internal fun buildArchivedSessionItems(
+    archivedTasks: List<ArchivedTaskInfo>,
+    cloudSessions: List<SessionSummary>,
+    hostSessions: List<Pair<EnvironmentInfo, List<SessionSummary>>>,
+    removedKeys: Set<String>,
+    hostNameFor: (String?) -> String?
+): List<ArchivedSessionItem> {
+    val items = LinkedHashMap<String, ArchivedSessionItem>()
+    for (task in archivedTasks) {
+        val sessions = cloudSessions.filter { it.taskId == task.id }
+        val envId = task.environmentId ?: sessions.firstNotNullOfOrNull { it.environmentId }
+        val title = task.title.takeUnless { it == "任务 ${task.id.take(8)}" }
+            ?: sessions.firstOrNull { !isPlaceholderSessionTitle(it.name) }?.name?.trim()
+            ?: task.title
+        items["task:${task.id}"] = ArchivedSessionItem(
+            key = "task:${task.id}",
+            title = title,
+            source = hostNameFor(envId)?.let { "$it · 云端任务" } ?: "云端任务",
+            updatedAt = task.updatedAt,
+            archivedAt = task.archivedAt,
+            taskId = task.id,
+            sessionIds = sessions.mapTo(LinkedHashSet()) { it.id },
+            cloudArchived = true
+        )
+    }
+    val seenHostSessionIds = HashSet<String>()
+    for ((host, sessions) in hostSessions) {
+        for (s in sessions) {
+            val archivedOnHost = s.state == "archived"
+            if (!archivedOnHost && !isSessionLocallyRemoved(s, removedKeys)) continue
+            if (!seenHostSessionIds.add(s.id)) continue
+            val owner = items.values.firstOrNull { item ->
+                item.cloudArchived && (s.id in item.sessionIds || (s.taskId != null && s.taskId == item.taskId))
+            }
+            if (owner != null) {
+                items[owner.key] = owner.copy(
+                    source = "${host.shortHostName} · 云端任务",
+                    sessionIds = owner.sessionIds + s.id,
+                    hostEnvId = host.id,
+                    hostSession = s,
+                    archivedOnHost = archivedOnHost
+                )
+            } else {
+                val key = "host:${host.id}:${s.id}"
+                items[key] = ArchivedSessionItem(
+                    key = key,
+                    title = s.displayTitle,
+                    source = if (archivedOnHost) host.shortHostName else "${host.shortHostName} · 仅本机隐藏",
+                    updatedAt = s.lastUpdatedAt ?: s.createdAt,
+                    taskId = s.taskId?.takeIf { it.isNotBlank() },
+                    sessionIds = setOf(s.id),
+                    hostEnvId = host.id,
+                    hostSession = s,
+                    archivedOnHost = archivedOnHost
+                )
+            }
+        }
+    }
+    return items.values.sortedByDescending { item ->
+        (parseIsoInstantOrNull(item.archivedAt) ?: parseIsoInstantOrNull(item.updatedAt))?.toEpochMilli() ?: Long.MIN_VALUE
+    }
 }
 
 /** Newest activity first (last update, else creation; unknown last). Stable, so ties keep their order. */

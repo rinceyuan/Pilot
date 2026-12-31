@@ -1628,7 +1628,10 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
             Log.i("AhpClient", "Post-reconnect cloud history backfill completed: merged ${historicalTurns.size} turns")
             val after = _state.value.turns
             if (historicalTurns.isNotEmpty() && _state.value.chatUri == chatUri) {
-                persistCloudHistory(chatUri, after.takeLast(CLOUD_HISTORY_DISK_TURNS))
+                // With the gap still open the merged list holds live turns from past the hole; saved, the next open
+                // would read the first of them back as history and take the hole for filled.
+                val keep = if (_state.value.unsyncedAfterTurnId != null) historicalTurns else after
+                persistCloudHistory(chatUri, keep.takeLast(CLOUD_HISTORY_DISK_TURNS))
             }
             onDiagEvent?.invoke(
                 "ChatPerf",

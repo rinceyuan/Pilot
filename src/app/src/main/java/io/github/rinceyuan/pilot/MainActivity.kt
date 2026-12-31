@@ -208,6 +208,9 @@ class MainActivity : ComponentActivity() {
                             onLoadAutomationRuns = vm::loadAutomationRuns,
                             onCreateAutomation = vm::createAutomation,
                             onOpenAutomationSession = vm::openSessionByUri,
+                            onOpenArchivedBrowser = vm::openArchivedBrowser,
+                            onCloseArchivedBrowser = vm::closeArchivedBrowser,
+                            onRestoreArchivedSession = vm::restoreArchivedSession,
                             onLogout = vm::logout
                         )
                     }

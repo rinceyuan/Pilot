@@ -1692,6 +1692,7 @@ suspend fun AhpSessionClient.setHostSessionArchived(
 ) {
     if (webSocket != null && connectedEnvId == env.id) {
         dispatchSessionArchived(sessionUri, archived, attached = currentSessionUri == sessionUri)
+        forgetSharedListSessions(env.id)
         return
     }
     // Another host owns the main socket (live chat / prewarm): use a throwaway connection instead.
@@ -1699,6 +1700,26 @@ suspend fun AhpSessionClient.setHostSessionArchived(
     try {
         probe.ensureConnected(token, env)
         probe.dispatchSessionArchived(sessionUri, archived, attached = false)
+        forgetSharedListSessions(env.id)
+    } finally {
+        runCatching { probe.disconnect() }
+    }
+}
+
+/** Lists every session of [env]'s host, archived ones included (state = "archived"), for the archived browser. */
+suspend fun AhpSessionClient.listHostSessionsIncludingArchived(
+    token: String,
+    env: EnvironmentInfo
+): List<SessionSummary> {
+    suspend fun AhpSessionClient.listAll(): List<SessionSummary> {
+        val res = rpcCall("listSessions", buildJsonObject { put("channel", "ahp-root://") }, timeoutMs = 10_000).jsonObject
+        return AhpParser.parseHostListSessions(res, env, includeArchived = true)
+    }
+    if (webSocket != null && connectedEnvId == env.id) return listAll()
+    val probe = AhpSessionClient(wsHttp, api, json)
+    try {
+        probe.ensureConnected(token, env)
+        return probe.listAll()
     } finally {
         runCatching { probe.disconnect() }
     }

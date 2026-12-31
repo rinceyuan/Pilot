@@ -565,6 +565,26 @@ class TokenStore internal constructor(
         markSessionRemoved(sessionId, taskId, REMOVED_KIND_ARCHIVE)
     }
 
+    /** Drops the delete / archive tombstones of [keys] (session and task ids) so a restored session shows again. */
+    fun unmarkSessionRemoved(keys: Collection<String>) {
+        val clean = keys.mapNotNullTo(HashSet()) { it.trim().takeIf { k -> k.isNotEmpty() } }
+        if (clean.isEmpty()) return
+        val entries = prefs.getStringSet(KEY_REMOVED_SESSION_ENTRIES, emptySet()).orEmpty()
+        val keptEntries = entries.filterTo(HashSet()) { raw ->
+            val key = parseRemovedSessionEntry(raw)?.key
+            key == null || key !in clean
+        }
+        val legacy = prefs.getStringSet(KEY_DELETED_SESSION_KEYS, emptySet()).orEmpty()
+        val keptLegacy = legacy.filterTo(HashSet()) { it !in clean }
+        if (keptEntries.size == entries.size && keptLegacy.size == legacy.size) return
+        prefs.edit {
+            if (keptEntries.isEmpty()) remove(KEY_REMOVED_SESSION_ENTRIES)
+            else putStringSet(KEY_REMOVED_SESSION_ENTRIES, keptEntries)
+            if (keptLegacy.isEmpty()) remove(KEY_DELETED_SESSION_KEYS)
+            else putStringSet(KEY_DELETED_SESSION_KEYS, keptLegacy)
+        }
+    }
+
     private fun markSessionRemoved(sessionId: String, taskId: String?, kind: String) {
         val nowMs = System.currentTimeMillis()
         val keys = listOfNotNull(

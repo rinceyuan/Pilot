@@ -186,6 +186,9 @@ fun SessionListScreen(
     onLoadAutomationRuns: (String) -> Unit = {},
     onCreateAutomation: (String, String, String, String, String) -> Unit = { _, _, _, _, _ -> },
     onOpenAutomationSession: (String, String?) -> Unit = { _, _ -> },
+    onOpenArchivedBrowser: () -> Unit = {},
+    onCloseArchivedBrowser: () -> Unit = {},
+    onRestoreArchivedSession: (ArchivedSessionItem) -> Unit = {},
     onLogout: () -> Unit
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -258,6 +261,14 @@ fun SessionListScreen(
                 showCreateDialog = false
                 onCreateSession(envId, dir.ifBlank { null }, mode, modelId, effort, contextTier, extras)
             }
+        )
+    }
+
+    state.archivedBrowser?.let { browser ->
+        ArchivedSessionsSheet(
+            browser = browser,
+            onRestore = onRestoreArchivedSession,
+            onDismiss = onCloseArchivedBrowser
         )
     }
 
@@ -888,6 +899,13 @@ fun SessionListScreen(
                 }
             }
 
+            if (state.filter == SessionFilter.HISTORY) {
+                ArchivedSessionsEntry(
+                    onClick = onOpenArchivedBrowser,
+                    modifier = Modifier.windowInsetsPadding(horizontalSafeInsets)
+                )
+            }
+
             if (state.isLoadingSessions && state.sessions.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     LowPowerSpinner(modifier = Modifier.size(32.dp), strokeWidth = 3.dp, color = GhColors.Primary)
@@ -1018,6 +1036,161 @@ internal fun groupSessionsByProject(sessions: List<SessionSummary>): List<Pair<S
         ?.takeIf { it.isNotBlank() } ?: "未知目录"
     // Windows paths are case-insensitive; group on a lowercase key but show the first spelling seen.
     return sessions.groupBy { leaf(it).lowercase() }.values.map { group -> leaf(group.first()) to group }
+}
+
+@Composable
+private fun ArchivedSessionsEntry(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
+        color = GhColors.Surface,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, GhColors.Border)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.Archive, contentDescription = null, tint = GhColors.TextSecondary, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "已归档的会话 · 可恢复",
+                style = MaterialTheme.typography.labelLarge,
+                color = GhColors.TextPrimary,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(Icons.Default.ChevronRight, contentDescription = null, tint = GhColors.TextSecondary, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ArchivedSessionsSheet(
+    browser: ArchivedBrowserState,
+    onRestore: (ArchivedSessionItem) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = GhColors.Surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .navigationBarsPadding()
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "已归档的会话",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = GhColors.TextPrimary
+            )
+            Text(
+                text = "包括云端归档的任务、宿主机上归档的会话，以及只在本机列表中隐藏的会话。恢复后会重新出现在会话列表中。",
+                style = MaterialTheme.typography.bodySmall,
+                color = GhColors.TextSecondary
+            )
+            (browser.notes + browser.errors.map { "加载失败 · $it" }).forEach { line ->
+                Text(
+                    text = line,
+                    fontSize = 11.5.sp,
+                    color = if (line.startsWith("加载失败")) GhColors.Red else GhColors.Yellow
+                )
+            }
+            when {
+                browser.loading -> Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        LowPowerSpinner(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = GhColors.Primary)
+                        Spacer(Modifier.width(10.dp))
+                        Text("正在加载…", color = GhColors.TextSecondary, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                browser.items.isEmpty() -> Text(
+                    text = "没有可恢复的会话",
+                    color = GhColors.TextSecondary,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(vertical = 24.dp).align(Alignment.CenterHorizontally)
+                )
+                else -> LazyColumn(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(browser.items, key = { it.key }) { item ->
+                        ArchivedSessionRow(
+                            item = item,
+                            restoring = item.key in browser.restoringKeys,
+                            onRestore = { onRestore(item) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArchivedSessionRow(item: ArchivedSessionItem, restoring: Boolean, onRestore: () -> Unit) {
+    Surface(
+        color = GhColors.Bg,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, GhColors.Border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = GhColors.TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = listOfNotNull(
+                        item.source,
+                        formatLastSeen(item.updatedAt)?.let { "更新于 $it" },
+                        formatLastSeen(item.archivedAt)?.let { "归档于 $it" }
+                    ).joinToString(" · "),
+                    fontSize = 11.sp,
+                    color = GhColors.TextSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            if (restoring) {
+                LowPowerSpinner(
+                    modifier = Modifier
+                        .padding(horizontal = 18.dp)
+                        .size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = GhColors.Primary
+                )
+            } else {
+                TextButton(onClick = onRestore) {
+                    Text("恢复", color = GhColors.Primary)
+                }
+            }
+        }
+    }
 }
 
 

@@ -874,7 +874,11 @@ object AhpParser {
         )
     }
 
-    fun parseHostListSessions(result: JsonObject, env: EnvironmentInfo): List<SessionSummary> {
+    fun parseHostListSessions(
+        result: JsonObject,
+        env: EnvironmentInfo,
+        includeArchived: Boolean = false
+    ): List<SessionSummary> {
         val items = result["items"] as? JsonArray ?: return emptyList()
         return items.mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
@@ -896,14 +900,19 @@ object AhpParser {
             // AHP SessionStatus bit set (CLI 1.0.129): Idle = 1, Error = 2, InProgress = 8,
             // InputNeeded = 8|16, IsRead = 32, IsArchived = 64. An errored session stays usable, so it maps to idle.
             val statusInt = obj["status"]?.primOrNull?.intOrNull
-            // Archived on the host (e.g. from the PC): not part of the live list.
-            if (statusInt != null && (statusInt and 64) != 0) return@mapNotNull null
+            // Archived on the host (e.g. from the PC): not part of the live list unless the caller asks for it.
+            val archived = statusInt != null && (statusInt and 64) != 0
+            if (archived && !includeArchived) return@mapNotNull null
             // The session-level bit flips back to idle while a chat still runs (a turn waiting on an attached
             // background shell: session 33, chat 8), so a running chat also counts.
             val chatRunning = (obj["chats"] as? JsonArray)?.any { c ->
                 ((c as? JsonObject)?.get("status")?.primOrNull?.intOrNull ?: 0) and 8 != 0
             } == true
-            val stateStr = if ((statusInt != null && (statusInt and 8) != 0) || chatRunning) "in_progress" else "idle"
+            val stateStr = when {
+                archived -> "archived"
+                (statusInt != null && (statusInt and 8) != 0) || chatRunning -> "in_progress"
+                else -> "idle"
+            }
             // Some host sessions report a modifiedAt months ahead (PC host: 2027-03-01 for sessions last used in
             // December). Kept, it sorted them as just-updated and made pinned prewarm treat them as always newer.
             val modifiedAt = obj["modifiedAt"]?.primOrNull?.contentOrNull?.takeUnless { raw ->

@@ -378,7 +378,7 @@ object WearProtocol {
                 .replace(EMPHASIS_STAR, "$1")
                 .replace(EMPHASIS_UNDERSCORE, "$1")
                 .replace("`", "")
-                .replace(CODE_SPAN_MARK) { m -> spans[m.groupValues[1].toInt()] }
+                .replace(CODE_SPAN_MARK) { m -> m.groupValues[1].toIntOrNull()?.let(spans::getOrNull) ?: m.value }
         }
         .replace(HTML_TAG, " ")
         .let(::bandSafeSymbols)

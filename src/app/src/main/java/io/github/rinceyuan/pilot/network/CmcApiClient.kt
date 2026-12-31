@@ -66,6 +66,14 @@ data class ActiveTasksSummary(
     val oldestUpdatedAt: String?
 )
 
+data class ArchivedTaskInfo(
+    val id: String,
+    val title: String,
+    val archivedAt: String,
+    val updatedAt: String?,
+    val environmentId: String?
+)
+
 class CmcApiClient(
     private val http: OkHttpClient,
     private val json: Json = Json { ignoreUnknownKeys = true },
@@ -199,6 +207,35 @@ class CmcApiClient(
             isExhaustive = arr.size < pageSize,
             oldestUpdatedAt = oldestUpdatedAt
         )
+    }
+
+    /** Archived (not deleted) Mission Control tasks (`tasks?archived=true` lists only those), newest archive first. */
+    suspend fun listArchivedTasks(token: String, pageSize: Int = 100): List<ArchivedTaskInfo> {
+        val raw = getJson(
+            "https://api.github.com/cmc_internal/api/agents/tasks?page_size=$pageSize&archived=true",
+            token
+        )
+        val root = json.parseToJsonElement(raw)
+        val arr = when (root) {
+            is JsonArray -> root
+            is JsonObject -> root["tasks"] as? JsonArray ?: emptyList<JsonElement>()
+            else -> emptyList<JsonElement>()
+        }
+        fun JsonObject.text(key: String) =
+            (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        return arr.mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            val id = obj.text("id") ?: return@mapNotNull null
+            val archivedAt = obj.text("archived_at") ?: return@mapNotNull null
+            if (obj.text("deleted_at") != null) return@mapNotNull null
+            ArchivedTaskInfo(
+                id = id,
+                title = obj.text("name") ?: obj.text("title") ?: "任务 ${id.take(8)}",
+                archivedAt = archivedAt,
+                updatedAt = obj.text("updated_at"),
+                environmentId = obj.text("environment_id") ?: (obj["environment"] as? JsonObject)?.text("id")
+            )
+        }.sortedByDescending { parseIsoInstantOrNull(it.archivedAt) ?: java.time.Instant.EPOCH }
     }
 
     suspend fun getSession(token: String, sessionId: String): SessionSummary? {
