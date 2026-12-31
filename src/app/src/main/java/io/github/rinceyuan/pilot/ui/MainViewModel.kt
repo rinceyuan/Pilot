@@ -891,6 +891,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         tokenStore.getSessionsWithBackgroundWork().forEach { backgroundStatusCheckedAt[it] = 0L to true }
         ahpClient.seedPrewarmProbeClientIds(tokenStore.getPrewarmProbeClientIds())
         ahpClient.importReconnectState(tokenStore.getReconnectState())
+        ahpClient.seedReplayDrops(tokenStore.getReplayDrops())
+        ahpClient.onReplayDropsChanged = { drops -> tokenStore.setReplayDrops(drops) }
         ahpClient.onPrewarmProbeClientIdsChanged = { ids -> tokenStore.setPrewarmProbeClientIds(ids) }
         // A chat whose cloud history was empty may still get one exported later; ask again after a day.
         ahpClient.onHistoryUnavailable = { chatUri -> tokenStore.addHistoryUnavailableChat(chatUri, 24 * 60 * 60_000L) }

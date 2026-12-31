@@ -2525,6 +2525,17 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
     val chatUri = cached.chatUri?.takeIf { it.isNotBlank() } ?: return false
     val activeClientId = lastReconnectClientId?.takeIf { it.isNotBlank() } ?: return false
     if (webSocket == null || connectedEnvId != env.id || cached.lastServerSeq <= 0L) return false
+    // Host-wide seqs since the cached one: a rough size of the backlog this replay would carry.
+    val backlog = (lastSeenServerSeq.get() - cached.lastServerSeq).coerceAtLeast(0L)
+    replayDropBacklog(cached.sessionUri)?.let { dropped ->
+        if (backlog >= dropped / 2) {
+            onDiagEvent?.invoke(
+                "AhpPerf",
+                "skip incremental replay for ${cached.sessionUri}: backlog $backlog, the host dropped one of $dropped"
+            )
+            return false
+        }
+    }
 
     // Replay starts at the cached seq, so the base turns must be exactly the cached ones.
     _state.update { prev ->
@@ -2634,6 +2645,7 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
         // replaced while later attaches stay untrusted (history still loading): device, a firmware chat replayed from
         // the same seq on every open, lost the socket each time and took 13-23 s instead of ~5 s.
         if (failedBefore || t.message?.contains("宿主机主动断开") == true) dropCachedReplaySeq(cached)
+        if (t.message?.contains("宿主机主动断开") == true && backlog > 0L) recordReplayDrop(cached.sessionUri, backlog)
         // `reconnect` may have reached the host and wiped auth generation before timing out locally.
         // Close the poisoned socket so the caller re-establishes a clean authenticated connection.
         closeSocketInternal()

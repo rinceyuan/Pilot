@@ -632,6 +632,22 @@ class TokenStore internal constructor(
         prefs.edit { if (set.isEmpty()) remove(KEY_PREWARM_PROBE_CLIENT_IDS) else putStringSet(KEY_PREWARM_PROBE_CLIENT_IDS, set) }
     }
 
+    /** Session URI to (replay backlog the host dropped, when); see AhpSessionClient.replayDrops. */
+    fun getReplayDrops(): Map<String, Pair<Long, Long>> =
+        prefs.getStringSet(KEY_REPLAY_DROPS, emptySet()).orEmpty().mapNotNull { entry ->
+            val parts = entry.split('|')
+            val uri = parts.getOrNull(0).orEmpty()
+            val backlog = parts.getOrNull(1)?.toLongOrNull() ?: return@mapNotNull null
+            val at = parts.getOrNull(2)?.toLongOrNull() ?: return@mapNotNull null
+            if (uri.isNotBlank()) uri to (backlog to at) else null
+        }.toMap()
+
+    fun setReplayDrops(drops: Map<String, Pair<Long, Long>>) {
+        val set = drops.entries.sortedByDescending { it.value.second }.take(50)
+            .mapTo(LinkedHashSet()) { "${it.key}|${it.value.first}|${it.value.second}" }
+        prefs.edit { if (set.isEmpty()) remove(KEY_REPLAY_DROPS) else putStringSet(KEY_REPLAY_DROPS, set) }
+    }
+
     /** Per-host resume tickets and host profiles (AhpSessionClient.exportReconnectState), kept across restarts. */
     fun getReconnectState(): String? = prefs.getString(KEY_RECONNECT_STATE, null)
 
@@ -666,6 +682,7 @@ class TokenStore internal constructor(
             remove(KEY_SESSIONS_WITH_BG_WORK)
             remove(KEY_PREWARM_PROBE_CLIENT_IDS)
             remove(KEY_RECONNECT_STATE)
+            remove(KEY_REPLAY_DROPS)
             remove("disposed_sessions")
             remove(KEY_PINNED_OBSERVED_STATES)
             remove(KEY_PENDING_PINNED_ATTENTION)
@@ -734,6 +751,7 @@ class TokenStore internal constructor(
         internal const val KEY_SESSIONS_WITH_BG_WORK = "sessions_with_bg_work_v1"
         internal const val KEY_PREWARM_PROBE_CLIENT_IDS = "prewarm_probe_client_ids_v1"
         internal const val KEY_RECONNECT_STATE = "reconnect_state_v1"
+        internal const val KEY_REPLAY_DROPS = "replay_drops_v1"
         internal const val KEY_PARKED_CONNECTION_LIMIT = "parked_connection_limit_v1"
         internal const val KEY_STEER_BY_DEFAULT = "steer_by_default_v1"
         internal const val KEY_LAST_CREATE_SESSION_MODE = "last_create_session_mode_v1"

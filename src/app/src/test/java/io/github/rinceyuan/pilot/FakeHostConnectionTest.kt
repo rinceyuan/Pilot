@@ -31,6 +31,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -987,6 +988,41 @@ class FakeHostConnectionTest {
         val s = awaitState("back on A") { st -> st.phase == ConnectionPhase.CONNECTED && st.sessionUri == host.sessionUri }
         assertEquals("hi there", text(s, "t1-m"))
         assertEquals("fresh connection", 2, host.connectCount.get())
+    }
+
+    @Test
+    fun replayTheHostDropped_isNotTriedAgainForAsLargeABacklog() {
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        awaitState("on 1") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        fun busyOnSecond(tag: String) {
+            attach(sessionUri = second.sessionUri)
+            awaitState("on 2") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == second.sessionUri }
+            // Session 2 runs on while session 1 waits: the host's seq moves far past session 1's cached one.
+            repeat(8) { i -> host.emit(second.chatUri, turnStarted("$tag$i", "busy $i")) }
+            awaitState("busy $tag") { st -> st.turns.any { it.id == "${tag}7" } }
+        }
+        busyOnSecond("x")
+        var dropReplay = true
+        host.beforeAnswer = { method, _ ->
+            if (method == "reconnect" && dropReplay) {
+                host.relayClose()
+                true
+            } else false
+        }
+        attach()
+        awaitState("back on 1 after the drop") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        assertNotNull("drop remembered", client.replayDropBacklog(host.sessionUri))
+
+        dropReplay = false
+        // As after a restart or 20 minutes: only the remembered backlog may keep the replay off.
+        client.hotReplayFailedAtMs.clear()
+        busyOnSecond("y")
+        val reconnects = host.receivedMethods().count { it == "reconnect" }
+        attach()
+        val s = awaitState("back on 1") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        assertEquals("hi there", text(s, "t1-m"))
+        assertEquals("no replay of a backlog that large", reconnects, host.receivedMethods().count { it == "reconnect" })
     }
 
     @Test

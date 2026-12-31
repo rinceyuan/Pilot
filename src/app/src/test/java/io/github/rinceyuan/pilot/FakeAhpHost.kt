@@ -503,6 +503,11 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         relay(current ?: return, buildJsonObject { put("kind", "batch"); put("items", items) })
     }
 
+    /** The relay closes the client's connection (as when a replay exceeds its frame limit). */
+    fun relayClose(reason: String = "连接已由宿主机关闭") {
+        relay(current ?: return, buildJsonObject { put("kind", "closed"); put("reason", reason) })
+    }
+
     private fun notify(method: String, params: JsonObject) {
         sendRpc(current ?: return, buildJsonObject {
             put("jsonrpc", "2.0")

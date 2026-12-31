@@ -342,6 +342,33 @@ class AhpSessionClient(
     /** Sessions whose incremental `reconnect` replay recently failed, with the time of the failure. */
     internal val hotReplayFailedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
+    /**
+     * Sessions whose incremental replay made the host close the relay, with the backlog (host-wide seqs since the
+     * cached one) it had and when. A replay at least half that size goes straight to the subscribe path: device, one
+     * chat lost the socket on every open after a long absence (~5 s, then a full handshake), while a prewarm replaying
+     * a much smaller backlog of the same chat went through. Kept across restarts, for [REPLAY_DROP_MEMORY_MS].
+     */
+    internal val replayDrops = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>()
+
+    @Volatile var onReplayDropsChanged: ((Map<String, Pair<Long, Long>>) -> Unit)? = null
+
+    fun seedReplayDrops(drops: Map<String, Pair<Long, Long>>) {
+        val now = System.currentTimeMillis()
+        drops.forEach { (uri, v) -> if (now - v.second < REPLAY_DROP_MEMORY_MS) replayDrops[uri] = v }
+    }
+
+    internal fun replayDropBacklog(sessionUri: String): Long? {
+        val (backlog, at) = replayDrops[sessionUri] ?: return null
+        return backlog.takeIf { System.currentTimeMillis() - at < REPLAY_DROP_MEMORY_MS }
+    }
+
+    internal fun recordReplayDrop(sessionUri: String, backlog: Long) {
+        // The smallest backlog seen dropped is the one to stay under.
+        val prev = replayDropBacklog(sessionUri)
+        replayDrops[sessionUri] = (if (prev != null) minOf(prev, backlog) else backlog) to System.currentTimeMillis()
+        onReplayDropsChanged?.invoke(replayDrops.toMap())
+    }
+
     internal fun hotReplayRecentlyFailed(sessionUri: String): Boolean =
         hotReplayFailedAtMs[sessionUri]?.let { System.currentTimeMillis() - it < HOT_REPLAY_FAILURE_BACKOFF_MS } == true
 
@@ -3703,6 +3730,7 @@ internal const val SCREEN_OFF_PARKED_KEEP = 3
         internal const val HOST_ACTIVE_SESSIONS_FRESH_MS = 2 * 60_000L
         internal const val LIST_SESSIONS_SHARE_MS = 10_000L
         internal const val PROBE_RESUME_UNSUPPORTED_MS = 24 * 60 * 60_000L
+        internal const val REPLAY_DROP_MEMORY_MS = 7 * 24 * 60 * 60_000L
         /** A socket left on a network that is still up acks within a round trip; a stalled one costs this wait. */
         internal const val NETWORK_SWITCH_PROBE_TIMEOUT_MS = 3_000L
         /** A host's client id older than this is not offered to `reconnect` (its host state may be gone). */
