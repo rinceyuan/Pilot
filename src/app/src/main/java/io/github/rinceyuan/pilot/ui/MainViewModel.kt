@@ -654,43 +654,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (now - (alertDetailStartedAt[key] ?: 0L) < ALERT_DETAIL_DEDUP_MS) return
         alertDetailStartedAt[key] = now
         viewModelScope.launch {
-            val live = liveState.value
-            val session0 = _uiState.value.sessions.firstOrNull { it.id == alert.sessionId } ?: return@launch
-            val isLive = isWearSessionCurrent(session0) && live.turns.isNotEmpty() && !ahpSuspendedForScreenOff
-            // The host still appends the turn's last events for a few seconds after the session turns idle (device: 20
-            // more actions 5 s later); a catch-up right away could miss the conclusion.
-            if (!isLive) delay(ALERT_DETAIL_SETTLE_MS)
-            val st = _uiState.value
-            val session = st.sessions.firstOrNull { it.id == alert.sessionId } ?: return@launch
-            val turns = if (isLive) {
-                liveState.value.turns
-            } else {
-                if (st.isNetworkOffline || (st.pinnedPrewarmWifiOnly && !isUnmeteredNetwork())) return@launch
-                val token = tokenStore.token?.takeIf { it.isNotBlank() } ?: return@launch
-                val env = session.environmentId
-                    ?.let { id -> st.environments.firstOrNull { it.id == id && it.status == "online" } } ?: return@launch
-                val uri = session.ahpResourceUri?.takeIf { it.isNotBlank() } ?: return@launch
-                alertDetailMutex.withLock {
-                    // The prewarm triggered by the same event may have caught it up already (device: a prewarm, then
-                    // this 3 s later fetching just 2 more actions): use that snapshot.
-                    ahpClient.getCachedSessionSnapshot(uri)?.takeIf { it.cachedAtMs >= now - 2_000L }
-                        ?: runCatching { ahpClient.prewarmPinnedSessionSnapshot(token, env, uri) }.getOrNull()
-                            .also { if (it != null) pinnedPrewarmer.noteCaughtUp(session.id) }
-                }?.turns ?: return@launch
+            var filled = false
+            try {
+                filled = fillCrossHostAlertDetailNow(alert, now)
+            } finally {
+                if (!filled) releasePendingBandAlert(alert.sessionId)
             }
-            val detail = attentionDetail(turns, alert.attention) ?: return@launch
-            diagnosticsLog.record("Attention", "alert text filled ${alert.sessionId.take(8)} ${alert.attention}")
-            CopilotIslandService.notifyCrossHostSessionAttention(
-                context = getApplication(),
-                sessionId = alert.sessionId,
-                hostName = alert.hostName,
-                sessionTitle = alert.sessionTitle,
-                attention = alert.attention,
-                detail = detail,
-                update = true
-            )
-            refreshSessionLastLine(alert.sessionId)
         }
+    }
+
+    /** True once the alert got its text. */
+    private suspend fun fillCrossHostAlertDetailNow(alert: PendingCrossHostAlert, now: Long): Boolean {
+        val live = liveState.value
+        val session0 = _uiState.value.sessions.firstOrNull { it.id == alert.sessionId } ?: return false
+        val isLive = isWearSessionCurrent(session0) && live.turns.isNotEmpty() && !ahpSuspendedForScreenOff
+        // The host still appends the turn's last events for a few seconds after the session turns idle (device: 20
+        // more actions 5 s later); a catch-up right away could miss the conclusion.
+        if (!isLive) {
+            // No catch-up will run: the band need not wait for the settle delay either.
+            _uiState.value.let { st -> if (st.isNetworkOffline || (st.pinnedPrewarmWifiOnly && !isUnmeteredNetwork())) return false }
+            delay(ALERT_DETAIL_SETTLE_MS)
+        }
+        val st = _uiState.value
+        val session = st.sessions.firstOrNull { it.id == alert.sessionId } ?: return false
+        val turns = if (isLive) {
+            liveState.value.turns
+        } else {
+            if (st.isNetworkOffline || (st.pinnedPrewarmWifiOnly && !isUnmeteredNetwork())) return false
+            val token = tokenStore.token?.takeIf { it.isNotBlank() } ?: return false
+            val env = session.environmentId
+                ?.let { id -> st.environments.firstOrNull { it.id == id && it.status == "online" } } ?: return false
+            val uri = session.ahpResourceUri?.takeIf { it.isNotBlank() } ?: return false
+            alertDetailMutex.withLock {
+                // The prewarm triggered by the same event may have caught it up already (device: a prewarm, then
+                // this 3 s later fetching just 2 more actions): use that snapshot.
+                ahpClient.getCachedSessionSnapshot(uri)?.takeIf { it.cachedAtMs >= now - 2_000L }
+                    ?: runCatching { ahpClient.prewarmPinnedSessionSnapshot(token, env, uri) }.getOrNull()
+                        .also { if (it != null) pinnedPrewarmer.noteCaughtUp(session.id) }
+            }?.turns ?: return false
+        }
+        val detail = attentionDetail(turns, alert.attention) ?: return false
+        diagnosticsLog.record("Attention", "alert text filled ${alert.sessionId.take(8)} ${alert.attention}")
+        CopilotIslandService.notifyCrossHostSessionAttention(
+            context = getApplication(),
+            sessionId = alert.sessionId,
+            hostName = alert.hostName,
+            sessionTitle = alert.sessionTitle,
+            attention = alert.attention,
+            detail = detail,
+            update = true
+        )
+        // The phone alert was gone (opened, dismissed), so the update passed nothing on: the band still gets the text.
+        releasePendingBandAlert(alert.sessionId, detail)
+        refreshSessionLastLine(alert.sessionId)
+        return true
     }
 
     /** What a session waiting for the user asks (question, or the command to approve), else what it concluded. */
@@ -5050,6 +5067,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * went out 5-6 s before its text was filled), so it waits for the text, or sends the generic one after a while.
      */
     private val pendingBandAlerts = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    private val pendingBandAlertTexts = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+
+    /**
+     * No text is coming for [sessionId]'s alert (no catch-up: mobile data with prewarm on Wi-Fi only, host offline,
+     * nothing concluded): its band notification goes out now instead of after the full wait (device: all 9 of an
+     * hour waited 12 s for nothing on mobile data).
+     */
+    private fun releasePendingBandAlert(sessionId: String, text: String? = null) {
+        val job = pendingBandAlerts.remove(sessionId) ?: return
+        job.cancel()
+        val (title, generic) = pendingBandAlertTexts.remove(sessionId) ?: return
+        if (text == null) diagnosticsLog.record("Wear", "notify text not coming: generic")
+        sendBandAlert(title, text ?: generic, sessionId)
+    }
 
     private fun applyBandAlertSink() {
         CopilotIslandService.bandAlertSink = if (tokenStore.wearBridgeEnabled && tokenStore.wearNotifyEnabled) {
@@ -5065,6 +5096,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     else -> {
                         pendingBandAlerts.remove(sessionId)?.cancel()
+                        pendingBandAlertTexts[sessionId] = title to body
                         val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
                             delay(BAND_ALERT_TEXT_WAIT_MS)
                             val self = coroutineContext[Job]
