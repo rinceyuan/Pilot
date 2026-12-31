@@ -668,9 +668,14 @@ class AhpSessionClient(
         onResumeIdleLimitsChanged?.invoke(resumeIdleLimits.toMap())
     }
 
-    /** Idle time of [envId]'s remembered client while no socket to it is open (current or parked); else null. */
-    internal fun closedHostClientIdleMs(envId: String): Long? {
-        if ((webSocket != null && connectedEnvId == envId) || parkedPool.containsKey(envId)) return null
+    /**
+     * How long [envId] has not heard from this client: since its socket closed, or for a parked one since the host
+     * last answered it (its pings do not run while the CPU sleeps, so a parked socket may be silent for long); null
+     * while it is the current socket or nothing is remembered.
+     */
+    internal fun hostClientSilentMs(envId: String): Long? {
+        if (webSocket != null && connectedEnvId == envId) return null
+        parkedPool[envId]?.let { p -> return (System.currentTimeMillis() - maxOf(p.parkedAtMs, hostAliveAtMs[envId] ?: 0L)).coerceAtLeast(0L) }
         val ticketAtMs = reconnectTickets[envId]?.atMs ?: 0L
         reconnectClientIdFor(envId) ?: return null
         return hostIdleMs(envId, ticketAtMs)
@@ -682,8 +687,11 @@ class AhpSessionClient(
      * remembered client id, which renews it, and closes that socket again in the same step; woken meanwhile, the
      * socket stays as after a prewarm.
      */
-    suspend fun refreshHostClient(token: String, env: EnvironmentInfo, stillAsleep: () -> Boolean): Boolean =
-        runCatchingActive { tryFastPrewarm(token, env, closeAfterIf = stillAsleep) }.getOrDefault(false)
+    suspend fun refreshHostClient(token: String, env: EnvironmentInfo, stillAsleep: () -> Boolean): Boolean {
+        // A parked socket the host has not answered for that long is no keep-alive: resume on a fresh one.
+        parkedPool[env.id]?.let { closeParked(it, "silent, keep-alive") }
+        return runCatchingActive { tryFastPrewarm(token, env, closeAfterIf = stillAsleep) }.getOrDefault(false)
+    }
 
     /** How long [envId]'s connection has been gone; 0 while its socket is open. */
     internal fun hostIdleMs(envId: String, ticketAtMs: Long): Long {

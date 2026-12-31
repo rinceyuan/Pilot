@@ -1271,7 +1271,7 @@ class FakeHostConnectionTest {
         client.reconnectTickets[host.env.id]?.let { t ->
             client.reconnectTickets[host.env.id] = AhpSessionClient.ReconnectTicket(t.clientId, t.atMs - 15 * 60_000L)
         }
-        assertTrue((client.closedHostClientIdleMs(host.env.id) ?: 0L) >= 15 * 60_000L)
+        assertTrue((client.hostClientSilentMs(host.env.id) ?: 0L) >= 15 * 60_000L)
         // Its host session list is not fresh any more after the sleep.
         client.hostActiveSessionsReadAtMs.clear()
         val initializes = host.receivedMethods().count { it == "initialize" }
@@ -1285,7 +1285,7 @@ class FakeHostConnectionTest {
         Thread.sleep(300)
         assertEquals("no listSessions on a socket closed at once", 0, host.receivedMethods().count { it == "listSessions" } - shownListSessions)
         assertFalse("socket closed again", client.isConnectedToHost(host.env.id))
-        assertTrue("idle again from now", (client.closedHostClientIdleMs(host.env.id) ?: Long.MAX_VALUE) < 60_000L)
+        assertTrue("idle again from now", (client.hostClientSilentMs(host.env.id) ?: Long.MAX_VALUE) < 60_000L)
         assertEquals("a resume, not a new client", initializes, host.receivedMethods().count { it == "initialize" })
     }
 

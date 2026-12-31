@@ -6315,8 +6315,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .take(HOST_KEEPALIVE_MAX_HOSTS)
                 for (env in hosts) {
                     if (!ahpSuspendedForScreenOff) break
-                    val idleMs = ahpClient.closedHostClientIdleMs(env.id) ?: continue
-                    if (idleMs < HOST_KEEPALIVE_AFTER_IDLE_MS) continue
+                    val idleMs = ahpClient.hostClientSilentMs(env.id) ?: continue
+                    // A host that learned to forget sooner (as soon as 8 min) is renewed sooner too.
+                    val renewAfterMs = minOf(HOST_KEEPALIVE_AFTER_IDLE_MS, ahpClient.resumeIdleLimitMs(env.id) * 3 / 5)
+                    if (idleMs < renewAfterMs) continue
                     // A failure (no cached seq, network) retried every minute logged and dialed every minute.
                     val startedAt = System.currentTimeMillis()
                     if (startedAt - (hostKeepAliveFailedAtMs[env.id] ?: 0L) < HOST_KEEPALIVE_RETRY_MS) continue
