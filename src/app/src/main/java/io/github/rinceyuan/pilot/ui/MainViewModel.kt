@@ -663,11 +663,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val now = System.currentTimeMillis()
         if (now - (alertDetailStartedAt[key] ?: 0L) < ALERT_DETAIL_DEDUP_MS) return
         alertDetailStartedAt[key] = now
+        alertFillsInFlight += alert.sessionId
         viewModelScope.launch {
             var filled = false
             try {
                 filled = fillCrossHostAlertDetailNow(alert, now)
             } finally {
+                alertFillsInFlight -= alert.sessionId
                 if (!filled) releasePendingBandAlert(alert.sessionId)
             }
         }
@@ -3516,14 +3518,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             recentlyOpenedSessions.note(it.id, System.currentTimeMillis())
             tokenStore.setRecentlyOpenedSessions(recentlyOpenedSessions.entries())
         }
-        // Leaving before it connected: the held reply was put back silently and looked sent (device: a reply held at
-        // 11:08:25, the chat left 0.6 s later, never sent). Say so.
-        returnDeferredSendToDraft("还没连上就离开了会话")
+        // Sending and going straight back to the list is a normal habit (device: twice, 0.6 s after a reply held while
+        // connecting); the held reply was put back in the input and never went out. The connection now goes on and
+        // sends it; a picture held with it is lost on leaving, so that one still goes back to the input.
+        val held = _uiState.value.deferredSend
+        val keepSending = held != null && attachJob?.isActive == true && _uiState.value.pendingImages.isEmpty() &&
+            held.sessionKey == _uiState.value.activeSessionSummary?.id &&
+            (held.sessionUri == null || held.sessionUri == liveState.value.sessionUri)
+        if (keepSending && held != null) sendHeldReplyAfterLeaving(held) else returnDeferredSendToDraft("还没连上就离开了会话")
         pendingDeepLinkSessionId = null
         pendingNewSessionModel = null
         readOnlyAwaitingHostId = null
         ahpSuspendedForScreenOff = false
-        attachJob?.cancel()
+        if (!keepSending) attachJob?.cancel()
         autoReconnectJob?.cancel()
         probeJob?.cancel()
         prewarmJob?.cancel()
@@ -3605,11 +3612,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun flushDeferredSend(deferred: DeferredSend) {
-        if (_uiState.value.deferredSend != deferred) return
+    private fun flushDeferredSend(deferred: DeferredSend): Boolean {
+        if (_uiState.value.deferredSend != deferred) return false
         _uiState.update { it.copy(deferredSend = null) }
         diagnosticsLog.record("ChatPerf", "deferred send released session=${deferred.sessionUri}")
-        if (!sendReply(deferred.text, deferred.steer)) restoreDeferredToDraft(deferred)
+        val sent = sendReply(deferred.text, deferred.steer)
+        if (!sent) restoreDeferredToDraft(deferred)
+        return sent
+    }
+
+    /**
+     * The chat was left with [held] waiting for its connection: the attach goes on, and once connected the reply is
+     * sent from the session list. A failed or slow connection puts it back in that chat's input. Reopening the chat
+     * leaves it to the chat's own release; opening another chat returns it to the draft (openSession).
+     */
+    private fun sendHeldReplyAfterLeaving(held: DeferredSend) {
+        diagnosticsLog.record("ChatPerf", "deferred send kept after leaving session=${held.sessionUri}")
+        _uiState.update { it.copy(toastMessage = "连上后会自动发出这条消息") }
+        viewModelScope.launch {
+            val uri = held.sessionUri ?: liveState.value.sessionUri
+            val settled = withTimeoutOrNull(HELD_REPLY_AFTER_LEAVING_MS) {
+                liveState.first { s ->
+                    s.sessionUri == uri && (s.phase == ConnectionPhase.CONNECTED || s.phase == ConnectionPhase.ERROR ||
+                        s.phase == ConnectionPhase.READ_ONLY_HISTORY)
+                }
+            }
+            if (_uiState.value.deferredSend != held || _uiState.value.screen == AppScreen.CHAT) return@launch
+            if (settled?.phase == ConnectionPhase.CONNECTED) {
+                if (flushDeferredSend(held)) {
+                    _uiState.update { if (it.toastMessage == null) it.copy(toastMessage = "离开前的消息已发出") else it }
+                    // As after leaving a connected chat (backToSessions); that grace ran out while this one connected.
+                    delay(REOPEN_GRACE_MS)
+                    if (_uiState.value.screen == AppScreen.SESSIONS && attachJob?.isActive != true &&
+                        liveState.value.sessionUri == uri && !ahpClient.holdsQueuedSend()
+                    ) ahpClient.unsubscribeCurrent()
+                }
+            } else {
+                returnDeferredSendToDraft("没能连上会话")
+            }
+        }
     }
 
     /** Takes back a reply held for the connection; its text returns to the input. */
@@ -5086,6 +5127,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val pendingBandAlerts = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val pendingBandAlertTexts = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
 
+    /** Sessions whose alert text is being fetched (catch-ups run one at a time, so a later one waits its turn). */
+    private val alertFillsInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     /**
      * No text is coming for [sessionId]'s alert (no catch-up: mobile data with prewarm on Wi-Fi only, host offline,
      * nothing concluded): its band notification goes out now instead of after the full wait (device: all 9 of an
@@ -5115,7 +5159,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         pendingBandAlerts.remove(sessionId)?.cancel()
                         pendingBandAlertTexts[sessionId] = title to body
                         val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                            val waitStartedAt = System.currentTimeMillis()
                             delay(BAND_ALERT_TEXT_WAIT_MS)
+                            // Four alerts at once: each catch-up took 4-6 s in turn, and the last text came 0.2 s after
+                            // its band notification had gone out generic (device). A fill still on its way is waited for.
+                            while (sessionId in alertFillsInFlight &&
+                                System.currentTimeMillis() - waitStartedAt < BAND_ALERT_TEXT_MAX_WAIT_MS
+                            ) delay(500)
                             val self = coroutineContext[Job]
                             if (self != null && pendingBandAlerts.remove(sessionId, self)) {
                                 diagnosticsLog.record("Wear", "notify text not filled in ${BAND_ALERT_TEXT_WAIT_MS / 1000} s: generic")
@@ -6497,6 +6547,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val HOST_KEEPALIVE_MAX_HOSTS = 3
         private const val HOST_KEEPALIVE_MAX_SLEEP_MS = 4 * 60 * 60_000L
         private const val HOST_KEEPALIVE_RETRY_MS = 5 * 60_000L
+        /** A reply held for a chat left while connecting is sent if it connects within this; else it goes back. */
+        private const val HELD_REPLY_AFTER_LEAVING_MS = 90_000L
+        /** A band alert whose text is still being fetched (queued behind other alerts') waits for it this long. */
+        private const val BAND_ALERT_TEXT_MAX_WAIT_MS = 30_000L
         private const val PENDING_HANDED_OFF_TOAST = "这条消息已交给 Copilot，撤不回了；它会在这一轮结束后作为新一轮执行"
         /** A connecting attach whose progress has not changed this long is treated as hung (host `initialize` can take ~45 s). */
         private const val ATTACH_STALL_MS = 75_000L
