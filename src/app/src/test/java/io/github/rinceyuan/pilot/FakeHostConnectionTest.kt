@@ -1069,6 +1069,31 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun lightweightChatWhoseCloudHistoryAddedNothing_waitsForATapNextTime() {
+        host.historyEvents = { historyOk() }
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        val first = awaitState("on 1") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }
+        attach(sessionUri = second.sessionUri)
+        awaitState("on 2") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == second.sessionUri }
+        // Its last download held only the turn the cache shows (the cloud export lags the host).
+        client.noteCloudHistoryDownloaded(host.chatUri, host.sessionUri, first.turns)
+        assertTrue("remembered", client.cloudHistoryStale(host.chatUri))
+        client.seedOversizedChatUris(listOf(host.chatUri), definitive = listOf(host.chatUri))
+        client.hotReplayFailedAtMs[host.sessionUri] = System.currentTimeMillis()
+        attach()
+        val s = awaitState("back on 1") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        assertEquals("hi there", text(s, "t1-m"))
+        assertEquals("the gap follows the last cached turn", "t1", s.unsyncedAfterTurnId)
+        Thread.sleep(500)
+        assertEquals("not downloaded on Wi-Fi", 0, host.historyRequests.get())
+
+        // A download that brings a turn the screen lacks makes the chat download as usual again.
+        client.noteCloudHistoryDownloaded(host.chatUri, host.sessionUri, s.turns + first.turns.first().copy(id = "t0"))
+        assertFalse(client.cloudHistoryStale(host.chatUri))
+    }
+
+    @Test
     fun bigReplayOnMobileData_opensLightWithAGapInsteadOfReplaying() {
         host.historyEvents = { historyOk() }
         val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }

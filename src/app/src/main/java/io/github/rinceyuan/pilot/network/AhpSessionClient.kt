@@ -433,6 +433,45 @@ class AhpSessionClient(
     internal fun bigReplayDeferred(sessionUri: String): Boolean = historyDownloadsDeferred() &&
         bigReplays[sessionUri]?.let { System.currentTimeMillis() - it.second < REPLAY_DROP_MEMORY_MS } == true
 
+    /**
+     * Chats whose last cloud history download brought no turn that was not on screen already, with how many turns it
+     * had and when (device: a chat's cloud export stuck at 1 turn while the host had 8; 64 MB, then 107 MB, 17 s, for
+     * nothing). Their lightweight open waits for a tap, as on mobile data; a download that adds turns clears it.
+     */
+    internal val staleCloudHistories = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>()
+
+    @Volatile var onStaleCloudHistoriesChanged: ((Map<String, Pair<Long, Long>>) -> Unit)? = null
+
+    fun seedStaleCloudHistories(values: Map<String, Pair<Long, Long>>) {
+        val now = System.currentTimeMillis()
+        values.forEach { (uri, v) -> if (now - v.second < REPLAY_DROP_MEMORY_MS) staleCloudHistories[uri] = v }
+    }
+
+    /**
+     * A cloud history download of [chatUri] finished with [history]. What was shown of the chat: [shown] (taken
+     * before the merge), its turns on screen and its cached snapshot.
+     */
+    internal fun noteCloudHistoryDownloaded(
+        chatUri: String,
+        sessionUri: String,
+        history: List<io.github.rinceyuan.pilot.data.ChatTurn>,
+        shown: Set<String> = emptySet()
+    ) {
+        if (history.isEmpty()) return
+        val onScreen = HashSet(shown)
+        _state.value.takeIf { it.chatUri == chatUri }?.turns?.mapTo(onScreen) { it.id }
+        getCachedSessionSnapshot(sessionUri)?.takeIf { it.chatUri == chatUri }?.turns?.mapTo(onScreen) { it.id }
+        val changed = if (onScreen.isNotEmpty() && history.all { it.id in onScreen }) {
+            staleCloudHistories[chatUri] = history.size.toLong() to System.currentTimeMillis()
+            onDiagEvent?.invoke("ChatPerf", "cloud history of $chatUri added nothing (${history.size} turns, all on screen): next opens wait for a tap")
+            true
+        } else staleCloudHistories.remove(chatUri) != null
+        if (changed) onStaleCloudHistoriesChanged?.invoke(staleCloudHistories.toMap())
+    }
+
+    internal fun cloudHistoryStale(chatUri: String): Boolean =
+        staleCloudHistories[chatUri]?.let { System.currentTimeMillis() - it.second < REPLAY_DROP_MEMORY_MS } == true
+
     internal fun hotReplayRecentlyFailed(sessionUri: String): Boolean =
         hotReplayFailedAtMs[sessionUri]?.let { System.currentTimeMillis() - it < HOT_REPLAY_FAILURE_BACKOFF_MS } == true
 
@@ -970,6 +1009,7 @@ class AhpSessionClient(
         replayDropCounts.clear()
         resumeIdleLimits.clear()
         bigReplays.clear()
+        staleCloudHistories.clear()
         onProbeResumeUnsupportedChanged?.invoke(emptyMap())
         prewarmReplayDroppedAtMs.clear()
     }

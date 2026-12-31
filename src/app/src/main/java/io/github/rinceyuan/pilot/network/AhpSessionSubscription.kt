@@ -730,10 +730,12 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
     if (savedHistory != null) onDiagEvent?.invoke("ChatPerf", "bypass history from disk chat=$chatUri turns=${savedHistory.size}")
     // On mobile data the cached turns stay on screen with a marked gap up to the live ones, loaded on a tap: the
     // whole cloud history was downloaded just to fill it (device: 66-108 MB decoded, ~10 MB on the wire, per open).
+    // So does a chat whose last download added nothing to what the cache shows (its cloud export lags the host).
+    val historyStale = cloudHistoryStale(chatUri)
     val deferLatest = !cachedComplete && savedHistory == null && !acceptEmptyHistory &&
-        chatUri !in historyUnavailableChatUris && historyDownloadsDeferred() &&
+        chatUri !in historyUnavailableChatUris && (historyDownloadsDeferred() || historyStale) &&
         _state.value.let { s -> s.chatUri == chatUri && s.turns.isNotEmpty() }
-    if (deferLatest) onDiagEvent?.invoke("ChatPerf", "bypass history deferred chat=$chatUri: metered, cached turns shown")
+    if (deferLatest) onDiagEvent?.invoke("ChatPerf", "bypass history deferred chat=$chatUri: ${if (historyDownloadsDeferred()) "metered" else "last download added nothing"}, cached turns shown")
     val download = if (!cachedComplete && !deferLatest && savedHistory == null && taskId.isNotBlank() && chatUri !in historyUnavailableChatUris) {
         obtainCloudHistoryDownload(token, taskId, sessionUri, chatUri, retryAllowed = isConfirmedOversized || acceptEmptyHistory)
     } else null
@@ -877,6 +879,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         if (initialHistory.isNotEmpty()) {
             markHistorySettled(chatUri)
         }
+        if (download != null && quickHistory != null) noteCloudHistoryDownloaded(chatUri, sessionUri, initialHistory, preReconnectTurnIds)
         lastSubscription = expectedSub
         _state.update { s ->
             // A failed fetch keeps the cached turns. A genuinely empty history keeps the old behaviour: the stale
@@ -986,6 +989,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                 try {
                     val historicalTurns = historyDeferred.awaitHistory()
                     if (historyBackfillGen.get() != gen || _state.value.sessionUri != sessionUri) return@launch
+                    if (download != null) noteCloudHistoryDownloaded(chatUri, sessionUri, historicalTurns, preReconnectTurnIds)
                     if (!isConfirmedOversized && !acceptEmptyHistory && chatUri !in cloudGapTooLargeChatUris && cloudHistoryMissesHostTurns(historicalTurns, hostChatModifiedAt)) {
                         markCloudHistoryIncomplete(chatUri)
                         clearSnapshotBypassMarks(chatUri)
@@ -1562,6 +1566,7 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
             if (historicalTurns.isNotEmpty()) {
                 markHistorySettled(chatUri)
             }
+            if (fetched) noteCloudHistoryDownloaded(chatUri, sessionUri, historicalTurns)
             val before = _state.value.turns
             _state.update { s ->
                 if (historyBackfillGen.get() != gen || s.sessionUri != sessionUri || s.chatUri != chatUri) {

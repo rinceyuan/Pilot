@@ -2486,7 +2486,7 @@ private fun UnsyncedTurnsNotice(loading: Boolean, receivedBytes: Long, failed: B
                         "正在下载离开期间的对话 %.1f MB...".format(receivedBytes / (1024.0 * 1024.0))
                     loading -> "正在下载离开期间的对话..."
                     failed -> "离开期间的对话下载失败，点此重试"
-                    else -> "离开期间的对话未同步（移动网络下未自动下载，约 10 MB；可在设置中改为自动），点此下载"
+                    else -> "离开期间的对话未同步（云端记录较大，未自动下载；移动网络下可在设置中改为自动），点此下载"
                 },
                 style = MaterialTheme.typography.labelMedium,
                 color = if (loading) GhColors.Primary else GhColors.Yellow,
