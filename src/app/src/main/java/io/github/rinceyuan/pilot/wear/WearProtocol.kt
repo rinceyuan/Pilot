@@ -218,7 +218,8 @@ object WearProtocol {
 
     /** The full last reply as plain text, split into pages of [PAGE_CHARS]. */
     fun replyPages(reply: String): List<String> {
-        val plain = clip(reply, Int.MAX_VALUE)
+        // Line breaks kept: the band wraps them, and a page of list items read as one run-on line.
+        val plain = clip(reply, Int.MAX_VALUE, keepLines = true)
         return if (plain.isEmpty()) emptyList() else plain.chunked(PAGE_CHARS)
     }
 
@@ -251,10 +252,7 @@ object WearProtocol {
      * carries its conclusion, so [keepEnd] keeps the tail instead of the start. [keepLines] keeps line breaks.
      */
     fun clip(text: String, max: Int, keepEnd: Boolean = false, keepLines: Boolean = false): String {
-        val marked = text
-            .replace(Regex("```[\\s\\S]*?```"), " [代码] ")
-            .replace(Regex("[*_`#>|]+"), "")
-            .replace(Regex("\\[([^\\]]*)]\\([^)]*\\)"), "$1")
+        val marked = plainMarkdown(text)
         val plain = if (keepLines) {
             marked.replace(Regex("[ \\t\\x0B\\f\\r]+"), " ").replace(Regex(" *\\n\\s*"), "\n").trim()
         } else {
@@ -263,6 +261,66 @@ object WearProtocol {
         if (plain.length <= max) return plain
         return if (keepEnd) "…" + plain.takeLast(max - 1).trimStart() else plain.take(max - 1).trimEnd() + "…"
     }
+
+    /**
+     * Markdown as plain text for the band. Only markup goes: a table row becomes its cells joined by " · " (its
+     * separator row and rules go), heading / quote / bullet markers only at a line's start, emphasis only around words.
+     * Underscores in names (task_complete), "->", "#123" and "a*b" stay; stripping every `_ # > | *` mangled them.
+     */
+    internal fun plainMarkdown(text: String): String = text
+        .replace(CODE_BLOCK, " [代码] ")
+        .lines()
+        .mapNotNull { line ->
+            when {
+                TABLE_SEPARATOR.matches(line) || RULE.matches(line) -> null
+                line.trim().startsWith("|") && line.count { it == '|' } >= 2 ->
+                    line.trim().trim('|').split('|').map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" · ")
+                else -> line.replace(LINE_MARKUP, "").replace(BULLET, "· ")
+            }
+        }
+        .joinToString("\n")
+        .replace(IMAGE, "$1")
+        .replace(LINK, "$1")
+        .replace(STRONG, "$2")
+        .replace(EMPHASIS_STAR, "$1")
+        .replace(EMPHASIS_UNDERSCORE, "$1")
+        .replace("`", "")
+        .replace(HTML_TAG, " ")
+        .let(::bandSafeSymbols)
+
+    /** Symbols the band's font may lack, as ones it has; emoji (no glyph there) go. */
+    private fun bandSafeSymbols(text: String): String {
+        val out = StringBuilder(text.length)
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            i += Character.charCount(cp)
+            when (cp) {
+                0x2713, 0x2714, 0x2705, 0x2611 -> out.append('√')
+                0x2717, 0x2718, 0x274C, 0x2716, 0x274E -> out.append('×')
+                0x2022, 0x25CF, 0x25AA -> out.append('·')
+                0x2013 -> out.append('-')
+                0x26A0, 0x2757 -> out.append('!')
+                0x2753 -> out.append('?')
+                0x27A1, 0x279C, 0x2794 -> out.append('→')
+                0xFE0F, 0x200D -> Unit
+                else -> if (cp in 0x1F000..0x1FAFF || cp in 0x2600..0x26FF || cp in 0x2700..0x27BF) Unit else out.appendCodePoint(cp)
+            }
+        }
+        return out.toString()
+    }
+
+    private val CODE_BLOCK = Regex("```[\\s\\S]*?```")
+    private val TABLE_SEPARATOR = Regex("^\\s*\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)+\\|?\\s*$|^\\s*\\|\\s*:?-+:?\\s*\\|\\s*$")
+    private val RULE = Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$")
+    private val LINE_MARKUP = Regex("^\\s{0,3}(#{1,6}\\s+|>\\s?)+")
+    private val BULLET = Regex("^\\s*[-*+]\\s+")
+    private val IMAGE = Regex("!\\[([^\\]]*)]\\([^)]*\\)")
+    private val LINK = Regex("\\[([^\\]]*)]\\([^)]*\\)")
+    private val STRONG = Regex("(\\*\\*|__)(?=\\S)(.+?)(?<=\\S)\\1")
+    private val EMPHASIS_STAR = Regex("(?<![\\w*])\\*(?=\\S)([^*\\n]+?)(?<=\\S)\\*(?![\\w*])")
+    private val EMPHASIS_UNDERSCORE = Regex("(?<![\\w_])_(?=\\S)([^_\\n]+?)(?<=\\S)_(?![\\w_])")
+    private val HTML_TAG = Regex("</?(br|p|div|span|b|i|em|strong|code|sub|sup)\\s*/?>", RegexOption.IGNORE_CASE)
 
     /**
      * The last thing the assistant said in [turns]: its latest reply text or task-complete summary (autopilot turns
@@ -352,7 +410,7 @@ object WearProtocol {
     private val LIST_MARKER = Regex("^\\s*[-*+]\\s+")
 
     /** The host's "✓ Task completed:" label in front of a task_complete summary. */
-    private val TASK_COMPLETED_PREFIX = Regex("^\\s*✓?\\s*Task completed:\\s*", RegexOption.IGNORE_CASE)
+    private val TASK_COMPLETED_PREFIX = Regex("^\\s*[✓√]?\\s*Task completed:\\s*", RegexOption.IGNORE_CASE)
 
     private val DETAIL_KEYS = listOf("command", "cmd", "path", "file_path", "filePath", "url", "query", "pattern", "description")
 

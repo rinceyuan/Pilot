@@ -160,4 +160,15 @@ class WearProtocolTest {
         assertEquals("原因：缓存太小。 已推送 abc123，请更新手环。", WearProtocol.conclusion(reply))
         assertEquals("已完成。", WearProtocol.conclusion("✓ Task completed: 已完成。"))
     }
+
+    @Test
+    fun plainMarkdown_dropsOnlyMarkup() {
+        val md = "## 结果\n| 项 | 状态 |\n|---|:---:|\n| task_complete | ✅ 通过 |\n> 注意 a->b，见 #123 与 **2*3**\n- 第一条 🎉\n---\n[文档](https://x.y)"
+        assertEquals(
+            "结果\n项 · 状态\ntask_complete · √ 通过\n注意 a->b，见 #123 与 2*3\n· 第一条 \n文档",
+            WearProtocol.plainMarkdown(md),
+        )
+        assertEquals("a\nb c", WearProtocol.clip("a  \n\n b   c", 99, keepLines = true))
+        assertEquals(listOf("项 · 状态\n甲 · 好"), WearProtocol.replyPages("| 项 | 状态 |\n|--|--|\n| 甲 | 好 |"))
+    }
 }
