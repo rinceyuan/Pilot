@@ -3902,6 +3902,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshBackgroundStatus() {
         viewModelScope.launch {
             runCatchingActive { ahpClient.fetchBackgroundAndAutopilotStatus() }
+            val after = liveState.value
+            after.sessionUri?.let { uri ->
+                val has = after.runningBackgroundWork.isNotEmpty() || !after.autopilotObjective?.objective.isNullOrBlank()
+                backgroundStatusCheckedAt[uri] = System.currentTimeMillis() to has
+                tokenStore.setSessionsWithBackgroundWork(backgroundStatusCheckedAt.filterValues { it.second }.keys)
+            }
         }
         viewModelScope.launch {
             runCatchingActive { ahpClient.refreshCreditsAndAutoTiers() }

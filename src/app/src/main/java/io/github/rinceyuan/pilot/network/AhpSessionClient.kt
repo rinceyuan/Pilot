@@ -1417,7 +1417,9 @@ class AhpSessionClient(
         // the cached snapshot is as complete as that snapshot, though: keeping its old seq made every short visit
         // (left before the history download ended) replay from further back (device: 26 of 103 reopenings, hot
         // replay p50 5.5 s against 2.2 s).
-        val seqTrusted = liveSubscription &&
+        // While the latest turns still come with the cloud history (a bypass attach), the cached turns plus the live
+        // ones miss what happened in between: trusted, that gap would never be filled.
+        val seqTrusted = liveSubscription && !s.isSyncingLatestTurns &&
             ((!s.isLoadingOlderTurns && !s.historyBackfillMissing) || extendsReplayableSnapshot(s.turns, existing))
         // Never replace a replayable (turns, seq) pair with an untrusted one; that forces a full snapshot.
         if (!seqTrusted && existing != null && existing.lastServerSeq > 0L) return

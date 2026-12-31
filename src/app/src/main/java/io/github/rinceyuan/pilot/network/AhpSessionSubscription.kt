@@ -704,7 +704,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                 // Only a snapshot taken from a live subscription (seq trusted) was complete when cached; a replay that
                 // failed since dropped its seq but not that (device: hot replay error, then a 108 MB download).
                 c.chatUri == chatUri && c.turns.isNotEmpty() && c.completeAtMs > 0L &&
-                    c.completeAtMs >= hostChatModifiedAt.toEpochMilli()
+                    c.completeAtMs - HOST_CLOCK_SKEW_MARGIN_MS >= hostChatModifiedAt.toEpochMilli()
             } == true
     }
     if (cachedComplete) onDiagEvent?.invoke("ChatPerf", "bypass history skipped chat=$chatUri: unchanged since cached")
@@ -713,7 +713,10 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
     val savedHistory = if (!cachedComplete && hostChatModifiedAt != null) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching { cloudHistoryDiskCache?.load(cloudHistoryCacheKey(chatUri)) }.getOrNull()
-        }?.takeIf { it.turns.isNotEmpty() && it.cachedAtMs >= hostChatModifiedAt.toEpochMilli() }?.turns
+        }?.takeIf {
+            it.turns.isNotEmpty() && it.turnsNextCursor != io.github.rinceyuan.pilot.data.TRIMMED_HISTORY_CURSOR &&
+                it.cachedAtMs - HOST_CLOCK_SKEW_MARGIN_MS >= hostChatModifiedAt.toEpochMilli()
+        }?.turns
     } else null
     if (savedHistory != null) onDiagEvent?.invoke("ChatPerf", "bypass history from disk chat=$chatUri turns=${savedHistory.size}")
     val download = if (!cachedComplete && savedHistory == null && taskId.isNotBlank() && chatUri !in historyUnavailableChatUris) {
@@ -1270,6 +1273,9 @@ internal val HISTORY_FETCH_RETRY_DELAYS_MS = listOf(2_000L, 6_000L)
 /** The cloud parser keeps the newest 80 turns; the saved copy keeps as many. */
 internal const val CLOUD_HISTORY_DISK_TURNS = 80
 
+/** Phone and host clocks are compared (cache time vs the host's chat modifiedAt); allow them to differ this much. */
+internal const val HOST_CLOCK_SKEW_MARGIN_MS = 10_000L
+
 internal class CloudHistoryDownload(
     val taskId: String,
     val sessionUri: String,
@@ -1362,7 +1368,10 @@ private fun loadJoiningCloudHistory(
     chatUri: String,
     current: List<io.github.rinceyuan.pilot.data.ChatTurn>
 ): List<io.github.rinceyuan.pilot.data.ChatTurn>? {
-    val saved = cache?.load(cloudHistoryCacheKey(chatUri))?.turns?.takeIf { it.isNotEmpty() } ?: return null
+    // A copy over the file cap was saved with fewer turns (marked trimmed): the cloud has the full 80.
+    val saved = cache?.load(cloudHistoryCacheKey(chatUri))
+        ?.takeIf { it.turnsNextCursor != io.github.rinceyuan.pilot.data.TRIMMED_HISTORY_CURSOR }
+        ?.turns?.takeIf { it.isNotEmpty() } ?: return null
     return saved.takeIf { cloudHistoryJoins(it, current) }
 }
 
