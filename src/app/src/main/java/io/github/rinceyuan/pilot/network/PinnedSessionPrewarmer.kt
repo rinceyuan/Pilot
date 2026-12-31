@@ -366,6 +366,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         // The replay works again from this seq: a mark from an earlier failure (the host had unloaded the session)
         // made the next open skip it and download the cloud history again (device: 24 MB twice within 34 s).
         hotReplayFailedAtMs.remove(sessionUri)
+        noteReplayWentThrough(sessionUri)
         val receivedChars = probe.receivedFrameChars.get()
         if (receivedChars >= PREWARM_HEAVY_CHARS) heavyPrewarmChars[sessionUri] = receivedChars
         else heavyPrewarmChars.remove(sessionUri)
@@ -383,6 +384,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
             // The host cuts off this backlog: an open would wait for the same cut before its full subscribe.
             prewarmReplayDroppedAtMs[sessionUri] = System.currentTimeMillis()
             hotReplayFailedAtMs[sessionUri] = System.currentTimeMillis()
+            noteReplayCutOff(sessionUri)
         }
         // Only Logcat had these: a failed resume followed by nothing in the diagnostics log (device) left no trace.
         onDiagEvent?.invoke(

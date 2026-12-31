@@ -376,6 +376,33 @@ class AhpSessionClient(
         onReplayDropsChanged?.invoke(replayDrops.toMap())
     }
 
+    /**
+     * Per session, how many replays the host cut off (any backlog) and when the last was. Some chats carry such large
+     * events that the host drops even a small backlog (device: 72a7c998, ~6 s lost on every open, 3 prewarms cut
+     * off too); from [REPLAY_DROPS_TO_SKIP] on their replay is skipped until one goes through.
+     */
+    internal val replayDropCounts = java.util.concurrent.ConcurrentHashMap<String, Pair<Int, Long>>()
+
+    @Volatile var onReplayDropCountsChanged: ((Map<String, Pair<Int, Long>>) -> Unit)? = null
+
+    fun seedReplayDropCounts(counts: Map<String, Pair<Int, Long>>) {
+        val now = System.currentTimeMillis()
+        counts.forEach { (uri, v) -> if (now - v.second < REPLAY_DROP_MEMORY_MS) replayDropCounts[uri] = v }
+    }
+
+    internal fun noteReplayCutOff(sessionUri: String) {
+        val prev = replayDropCounts[sessionUri]?.takeIf { System.currentTimeMillis() - it.second < REPLAY_DROP_MEMORY_MS }?.first ?: 0
+        replayDropCounts[sessionUri] = (prev + 1) to System.currentTimeMillis()
+        onReplayDropCountsChanged?.invoke(replayDropCounts.toMap())
+    }
+
+    internal fun noteReplayWentThrough(sessionUri: String) {
+        if (replayDropCounts.remove(sessionUri) != null) onReplayDropCountsChanged?.invoke(replayDropCounts.toMap())
+    }
+
+    internal fun replayCutOffRepeatedly(sessionUri: String): Boolean =
+        replayDropCounts[sessionUri]?.let { (n, at) -> n >= REPLAY_DROPS_TO_SKIP && System.currentTimeMillis() - at < REPLAY_DROP_MEMORY_MS } == true
+
     internal fun hotReplayRecentlyFailed(sessionUri: String): Boolean =
         hotReplayFailedAtMs[sessionUri]?.let { System.currentTimeMillis() - it < HOT_REPLAY_FAILURE_BACKOFF_MS } == true
 
@@ -469,7 +496,7 @@ class AhpSessionClient(
         val now = System.currentTimeMillis()
         for ((envId, ticket) in reconnectTickets) {
             val idleMs = hostIdleMs(envId, ticket.atMs)
-            if (idleMs > RECONNECT_TICKET_MAX_AGE_MS) continue
+            if (idleMs > resumeIdleLimitMs(envId)) continue
             val profile = hostProfiles[envId] ?: continue
             put(envId, kotlinx.serialization.json.buildJsonObject {
                 put("clientId", ticket.clientId)
@@ -525,7 +552,7 @@ class AhpSessionClient(
         val ticket = reconnectTickets[envId]
         val id = (if (lastReconnectEnvId == envId) lastReconnectClientId else null) ?: ticket?.clientId ?: return null
         val idleMs = hostIdleMs(envId, ticket?.atMs ?: 0L)
-        if (idleMs > RECONNECT_TICKET_MAX_AGE_MS) {
+        if (idleMs > resumeIdleLimitMs(envId)) {
             if (ticket != null && reconnectTickets.remove(envId, ticket)) {
                 onDiagEvent?.invoke("AhpPerf", "resume skipped env=$envId: idle ${idleMs / 60_000} min, the host forgot the client")
             }
@@ -540,6 +567,37 @@ class AhpSessionClient(
      * -32008, each costing ~2.5 s before the full handshake).
      */
     internal val hostAliveAtMs = ConcurrentHashMap<String, Long>()
+
+    /**
+     * Per host, the shortest idle time after which it refused a resume (-32008), and when that was learned: hosts
+     * forget a client after different times (device: one after 22 min, while [RECONNECT_TICKET_MAX_AGE_MS] allowed 60).
+     */
+    internal val resumeIdleLimits = ConcurrentHashMap<String, Pair<Long, Long>>()
+
+    @Volatile var onResumeIdleLimitsChanged: ((Map<String, Pair<Long, Long>>) -> Unit)? = null
+
+    /** A resume fell back: the saved tickets must drop it at once, or a restart offers the dead id again (device). */
+    @Volatile var onReconnectTicketsChanged: (() -> Unit)? = null
+
+    fun seedResumeIdleLimits(limits: Map<String, Pair<Long, Long>>) {
+        val now = System.currentTimeMillis()
+        limits.forEach { (env, v) -> if (now - v.second < RESUME_IDLE_LIMIT_MEMORY_MS) resumeIdleLimits[env] = v }
+    }
+
+    internal fun resumeIdleLimitMs(envId: String): Long {
+        val learned = resumeIdleLimits[envId]?.takeIf { System.currentTimeMillis() - it.second < RESUME_IDLE_LIMIT_MEMORY_MS }?.first
+        return minOf(RECONNECT_TICKET_MAX_AGE_MS, learned ?: Long.MAX_VALUE)
+    }
+
+    /** [envId] refused a resume after [idleMs] idle; a short idle says nothing about forgetting (a host restart). */
+    internal fun noteResumeRefused(envId: String, idleMs: Long, message: String?) {
+        onReconnectTicketsChanged?.invoke()
+        if (message?.contains("-32008") != true || idleMs < RESUME_IDLE_LIMIT_MIN_MS) return
+        val prev = resumeIdleLimits[envId]?.first
+        if (prev != null && prev <= idleMs) return
+        resumeIdleLimits[envId] = idleMs to System.currentTimeMillis()
+        onResumeIdleLimitsChanged?.invoke(resumeIdleLimits.toMap())
+    }
 
     /** How long [envId]'s connection has been gone; 0 while its socket is open. */
     internal fun hostIdleMs(envId: String, ticketAtMs: Long): Long {
@@ -878,6 +936,8 @@ class AhpSessionClient(
         prewarmProbeClientIds.clear()
         onPrewarmProbeClientIdsChanged?.invoke(emptyMap())
         probeResumeUnsupportedAtMs.clear()
+        replayDropCounts.clear()
+        resumeIdleLimits.clear()
         onProbeResumeUnsupportedChanged?.invoke(emptyMap())
         prewarmReplayDroppedAtMs.clear()
     }
@@ -3808,6 +3868,10 @@ internal const val SCREEN_OFF_PARKED_KEEP = 3
         internal const val RECONNECT_TICKET_MAX_AGE_MS = 60 * 60_000L
         /** A probe id rejected with -32008 younger than this means the host does not resume probes at all. */
         internal const val PROBE_RESUME_FRESH_MS = 15 * 60_000L
+        /** A refusal after less idle than this is not learned as the host's limit (it restarted, or similar). */
+        internal const val RESUME_IDLE_LIMIT_MIN_MS = 8 * 60_000L
+        internal const val RESUME_IDLE_LIMIT_MEMORY_MS = 7 * 24 * 60 * 60_000L
+        internal const val REPLAY_DROPS_TO_SKIP = 2
         /** Azure Web PubSub keeps a dropped reliable connection's session for about a minute. */
         internal const val AWPS_RESUME_WINDOW_MS = 55_000L
         internal const val STREAMING_CHUNK_GAP_MS = 20_000L

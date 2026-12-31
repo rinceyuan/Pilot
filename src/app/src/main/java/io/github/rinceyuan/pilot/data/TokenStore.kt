@@ -650,6 +650,32 @@ class TokenStore internal constructor(
         prefs.edit { if (set.isEmpty()) remove(KEY_PROBE_RESUME_UNSUPPORTED) else putStringSet(KEY_PROBE_RESUME_UNSUPPORTED, set) }
     }
 
+    /** Session URI to (replays the host cut off, when); see AhpSessionClient.replayDropCounts. */
+    fun getReplayDropCounts(): Map<String, Pair<Int, Long>> = getCountedStrings(KEY_REPLAY_DROP_COUNTS).mapValues { it.value.first.toInt() to it.value.second }
+
+    fun setReplayDropCounts(counts: Map<String, Pair<Int, Long>>) =
+        setCountedStrings(KEY_REPLAY_DROP_COUNTS, counts.mapValues { it.value.first.toLong() to it.value.second })
+
+    /** Host id to (idle ms after which it refused a resume, when); see AhpSessionClient.resumeIdleLimits. */
+    fun getResumeIdleLimits(): Map<String, Pair<Long, Long>> = getCountedStrings(KEY_RESUME_IDLE_LIMITS)
+
+    fun setResumeIdleLimits(limits: Map<String, Pair<Long, Long>>) = setCountedStrings(KEY_RESUME_IDLE_LIMITS, limits)
+
+    private fun getCountedStrings(key: String): Map<String, Pair<Long, Long>> =
+        prefs.getStringSet(key, emptySet()).orEmpty().mapNotNull { entry ->
+            val parts = entry.split('|')
+            val id = parts.getOrNull(0).orEmpty()
+            val v = parts.getOrNull(1)?.toLongOrNull() ?: return@mapNotNull null
+            val at = parts.getOrNull(2)?.toLongOrNull() ?: return@mapNotNull null
+            if (id.isNotBlank()) id to (v to at) else null
+        }.toMap()
+
+    private fun setCountedStrings(key: String, values: Map<String, Pair<Long, Long>>) {
+        val set = values.entries.sortedByDescending { it.value.second }.take(50)
+            .mapTo(LinkedHashSet()) { "${it.key}|${it.value.first}|${it.value.second}" }
+        prefs.edit { if (set.isEmpty()) remove(key) else putStringSet(key, set) }
+    }
+
     /** Session URI to (replay backlog the host dropped, when); see AhpSessionClient.replayDrops. */
     fun getReplayDrops(): Map<String, Pair<Long, Long>> =
         prefs.getStringSet(KEY_REPLAY_DROPS, emptySet()).orEmpty().mapNotNull { entry ->
@@ -702,6 +728,8 @@ class TokenStore internal constructor(
             remove(KEY_RECONNECT_STATE)
             remove(KEY_REPLAY_DROPS)
             remove(KEY_PROBE_RESUME_UNSUPPORTED)
+            remove(KEY_REPLAY_DROP_COUNTS)
+            remove(KEY_RESUME_IDLE_LIMITS)
             remove("disposed_sessions")
             remove(KEY_PINNED_OBSERVED_STATES)
             remove(KEY_PENDING_PINNED_ATTENTION)
@@ -772,6 +800,8 @@ class TokenStore internal constructor(
         internal const val KEY_RECONNECT_STATE = "reconnect_state_v1"
         internal const val KEY_REPLAY_DROPS = "replay_drops_v1"
         internal const val KEY_PROBE_RESUME_UNSUPPORTED = "probe_resume_unsupported_v1"
+        internal const val KEY_REPLAY_DROP_COUNTS = "replay_drop_counts_v1"
+        internal const val KEY_RESUME_IDLE_LIMITS = "resume_idle_limits_v1"
         internal const val KEY_PARKED_CONNECTION_LIMIT = "parked_connection_limit_v1"
         internal const val KEY_STEER_BY_DEFAULT = "steer_by_default_v1"
         internal const val KEY_AUTO_DOWNLOAD_HISTORY_ON_MOBILE = "auto_download_history_on_mobile_v1"

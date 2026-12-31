@@ -465,7 +465,8 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
     fallbackTitle: String
 ): Boolean = connectMutex.withLock {
     val prevClientId = reconnectClientIdFor(env.id) ?: return@withLock false
-    val idleMin = hostIdleMs(env.id, reconnectTickets[env.id]?.atMs ?: 0L) / 60_000
+    val idleMs = hostIdleMs(env.id, reconnectTickets[env.id]?.atMs ?: 0L)
+    val idleMin = idleMs / 60_000
     val prevSeq = lastSeenServerSeq.get()
     if (prevSeq <= 0L) return@withLock false
     // Another host than the last authenticated one: its models and default directory come from its last
@@ -658,6 +659,7 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
         onDiagEvent?.invoke("AhpPerf", "fastReconnect fallback env=${env.id} crossHost=$crossHost idle=${idleMin}min (${t.message?.take(80)})")
         // The host may no longer know this client id; the full connect records a fresh one.
         reconnectTickets.remove(env.id)
+        noteResumeRefused(env.id, idleMs, t.message)
         runCatching { ws?.close(1000, "fast reconnect fallback") }
         closeSocketInternal()
         false
@@ -1806,6 +1808,7 @@ suspend fun AhpSessionClient.attachToSession(
     } else null
     if (canTryHotIncremental && cachedTarget != null) {
         if (tryHotIncrementalReplay(token, env, cachedTarget, passiveWarningEarly)) {
+            noteReplayWentThrough(sessionUri)
             onDiagEvent?.invoke(
                 "AhpPerf",
                 "attach done session=$sessionUri path=hotIncremental totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size}"
@@ -2550,6 +2553,10 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
     if (webSocket == null || connectedEnvId != env.id || cached.lastServerSeq <= 0L) return false
     // Host-wide seqs since the cached one: a rough size of the backlog this replay would carry.
     val backlog = (lastSeenServerSeq.get() - cached.lastServerSeq).coerceAtLeast(0L)
+    if (replayCutOffRepeatedly(cached.sessionUri)) {
+        onDiagEvent?.invoke("AhpPerf", "skip incremental replay for ${cached.sessionUri}: the host cut off its last replays")
+        return false
+    }
     replayDropBacklog(cached.sessionUri)?.let { dropped ->
         if (backlog >= dropped / 2) {
             onDiagEvent?.invoke(
@@ -2676,6 +2683,7 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
         // the same seq on every open, lost the socket each time and took 13-23 s instead of ~5 s.
         if (failedBefore || t.message?.contains("宿主机主动断开") == true) dropCachedReplaySeq(cached)
         if (t.message?.contains("宿主机主动断开") == true && backlog > 0L) recordReplayDrop(cached.sessionUri, backlog)
+        if (t.message?.contains("宿主机主动断开") == true) noteReplayCutOff(cached.sessionUri)
         // `reconnect` may have reached the host and wiped auth generation before timing out locally.
         // Close the poisoned socket so the caller re-establishes a clean authenticated connection.
         closeSocketInternal()
@@ -2695,7 +2703,8 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
 internal suspend fun AhpSessionClient.tryFastPrewarm(token: String, env: EnvironmentInfo): Boolean = connectMutex.withLock {
     if (webSocket != null && connectedEnvId == env.id) return@withLock true
     val clientId = reconnectClientIdFor(env.id) ?: return@withLock false
-    val idleMin = hostIdleMs(env.id, reconnectTickets[env.id]?.atMs ?: 0L) / 60_000
+    val idleMs = hostIdleMs(env.id, reconnectTickets[env.id]?.atMs ?: 0L)
+    val idleMin = idleMs / 60_000
     val profile = hostProfiles[env.id] ?: return@withLock false
     val hpkeKey = env.findAuthHpkeKey() ?: return@withLock false
     val resumeSeq = synchronized(sessionSnapshotCacheLock) {
@@ -2773,6 +2782,7 @@ internal suspend fun AhpSessionClient.tryFastPrewarm(token: String, env: Environ
     } catch (t: Throwable) {
         onDiagEvent?.invoke("AhpPerf", "prewarm fastReconnect fallback env=${env.id} idle=${idleMin}min (${t.message?.take(80)})")
         reconnectTickets.remove(env.id)
+        noteResumeRefused(env.id, idleMs, t.message)
         runCatching { ws?.close(1000, "prewarm fast reconnect fallback") }
         closeSocketInternal()
         false

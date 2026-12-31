@@ -545,6 +545,25 @@ class PinnedSessionRefreshTest {
             client.hostAliveAtMs["h1"] = now - 72 * 60_000L
             assertNull("idle 72 min: the host forgot it", client.reconnectClientIdFor("h1"))
 
+            // A host that refused after 22 min is not offered a resume after 25 min any more; 10 min still is.
+            client.reconnectTickets["h3"] = AhpSessionClient.ReconnectTicket("c3", now - 3 * 60 * 60_000L)
+            client.noteResumeRefused("h3", idleMs = 22 * 60_000L, message = "RPC -32008: no connection state")
+            client.hostAliveAtMs["h3"] = now - 25 * 60_000L
+            assertNull(client.reconnectClientIdFor("h3"))
+            client.reconnectTickets["h3"] = AhpSessionClient.ReconnectTicket("c3", now - 3 * 60 * 60_000L)
+            client.hostAliveAtMs["h3"] = now - 10 * 60_000L
+            assertEquals("c3", client.reconnectClientIdFor("h3"))
+            client.noteResumeRefused("h4", idleMs = 2 * 60_000L, message = "RPC -32008")
+            assertEquals("a refusal right after use is not a forgetting limit", AhpSessionClient.RECONNECT_TICKET_MAX_AGE_MS, client.resumeIdleLimitMs("h4"))
+
+            // A chat whose replay the host cut off twice is not replayed again until one goes through.
+            client.noteReplayCutOff("s")
+            assertFalse(client.replayCutOffRepeatedly("s"))
+            client.noteReplayCutOff("s")
+            assertTrue(client.replayCutOffRepeatedly("s"))
+            client.noteReplayWentThrough("s")
+            assertFalse(client.replayCutOffRepeatedly("s"))
+
             client.noteProbeResumeRefused("h2", idAgeMs = 64 * 60_000L)
             assertTrue("an old id was only forgotten", client.probeResumeSupported("h2"))
             client.noteProbeResumeRefused("h2", idAgeMs = 2 * 60_000L)
