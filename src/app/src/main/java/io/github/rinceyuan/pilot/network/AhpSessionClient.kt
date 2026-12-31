@@ -885,6 +885,12 @@ class AhpSessionClient(
     /** True on a metered (mobile) network: the cloud history is then only downloaded when the user asks for it. */
     @Volatile var isMeteredNetwork: () -> Boolean = { false }
 
+    /** The user's choice to download cloud history on mobile data as on Wi-Fi (off by default). */
+    @Volatile var autoDownloadHistoryOnMetered: Boolean = false
+
+    /** Cloud history downloads wait for a tap: on mobile data, unless the user allowed them there. */
+    internal fun historyDownloadsDeferred(): Boolean = !autoDownloadHistoryOnMetered && isMeteredNetwork()
+
     /** Characters received on this client's sockets (~bytes: frames are JSON, mostly ASCII); sizes a prewarm. */
     internal val receivedFrameChars = java.util.concurrent.atomic.AtomicLong()
 

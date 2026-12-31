@@ -136,6 +136,8 @@ data class MainUiState(
     val lastPinnedBgRefreshAtMs: Long = 0L,
     /** A message sent while Copilot is running steers the turn instead of queueing (toggle per message in chat). */
     val steerByDefault: Boolean = true,
+    /** Cloud history downloads on mobile data as on Wi-Fi (off: only on a tap there). */
+    val autoDownloadHistoryOnMobile: Boolean = false,
     /** Remembered mode selection for the "New remote session" dialog (`interactive`, `plan`, `autopilot`). */
     val lastCreateSessionMode: String = "interactive",
     val completions: List<ChatCompletionItem> = emptyList(),
@@ -768,6 +770,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ahpClient.snapshotDiskCache = io.github.rinceyuan.pilot.data.SessionSnapshotDiskCache.create(application)
         ahpClient.cloudHistoryDiskCache = io.github.rinceyuan.pilot.data.SessionSnapshotDiskCache.createCloudHistory(application)
         ahpClient.isMeteredNetwork = { !isUnmeteredNetwork() }
+        ahpClient.autoDownloadHistoryOnMetered = tokenStore.autoDownloadHistoryOnMobile
         // Connection diagnostics: record every phase / error / history-state transition and every toast,
         // so a reported "it showed an error" can be traced afterwards.
         viewModelScope.launch {
@@ -976,6 +979,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 pinnedPrewarmWifiOnly = tokenStore.isPinnedPrewarmWifiOnly(),
                 lastPinnedBgRefreshAtMs = savedLastBgAt,
                 steerByDefault = tokenStore.isSteerByDefault(),
+                autoDownloadHistoryOnMobile = tokenStore.autoDownloadHistoryOnMobile,
                 lastCreateSessionMode = tokenStore.getLastCreateSessionMode(),
                 localPinnedSessionIds = tokenStore.getLocalPinnedSessionIds(),
                 pcNotOpenMarks = tokenStore.getPcNotOpenMarks(),
@@ -2731,6 +2735,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setSteerByDefault(enabled: Boolean) {
         tokenStore.setSteerByDefault(enabled)
         _uiState.update { it.copy(steerByDefault = enabled) }
+    }
+
+    fun setAutoDownloadHistoryOnMobile(enabled: Boolean) {
+        tokenStore.autoDownloadHistoryOnMobile = enabled
+        ahpClient.autoDownloadHistoryOnMetered = enabled
+        _uiState.update { it.copy(autoDownloadHistoryOnMobile = enabled) }
     }
 
     fun selectModel(modelId: String?) {

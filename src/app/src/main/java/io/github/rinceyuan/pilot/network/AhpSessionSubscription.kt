@@ -729,7 +729,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
     // On mobile data the cached turns stay on screen with a marked gap up to the live ones, loaded on a tap: the
     // whole cloud history was downloaded just to fill it (device: 66-108 MB decoded, ~10 MB on the wire, per open).
     val deferLatest = !cachedComplete && savedHistory == null && !acceptEmptyHistory &&
-        chatUri !in historyUnavailableChatUris && isMeteredNetwork() &&
+        chatUri !in historyUnavailableChatUris && historyDownloadsDeferred() &&
         _state.value.let { s -> s.chatUri == chatUri && s.turns.isNotEmpty() }
     if (deferLatest) onDiagEvent?.invoke("ChatPerf", "bypass history deferred chat=$chatUri: metered, cached turns shown")
     val download = if (!cachedComplete && !deferLatest && savedHistory == null && taskId.isNotBlank() && chatUri !in historyUnavailableChatUris) {
@@ -1492,7 +1492,7 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
     activeHistoryBackfillChatUri = chatUri
     // Downloading only on request: the full cloud event stream is ~10 MB for a long chat and was fetched on every
     // open (device: 3.7 GB in 26 h). What the cache shows (plus the replay) is what the user usually reads.
-    val autoDownload = userRequested || (current.turns.isEmpty() && !isMeteredNetwork())
+    val autoDownload = userRequested || (current.turns.isEmpty() && !historyDownloadsDeferred())
     if (userRequested) {
         _state.update { s ->
             if (s.sessionUri == sessionUri && s.chatUri == chatUri) {
@@ -1516,7 +1516,7 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
                         turnsNextCursor = s.turnsNextCursor.takeUnless { it == io.github.rinceyuan.pilot.data.TRIMMED_HISTORY_CURSOR }
                     )
                 }
-                onDiagEvent?.invoke("ChatPerf", "backfill deferred chat=$chatUri turns=${current.turns.size} metered=${isMeteredNetwork()}")
+                onDiagEvent?.invoke("ChatPerf", "backfill deferred chat=$chatUri turns=${current.turns.size} metered=${isMeteredNetwork()} deferred=${historyDownloadsDeferred()}")
                 return@launch
             }
             if (saved == null) {

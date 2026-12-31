@@ -455,6 +455,11 @@ class TokenStore internal constructor(
         prefs.edit { putBoolean(KEY_STEER_BY_DEFAULT, enabled) }
     }
 
+    /** Download cloud history on mobile data as on Wi-Fi; off: only on a tap there (a long chat is ~10 MB). */
+    var autoDownloadHistoryOnMobile: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_DOWNLOAD_HISTORY_ON_MOBILE, false)
+        set(value) = prefs.edit { putBoolean(KEY_AUTO_DOWNLOAD_HISTORY_ON_MOBILE, value) }
+
     /** Band link (Xiaomi band app through Mi Fitness); idle without Mi Fitness or its permission. */
     var wearBridgeEnabled: Boolean
         get() = prefs.getBoolean(KEY_WEAR_BRIDGE_ENABLED, true)
@@ -769,6 +774,7 @@ class TokenStore internal constructor(
         internal const val KEY_PROBE_RESUME_UNSUPPORTED = "probe_resume_unsupported_v1"
         internal const val KEY_PARKED_CONNECTION_LIMIT = "parked_connection_limit_v1"
         internal const val KEY_STEER_BY_DEFAULT = "steer_by_default_v1"
+        internal const val KEY_AUTO_DOWNLOAD_HISTORY_ON_MOBILE = "auto_download_history_on_mobile_v1"
         internal const val KEY_LAST_CREATE_SESSION_MODE = "last_create_session_mode_v1"
         private val VALID_CREATE_SESSION_MODES = setOf("interactive", "plan", "autopilot")
         internal const val KEY_PARKED_CONNECTION_MINUTES = "parked_connection_minutes_v1"

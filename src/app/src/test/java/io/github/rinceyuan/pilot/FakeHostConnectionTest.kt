@@ -1051,6 +1051,24 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun lightweightChatOnMobileData_downloadsWhenTheUserAllowedIt() {
+        host.historyEvents = { historyOk() }
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        awaitState("on 1") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }
+        attach(sessionUri = second.sessionUri)
+        awaitState("on 2") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == second.sessionUri }
+        client.seedOversizedChatUris(listOf(host.chatUri), definitive = listOf(host.chatUri))
+        client.hotReplayFailedAtMs[host.sessionUri] = System.currentTimeMillis()
+        client.isMeteredNetwork = { true }
+        client.autoDownloadHistoryOnMetered = true
+        attach()
+        val s = awaitState("back on 1") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        assertNull("no gap left to tap", s.unsyncedAfterTurnId)
+        assertEquals("downloaded as on Wi-Fi", 1, host.historyRequests.get())
+    }
+
+    @Test
     fun processRestart_resumesWithTheSavedClientIdInsteadOfAFullHandshake() {
         attach()
         awaitState("connected") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }

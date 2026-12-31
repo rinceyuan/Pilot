@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Cable
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CleaningServices
@@ -170,6 +171,7 @@ fun SessionListScreen(
     onExportDiagnosticLogs: () -> Unit = {},
     onSendDiagnosticLogsToHost: () -> Unit = {},
     onToggleSteerByDefault: () -> Unit = {},
+    onToggleAutoDownloadHistoryOnMobile: () -> Unit = {},
     onAddQuickPhrase: (String) -> Unit = {},
     onRemoveQuickPhrase: (String) -> Unit = {},
     onMoveQuickPhrase: (String, Int) -> Unit = { _, _ -> },
@@ -332,6 +334,7 @@ fun SessionListScreen(
                 onSendDiagnosticLogsToHost()
             },
             onToggleSteerByDefault = onToggleSteerByDefault,
+            onToggleAutoDownloadHistoryOnMobile = onToggleAutoDownloadHistoryOnMobile,
             onForceRefresh = {
                 showAccountSheet = false
                 onRefresh()
@@ -2679,6 +2682,7 @@ private fun AccountMenuBottomSheet(
     onExportDiagnosticLogs: () -> Unit,
     onSendDiagnosticLogsToHost: () -> Unit,
     onToggleSteerByDefault: () -> Unit,
+    onToggleAutoDownloadHistoryOnMobile: () -> Unit,
     onForceRefresh: () -> Unit,
     onRequestLogout: () -> Unit,
     onDismiss: () -> Unit
@@ -2862,6 +2866,19 @@ private fun AccountMenuBottomSheet(
                         },
                         showChevron = false,
                         onClick = onToggleSteerByDefault
+                    )
+                    HorizontalDivider(color = GhColors.Border.copy(alpha = 0.6f))
+                    AccountMenuRow(
+                        icon = Icons.Default.CloudDownload,
+                        iconTint = GhColors.Primary,
+                        title = "移动网络下载历史：" + if (state.autoDownloadHistoryOnMobile) "自动" else "点击后才下载",
+                        subtitle = if (state.autoDownloadHistoryOnMobile) {
+                            "移动网络下和 Wi-Fi 一样自动下载云端历史（长会话约 10 MB）；点此改为点击后才下载"
+                        } else {
+                            "移动网络下先显示缓存，云端历史点击后才下载（长会话约 10 MB）；点此改为自动下载"
+                        },
+                        showChevron = false,
+                        onClick = onToggleAutoDownloadHistoryOnMobile
                     )
                     HorizontalDivider(color = GhColors.Border.copy(alpha = 0.6f))
                     AccountMenuRow(

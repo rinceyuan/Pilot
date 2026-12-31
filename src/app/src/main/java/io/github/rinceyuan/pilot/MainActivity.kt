@@ -193,6 +193,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onSendDiagnosticLogsToHost = vm::sendDiagnosticLogsToHost,
                             onToggleSteerByDefault = { vm.setSteerByDefault(!uiState.steerByDefault) },
+                            onToggleAutoDownloadHistoryOnMobile = { vm.setAutoDownloadHistoryOnMobile(!uiState.autoDownloadHistoryOnMobile) },
                             onAddQuickPhrase = vm::addQuickPhrase,
                             onRemoveQuickPhrase = vm::removeQuickPhrase,
                             onMoveQuickPhrase = vm::moveQuickPhrase,
