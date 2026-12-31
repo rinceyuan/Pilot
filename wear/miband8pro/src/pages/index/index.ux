@@ -21,8 +21,13 @@
     <list class="dlist" if="{{ sid && !reading }}">
       <!-- Every list-item has a fixed height: on the band an item sized only by its text collapses to nothing
            (1.0.13 showed only the buttons). Long texts are wrapped here into one fixed-height item per line. -->
-      <list-item type="head" class="dhead">
+      <!-- A one-line title gets a shorter head: the two-line slot left a blank band under it. -->
+      <list-item type="head" class="dhead" if="{{ !titleOneLine }}">
         <text class="dtitle">{{ dTitle }}</text>
+        <text class="meta" style="color: {{ metaColor }}">{{ meta }}</text>
+      </list-item>
+      <list-item type="head1" class="dhead1" if="{{ titleOneLine }}">
+        <text class="dtitle1">{{ dTitle }}</text>
         <text class="meta" style="color: {{ metaColor }}">{{ meta }}</text>
       </list-item>
       <list-item type="stline" class="lineitem" for="{{ stepLines }}">
@@ -70,22 +75,20 @@
         <text class="hint">{{ hint }}</text>
       </list-item>
     </list>
-    <!-- The full last reply, a page at a time (swipe back returns to the detail). -->
-    <list class="dlist" if="{{ sid && reading }}">
-      <list-item type="head" class="dhead">
-        <text class="dtitle">{{ dTitle }}</text>
-        <text class="meta" style="color: #8b949e">{{ pageInfo }}</text>
-      </list-item>
-      <list-item type="pline" class="slineitem" for="{{ pageLines }}">
-        <text class="sline">{{ $item }}</text>
-      </list-item>
-      <list-item type="nav" class="btn-item">
-        <div class="pair">
-          <input type="button" class="dbtn half stop" style="opacity: {{ page > 0 ? 1 : 0.4 }}" value="上一页" @click="turnPage(-1)" />
-          <input type="button" class="dbtn half phrase" style="opacity: {{ page + 1 < pages ? 1 : 0.4 }}" value="下一页" @click="turnPage(1)" />
-        </div>
-      </list-item>
-    </list>
+    <!-- The full last reply, a page at a time (swipe back returns to the detail): one head line, the text scrolling
+         in between, and the page buttons fixed above the rounded bottom edge (at the end of the list they were cut). -->
+    <div class="reader" if="{{ sid && reading }}">
+      <text class="rhead">{{ pageInfo }}</text>
+      <list class="rlist">
+        <list-item type="pline" class="slineitem" for="{{ pageLines }}">
+          <text class="sline">{{ $item }}</text>
+        </list-item>
+      </list>
+      <div class="rnav">
+        <input type="button" class="dbtn half stop" style="opacity: {{ page > 0 ? 1 : 0.4 }}" value="上一页" @click="turnPage(-1)" />
+        <input type="button" class="dbtn half phrase" style="opacity: {{ page + 1 < pages ? 1 : 0.4 }}" value="下一页" @click="turnPage(1)" />
+      </div>
+    </div>
   </div>
 </template>
 
@@ -116,6 +119,8 @@ const SNIPPET_UNITS = 11.8
 const LINE_UNITS = 13
 const STEP_UNITS = 14.2
 const MAX_SNIPPET_LINES = 16
+// The detail title: 296 px at 28 px.
+const TITLE_UNITS = 10.5
 // How far a drag down from the top of the list has to go to refresh it.
 const PULL_PX = 70
 // The last list, shown at once on the next launch while the link is still opening (up to a minute).
@@ -257,6 +262,7 @@ export default {
     page: 0,
     pages: 0,
     pageInfo: '',
+    titleOneLine: false,
     pageLines: []
   },
   rt() {
@@ -481,7 +487,7 @@ export default {
     this.reading = false
     this.more = false
     this.sid = item.sid
-    this.dTitle = item.title
+    this.setTitle(item.title)
     this.meta = '读取中…'
     this.metaColor = '#8b949e'
     this.snippet = ''
@@ -565,7 +571,7 @@ export default {
     this.connected = true
     this.status = '已连接'
     this.statusColor = '#3fb950'
-    this.dTitle = msg.title || this.dTitle
+    this.setTitle(msg.title || this.dTitle)
     this.snippet = msg.snippet || ''
     this.tool = msg.tool || ''
     this.blocked = msg.blocked || ''
@@ -697,31 +703,39 @@ export default {
       report('cache write failed ' + e)
     }
   },
+  setTitle(title) {
+    this.dTitle = title || ''
+    this.titleOneLine = wrap(this.dTitle, TITLE_UNITS, 2, false).length <= 1
+  },
+  /** The reader's single head line: the page and the session title. */
+  readerHead(state) {
+    return this.dTitle ? state + ' · ' + this.dTitle : state
+  },
   openReader() {
     this.reading = true
     this.page = 0
     this.pages = 0
     this.pageLines = []
-    this.pageInfo = '加载中…'
+    this.pageInfo = this.readerHead('加载中…')
     this.requestPage(0)
   },
   turnPage(delta) {
     const next = this.page + delta
     if (next < 0 || (this.pages && next >= this.pages)) return
-    this.pageInfo = '加载中…'
+    this.pageInfo = this.readerHead('加载中…')
     this.requestPage(next)
   },
   requestPage(page) {
     attach((msg) => this.onMessage(msg))
     send({ t: 'page', v: 1, sid: this.sid, page: page }, (ok) => {
-      if (!ok && this.reading) this.pageInfo = '加载失败，请重试'
+      if (!ok && this.reading) this.pageInfo = this.readerHead('加载失败，请重试')
     })
   },
   showPage(msg) {
     this.page = msg.page || 0
     this.pages = msg.pages || 0
     this.pageLines = wrap(msg.text || '', SNIPPET_UNITS, 200, false)
-    this.pageInfo = this.pages ? '第 ' + (this.page + 1) + ' / ' + this.pages + ' 页' : '没有内容'
+    this.pageInfo = this.readerHead(this.pages ? (this.page + 1) + '/' + this.pages + ' 页' : '没有内容')
   },
   showResult(msg) {
     this.clearReplyTimer()
@@ -885,6 +899,47 @@ export default {
   height: 128px;
   padding: 12px 20px 0 20px;
   flex-direction: column;
+}
+.dhead1 {
+  width: 336px;
+  height: 92px;
+  padding: 12px 20px 0 20px;
+  flex-direction: column;
+}
+.dtitle1 {
+  width: 296px;
+  height: 36px;
+  font-size: 28px;
+  color: #ffffff;
+  font-weight: bold;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+.reader {
+  width: 336px;
+  height: 480px;
+  flex-direction: column;
+}
+.rhead {
+  width: 336px;
+  height: 46px;
+  padding: 12px 20px 0 20px;
+  font-size: 22px;
+  color: #8b949e;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+.rlist {
+  width: 336px;
+  height: 326px;
+}
+/* 28 px under the buttons: the screen's rounded bottom corners cut a row placed flush with the edge. */
+.rnav {
+  width: 336px;
+  height: 108px;
+  padding: 16px 20px 28px 20px;
+  flex-direction: row;
+  justify-content: space-between;
 }
 .lineitem {
   width: 336px;
