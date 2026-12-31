@@ -903,7 +903,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                 isSyncingLatestTurns = quickHistory == null && mergedTurns.isNotEmpty(),
                 isOversizedWithoutHistory = (quickHistory != null && mergedTurns.isEmpty()),
                 historyBackfillMissing = historyFailed,
-                cloudHistoryOnDemand = cachedComplete,
+                cloudHistoryOnDemand = cachedComplete && chatUri !in historyUnavailableChatUris,
                 pendingMessages = emptyList(),
                 stuckTurnId = knownUnrecoverable ?: s.stuckTurnId,
                 unrecoverableStuckTurnId = knownUnrecoverable,
@@ -1342,6 +1342,9 @@ fun AhpSessionClient.retryCloudHistoryBackfill(token: String, historyTaskId: Str
     val chatUri = s.chatUri ?: return
     // The failed job may still be finishing; ensureOversizedHistoryBackfill would just wait on it.
     cancelHistoryBackfill(clearBackfilled = false)
+    // A tap must load even when this process settled the chat earlier (the bypass attach can still offer it).
+    backfilledHistoryChatUri = null
+    historySettledChatUris -= chatUri
     ensureOversizedHistoryBackfill(token, sessionUri, chatUri, historyTaskId, userRequested = true)
 }
 
@@ -1434,7 +1437,15 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
 ) {
     // Chats only heuristically heavy (or slow once) also attach live-only; their interrupted backfill must resume too.
     val lightweight = chatUri in oversizedChatUris || chatUri in proactiveBypassChatUris || chatUri in slowSnapshotChatUris
-    if (!lightweight || chatUri in historyUnavailableChatUris) return
+    if (!lightweight || chatUri in historyUnavailableChatUris) {
+        // Nothing to load: a tapped "load from the cloud" header would otherwise stay and do nothing.
+        _state.update { s ->
+            if (s.chatUri == chatUri && (s.cloudHistoryOnDemand || (userRequested && s.historyBackfillMissing))) {
+                s.copy(cloudHistoryOnDemand = false, historyBackfillMissing = s.historyBackfillMissing && !userRequested)
+            } else s
+        }
+        return
+    }
     if (activeHistoryBackfillJob?.isActive == true && activeHistoryBackfillChatUri == chatUri) {
         _state.update { s ->
             if (s.sessionUri == sessionUri && s.chatUri == chatUri && !s.isLoadingOlderTurns) {
