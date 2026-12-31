@@ -220,16 +220,23 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
     env: EnvironmentInfo,
     sessionUri: String
 ): CachedSessionSnapshot? {
-    if (currentSessionUri == sessionUri) return null
+    // Each early return says why: an alert's text that did not come left no trace of the reason (device: 3 alerts).
+    fun skip(reason: String): CachedSessionSnapshot? {
+        onDiagEvent?.invoke("PinnedPrewarm", "skipped $sessionUri: $reason")
+        return null
+    }
+    if (currentSessionUri == sessionUri) return skip("it is the live chat")
     // Only reachable on mobile data with "prewarm on Wi-Fi only" off: a heavy chat (device: 300-1057 actions,
     // 13-17 s per prewarm) is then left to its own open.
     heavyPrewarmChars[sessionUri]?.takeIf { isMeteredNetwork() }?.let { chars ->
         onDiagEvent?.invoke("PinnedPrewarm", "skipped $sessionUri: metered, last prewarm ${chars / 1024} KB")
         return null
     }
-    val cached = loadCachedSessionSnapshot(sessionUri) ?: return null
-    if (!cached.canIncrementalReplayFor(env.id)) return null
-    val chatUri = cached.chatUri ?: return null
+    val cached = loadCachedSessionSnapshot(sessionUri) ?: return skip("nothing cached")
+    if (!cached.canIncrementalReplayFor(env.id)) {
+        return skip("cache not replayable (env=${cached.envId == env.id} turns=${cached.turns.size} seq=${cached.lastServerSeq} oversized=${cached.isOversizedWithoutHistory})")
+    }
+    val chatUri = cached.chatUri ?: return skip("no chat")
     prewarmReplayDroppedAtMs[sessionUri]?.let { droppedAt ->
         if (cached.cachedAtMs <= droppedAt) {
             onDiagEvent?.invoke("PinnedPrewarm", "skipped $sessionUri: the host cut off its last prewarm, waits for an open")
@@ -381,7 +388,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
 
         val finalState = probe._state.value
         val finalTurns = finalState.turns.takeLast(AhpSessionClient.MAX_CACHED_TURNS_PER_SESSION)
-        if (finalTurns.isEmpty()) return null
+        if (finalTurns.isEmpty()) return skip("no turns after the catch-up")
         // From the replay itself: the probe's shared seq could also count a live frame that slipped in as it closed.
         val replayedSeq = actions.mapNotNull { it["serverSeq"]?.jsonPrimitive?.longOrNull }.maxOrNull() ?: 0L
         // A snapshot holds the state as of its fromSeq (applyReconnectSnapshots adopted it).

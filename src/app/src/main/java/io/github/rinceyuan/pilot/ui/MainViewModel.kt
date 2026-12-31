@@ -723,14 +723,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** True once the alert got its text. */
     private suspend fun fillCrossHostAlertDetailNow(alert: PendingCrossHostAlert, now: Long): Boolean {
+        // Each give-up says why (device: alerts went out generic with nothing in the log to tell the cause).
+        fun giveUp(reason: String): Boolean {
+            diagnosticsLog.record("Attention", "alert text not filled ${alert.sessionId.take(8)} ${alert.attention}: $reason")
+            return false
+        }
         val live = liveState.value
-        val session0 = _uiState.value.sessions.firstOrNull { it.id == alert.sessionId } ?: return false
+        val session0 = _uiState.value.sessions.firstOrNull { it.id == alert.sessionId } ?: return giveUp("not in the list")
         val isLive = isWearSessionCurrent(session0) && live.turns.isNotEmpty() && !ahpSuspendedForScreenOff
         // The host still appends the turn's last events for a few seconds after the session turns idle (device: 20
         // more actions 5 s later); a catch-up right away could miss the conclusion.
         if (!isLive) {
             // No catch-up will run: the band need not wait for the settle delay either.
-            _uiState.value.let { st -> if (st.isNetworkOffline || (st.pinnedPrewarmWifiOnly && !isUnmeteredNetwork())) return false }
+            _uiState.value.let { st ->
+                if (st.isNetworkOffline) return giveUp("offline")
+                if (st.pinnedPrewarmWifiOnly && !isUnmeteredNetwork()) return giveUp("prewarm is Wi-Fi only")
+            }
             session0.ahpResourceUri?.takeIf { ahpClient.alertTextTooCostly(it) }?.let {
                 diagnosticsLog.record("Attention", "alert text skipped ${alert.sessionId.take(8)}: catching it up is too heavy")
                 return false
@@ -738,24 +746,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             delay(ALERT_DETAIL_SETTLE_MS)
         }
         val st = _uiState.value
-        val session = st.sessions.firstOrNull { it.id == alert.sessionId } ?: return false
+        val session = st.sessions.firstOrNull { it.id == alert.sessionId } ?: return giveUp("left the list")
         val turns = if (isLive) {
             liveState.value.turns
         } else {
-            if (st.isNetworkOffline || (st.pinnedPrewarmWifiOnly && !isUnmeteredNetwork())) return false
+            if (st.isNetworkOffline || (st.pinnedPrewarmWifiOnly && !isUnmeteredNetwork())) return giveUp("network changed")
             val token = tokenStore.token?.takeIf { it.isNotBlank() } ?: return false
             val env = session.environmentId
-                ?.let { id -> st.environments.firstOrNull { it.id == id && it.status == "online" } } ?: return false
-            val uri = session.ahpResourceUri?.takeIf { it.isNotBlank() } ?: return false
+                ?.let { id -> st.environments.firstOrNull { it.id == id && it.status == "online" } } ?: return giveUp("host offline")
+            val uri = session.ahpResourceUri?.takeIf { it.isNotBlank() } ?: return giveUp("no live uri")
             alertDetailMutex.withLock {
                 // The prewarm triggered by the same event may have caught it up already (device: a prewarm, then
                 // this 3 s later fetching just 2 more actions): use that snapshot.
                 ahpClient.getCachedSessionSnapshot(uri)?.takeIf { it.cachedAtMs >= now - 2_000L }
                     ?: runCatching { ahpClient.prewarmPinnedSessionSnapshot(token, env, uri) }.getOrNull()
                         .also { if (it != null) pinnedPrewarmer.noteCaughtUp(session.id) }
-            }?.turns ?: return false
+            }?.turns ?: return giveUp("catch-up brought nothing")
         }
-        val detail = attentionDetail(turns, alert.attention) ?: return false
+        val detail = attentionDetail(turns, alert.attention)
+            ?: return giveUp("no text in ${turns.size} turns (last ${turns.lastOrNull()?.id?.take(8)}, live=$isLive)")
         diagnosticsLog.record("Attention", "alert text filled ${alert.sessionId.take(8)} ${alert.attention}")
         CopilotIslandService.notifyCrossHostSessionAttention(
             context = getApplication(),
