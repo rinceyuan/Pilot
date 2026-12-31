@@ -23,7 +23,7 @@ class CreateSessionConfigTest {
 
         val autopilotCfg = buildCreateSessionConfig("autopilot")
         assertEquals("autopilot", autopilotCfg["mode"]?.jsonPrimitive?.content)
-        assertNull(autopilotCfg["approvalMode"])
+        assertEquals("allow-all", autopilotCfg["approvalMode"]?.jsonPrimitive?.content)
     }
 
     @Test

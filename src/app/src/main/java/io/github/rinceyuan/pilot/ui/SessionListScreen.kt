@@ -1649,7 +1649,7 @@ private fun CreateSessionDialog(
     val modes = listOf(
         "interactive" to "交互模式",
         "plan" to "计划模式（手动）",
-        "autopilot" to "自动模式"
+        "autopilot" to "自动模式（免审批）"
     )
 
     LaunchedEffect(selectedHostId, dir) {

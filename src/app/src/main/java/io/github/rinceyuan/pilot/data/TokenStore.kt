@@ -607,6 +607,29 @@ class TokenStore internal constructor(
         prefs.edit { putStringSet(KEY_HISTORY_UNAVAILABLE_CHATS, (kept + "$chatUri|${nowMs + ttlMs}").toSet()) }
     }
 
+    /** Sessions whose background tasks / autopilot objective were running when last read; re-read on every attach. */
+    fun getSessionsWithBackgroundWork(): Set<String> =
+        prefs.getStringSet(KEY_SESSIONS_WITH_BG_WORK, emptySet()).orEmpty().filterTo(HashSet()) { it.isNotBlank() }
+
+    fun setSessionsWithBackgroundWork(uris: Set<String>) {
+        val set = uris.filter { it.isNotBlank() }.take(50).toSet()
+        prefs.edit { if (set.isEmpty()) remove(KEY_SESSIONS_WITH_BG_WORK) else putStringSet(KEY_SESSIONS_WITH_BG_WORK, set) }
+    }
+
+    /** Per host, the prewarm probe's last client id (host id to client id), resumed by the next probe. */
+    fun getPrewarmProbeClientIds(): Map<String, String> =
+        prefs.getStringSet(KEY_PREWARM_PROBE_CLIENT_IDS, emptySet()).orEmpty().mapNotNull { entry ->
+            val env = entry.substringBefore('|')
+            val id = entry.substringAfter('|', "")
+            if (env.isNotBlank() && id.isNotBlank()) env to id else null
+        }.toMap()
+
+    fun setPrewarmProbeClientIds(ids: Map<String, String>) {
+        val set = ids.entries.filter { it.key.isNotBlank() && it.value.isNotBlank() }.take(16)
+            .mapTo(LinkedHashSet()) { "${it.key}|${it.value}" }
+        prefs.edit { if (set.isEmpty()) remove(KEY_PREWARM_PROBE_CLIENT_IDS) else putStringSet(KEY_PREWARM_PROBE_CLIENT_IDS, set) }
+    }
+
     /** The sessions opened last (id to when), kept across restarts so their prewarming resumes at once. */
     fun getRecentlyOpenedSessions(): Map<String, Long> =
         prefs.getStringSet(KEY_RECENT_OPENED_SESSIONS, emptySet()).orEmpty().mapNotNull { entry ->
@@ -631,6 +654,8 @@ class TokenStore internal constructor(
             remove(KEY_CLOUD_LOOKUP_BACKOFF)
             remove(KEY_RECENT_OPENED_SESSIONS)
             remove(KEY_HISTORY_UNAVAILABLE_CHATS)
+            remove(KEY_SESSIONS_WITH_BG_WORK)
+            remove(KEY_PREWARM_PROBE_CLIENT_IDS)
             remove("disposed_sessions")
             remove(KEY_PINNED_OBSERVED_STATES)
             remove(KEY_PENDING_PINNED_ATTENTION)
@@ -696,6 +721,8 @@ class TokenStore internal constructor(
         internal const val KEY_CLOUD_LOOKUP_BACKOFF = "cloud_lookup_backoff_v1"
         internal const val KEY_RECENT_OPENED_SESSIONS = "recent_opened_sessions_v1"
         internal const val KEY_HISTORY_UNAVAILABLE_CHATS = "history_unavailable_chats_v1"
+        internal const val KEY_SESSIONS_WITH_BG_WORK = "sessions_with_bg_work_v1"
+        internal const val KEY_PREWARM_PROBE_CLIENT_IDS = "prewarm_probe_client_ids_v1"
         internal const val KEY_PARKED_CONNECTION_LIMIT = "parked_connection_limit_v1"
         internal const val KEY_STEER_BY_DEFAULT = "steer_by_default_v1"
         internal const val KEY_LAST_CREATE_SESSION_MODE = "last_create_session_mode_v1"

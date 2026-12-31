@@ -743,21 +743,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             liveState.map { it.phase to it.sessionUri }.distinctUntilChanged().collectLatest { (phase, uri) ->
                 if (phase == ConnectionPhase.CONNECTED && uri != null) {
-                    // Every attach asked (device: 134 calls, ~1.2 s each). A session that had none a moment ago and
-                    // whose meta hints none now still has none; a new one shows up through the hint or live actions.
-                    val last = backgroundStatusCheckedAt[uri]
+                    // Every attach asked (device: ~0.8 calls per open, ~1.2 s each); a 2-minute throttle skipped only
+                    // 3 of 49 since chats are rarely reopened that soon. Asked only when something may be running:
+                    // the session meta hints background tasks, a turn is running, autopilot, or it had some last time.
+                    // The sheet's refresh still asks on demand.
                     val live = liveState.value
-                    val quiet = last != null && !last.second &&
-                        System.currentTimeMillis() - last.first < BACKGROUND_STATUS_FRESH_MS &&
-                        live.backgroundTaskHintCount == 0 && live.autopilotObjective?.objective.isNullOrBlank()
-                    if (quiet) {
-                        diagnosticsLog.record("AhpPerf", "background status skipped session=$uri (none ${(System.currentTimeMillis() - last!!.first) / 1000}s ago)")
+                    val hadSome = backgroundStatusCheckedAt[uri]?.second == true
+                    val mayHaveSome = live.backgroundTaskHintCount > 0 || live.activeTurnId != null ||
+                        live.sessionMode == "autopilot" || hadSome
+                    if (!mayHaveSome) {
+                        diagnosticsLog.record("AhpPerf", "background status skipped session=$uri (no hint, idle)")
                     } else {
                         runCatchingActive { ahpClient.fetchBackgroundAndAutopilotStatus() }
                         val after = liveState.value
                         if (after.sessionUri == uri) {
-                            backgroundStatusCheckedAt[uri] = System.currentTimeMillis() to
-                                (after.runningBackgroundWork.isNotEmpty() || !after.autopilotObjective?.objective.isNullOrBlank())
+                            val has = after.runningBackgroundWork.isNotEmpty() || !after.autopilotObjective?.objective.isNullOrBlank()
+                            backgroundStatusCheckedAt[uri] = System.currentTimeMillis() to has
+                            tokenStore.setSessionsWithBackgroundWork(backgroundStatusCheckedAt.filterValues { it.second }.keys)
                         }
                     }
                 }
@@ -886,6 +888,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ahpClient.onCloudHistoryIncompleteUnmarked = { chatUri -> tokenStore.unmarkCloudHistoryIncomplete(chatUri) }
         hydratedCloudLookupAtMs.putAll(tokenStore.getCloudLookupBackoff())
         ahpClient.seedHistoryUnavailableChatUris(tokenStore.getHistoryUnavailableChats())
+        tokenStore.getSessionsWithBackgroundWork().forEach { backgroundStatusCheckedAt[it] = 0L to true }
+        ahpClient.seedPrewarmProbeClientIds(tokenStore.getPrewarmProbeClientIds())
+        ahpClient.onPrewarmProbeClientIdsChanged = { ids -> tokenStore.setPrewarmProbeClientIds(ids) }
         // A chat whose cloud history was empty may still get one exported later; ask again after a day.
         ahpClient.onHistoryUnavailable = { chatUri -> tokenStore.addHistoryUnavailableChat(chatUri, 24 * 60 * 60_000L) }
         recentlyOpenedSessions.restore(tokenStore.getRecentlyOpenedSessions())
@@ -6283,7 +6288,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // A local-only session never gets a cloud record (one created later reaches the list via listSessions).
         private const val CLOUD_HYDRATE_MISS_BACKOFF_MS = 6 * 60 * 60_000L
         private const val CLOUD_HYDRATE_IDLE_MISS_BACKOFF_MS = 7 * 24 * 60 * 60_000L
-        private const val BACKGROUND_STATUS_FRESH_MS = 2 * 60_000L
         private const val CHAT_FEED_REFRESH_MIN_INTERVAL_MS = 60_000L
         private const val LIST_FEED_REFRESH_MIN_INTERVAL_MS = 10_000L
     }

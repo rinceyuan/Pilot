@@ -244,7 +244,10 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
                     },
                     timeoutMs = 8_000
                 )
-            }.onSuccess { prewarmProbeClientIds[env.id] = probeClientId }
+            }.onSuccess {
+                prewarmProbeClientIds[env.id] = probeClientId
+                onPrewarmProbeClientIdsChanged?.invoke(prewarmProbeClientIds.toMap())
+            }
         }
 
         val resultType = result["type"]?.jsonPrimitive?.contentOrNull.orEmpty()

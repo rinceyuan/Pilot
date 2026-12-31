@@ -708,11 +708,19 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
             } == true
     }
     if (cachedComplete) onDiagEvent?.invoke("ChatPerf", "bypass history skipped chat=$chatUri: unchanged since cached")
-    val download = if (!cachedComplete && taskId.isNotBlank() && chatUri !in historyUnavailableChatUris) {
+    // The history saved after the last download is complete up to when it was saved: reused while the host's chat
+    // has not changed since (device: a 2-turn chat downloaded 82 MB twice within 5 minutes).
+    val savedHistory = if (!cachedComplete && hostChatModifiedAt != null) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { cloudHistoryDiskCache?.load(cloudHistoryCacheKey(chatUri)) }.getOrNull()
+        }?.takeIf { it.turns.isNotEmpty() && it.cachedAtMs >= hostChatModifiedAt.toEpochMilli() }?.turns
+    } else null
+    if (savedHistory != null) onDiagEvent?.invoke("ChatPerf", "bypass history from disk chat=$chatUri turns=${savedHistory.size}")
+    val download = if (!cachedComplete && savedHistory == null && taskId.isNotBlank() && chatUri !in historyUnavailableChatUris) {
         obtainCloudHistoryDownload(token, taskId, sessionUri, chatUri, retryAllowed = isConfirmedOversized || acceptEmptyHistory)
     } else null
     val historyDeferred: kotlinx.coroutines.Deferred<List<io.github.rinceyuan.pilot.data.ChatTurn>> =
-        download?.result ?: kotlinx.coroutines.CompletableDeferred(emptyList())
+        download?.result ?: kotlinx.coroutines.CompletableDeferred(savedHistory.orEmpty())
     // Only a real answer (empty, or HTTP 404) means the chat has no cloud history; a network / 5xx / auth
     // failure must not mark it unavailable for the whole process or clear its oversized marks.
     fun historyFetchFailed() = download?.failedOrCancelled == true
@@ -2330,8 +2338,15 @@ suspend fun AhpSessionClient.createAndAttachSession(
     if (cleanTier != null) {
         selectContextTier(cleanTier)
     }
+    // A host that ignores approvalMode in createSession config: switch approve-all on as the chip in the chat does.
+    if (mode?.trim() == "autopilot" && currentSessionUri == sessionUri && !_state.value.isApproveAllEnabled) {
+        val ok = runCatchingActive { setSessionApproveAll(true) }.getOrDefault(false)
+        onDiagEvent?.invoke("AhpPerf", "autopilot session $sessionUri: approve-all after create ok=$ok")
+    }
     return sessionUri
 }
+
+internal const val AUTOPILOT_APPROVAL_MODE = "allow-all"
 
 internal fun buildCreateSessionConfig(
     mode: String?,
@@ -2344,6 +2359,11 @@ internal fun buildCreateSessionConfig(
         // Ensure plan mode defaults to manual confirmation rather than auto-proceeding.
         if (cleanMode == "plan") {
             put("approvalMode", "manual")
+        }
+        // Autopilot runs unattended: with the host's default (manual) approval every tool call still stopped for
+        // the user, though the session was created as 自动模式.
+        if (cleanMode == "autopilot") {
+            put("approvalMode", AUTOPILOT_APPROVAL_MODE)
         }
     }
     if (extras.target == "worktree") put("target", "worktree")
