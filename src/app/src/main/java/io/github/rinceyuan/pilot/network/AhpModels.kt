@@ -340,9 +340,10 @@ internal data class CachedSessionSnapshot(
     val estimatedBytes: Long = estimateTurnsBytes(turns),
     /**
      * When these turns were known to be the chat's complete tail (taken from a live subscription, seq trusted).
-     * Kept when a failed replay drops the seq; 0 for a preview whose completeness is unknown.
+     * Kept when a failed replay drops the seq; 0 for a preview whose completeness is unknown, and while a turn
+     * runs: the host's chat modifiedAt does not move during a turn, so a cut-off turn would pass as complete.
      */
-    val completeAtMs: Long = if (lastServerSeq > 0L) cachedAtMs else 0L
+    val completeAtMs: Long = if (lastServerSeq > 0L && turns.none { it.isActive }) cachedAtMs else 0L
 ) {
     fun canIncrementalReplayFor(targetEnvId: String): Boolean =
         envId == targetEnvId &&

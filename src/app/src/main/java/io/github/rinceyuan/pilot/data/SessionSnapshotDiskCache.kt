@@ -302,7 +302,8 @@ class SessionSnapshotDiskCache internal constructor(
             isOversizedWithoutHistory = dto.isOversizedWithoutHistory,
             lastServerSeq = dto.lastServerSeq,
             cachedAtMs = dto.cachedAtMs,
-            completeAtMs = dto.completeAtMs.takeIf { it > 0L } ?: if (dto.lastServerSeq > 0L) dto.cachedAtMs else 0L
+            completeAtMs = dto.completeAtMs.takeIf { it > 0L }
+                ?: if (dto.lastServerSeq > 0L && dto.turns.none { it.isActive }) dto.cachedAtMs else 0L
         )
     }
 

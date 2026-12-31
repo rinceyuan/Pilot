@@ -703,7 +703,7 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
             getCachedSessionSnapshot(sessionUri)?.let { c ->
                 // Only a snapshot taken from a live subscription (seq trusted) was complete when cached; a replay that
                 // failed since dropped its seq but not that (device: hot replay error, then a 108 MB download).
-                c.chatUri == chatUri && c.turns.isNotEmpty() && c.completeAtMs > 0L &&
+                c.chatUri == chatUri && c.turns.isNotEmpty() && c.completeAtMs > 0L && c.turns.none { it.isActive } &&
                     c.completeAtMs - HOST_CLOCK_SKEW_MARGIN_MS >= hostChatModifiedAt.toEpochMilli()
             } == true
     }
@@ -1403,6 +1403,9 @@ internal fun AhpSessionClient.persistCloudHistory(chatUri: String, turns: List<i
     if (turns.isEmpty()) return
     val key = cloudHistoryCacheKey(chatUri)
     val generation = cache.writeGeneration(key)
+    // A running turn is saved cut off: such a copy still serves older turns, but its time must not vouch for it
+    // being complete (the bypass reuses a copy saved after the chat's modifiedAt, which a running turn leaves).
+    val running = turns.any { it.isActive }
     val snapshot = CachedSessionSnapshot(
         sessionUri = key, chatUri = chatUri, envId = null, environmentName = "", sessionTitle = "",
         workingDirectory = "", turns = turns.map { if (it.isActive) it.copy(isActive = false) else it },
@@ -1410,7 +1413,8 @@ internal fun AhpSessionClient.persistCloudHistory(chatUri: String, turns: List<i
         selectedContextTier = null, selectedProviderId = null, sessionMode = "", approvalMode = "",
         effectiveApprovalMode = "", usageInfo = null, autoModeResolution = null, checkpoints = emptyList(),
         githubReferences = emptyList(), changes = null, changesets = emptyList(), mcpServers = emptyList(),
-        isOversizedWithoutHistory = false
+        isOversizedWithoutHistory = false,
+        cachedAtMs = if (running) 0L else System.currentTimeMillis()
     )
     backfillScope.launch(kotlinx.coroutines.Dispatchers.IO) { runCatching { cache.save(snapshot, generation) } }
 }

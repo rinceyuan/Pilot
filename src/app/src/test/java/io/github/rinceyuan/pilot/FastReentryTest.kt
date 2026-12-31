@@ -5,6 +5,7 @@ import io.github.rinceyuan.pilot.network.CachedSessionSnapshot
 import io.github.rinceyuan.pilot.network.extendsReplayableSnapshot
 import io.github.rinceyuan.pilot.network.cloudHistoryJoins
 import io.github.rinceyuan.pilot.network.shouldAttemptFastResume
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -125,5 +126,14 @@ class FastReentryTest {
         assertFalse(cloudHistoryJoins(saved, listOf(ChatTurn(id = "n5", startedAt = "2026-12-31T09:00:00Z"))))
         assertFalse(cloudHistoryJoins(saved, listOf(ChatTurn(id = "n5"))))
         assertFalse(cloudHistoryJoins(emptyList(), listOf(ChatTurn(id = "n5"))))
+    }
+
+    @Test
+    fun snapshotWithARunningTurnIsNeverTakenAsComplete() {
+        // The host's chat modifiedAt does not move while a turn runs; a cut-off turn must not pass as complete.
+        val running = sampleSnapshot(turns = listOf(ChatTurn(id = "t1"), ChatTurn(id = "t2", isActive = true)))
+        assertEquals(0L, running.completeAtMs)
+        val idle = sampleSnapshot(turns = listOf(ChatTurn(id = "t1"), ChatTurn(id = "t2")))
+        assertEquals(idle.cachedAtMs, idle.completeAtMs)
     }
 }
