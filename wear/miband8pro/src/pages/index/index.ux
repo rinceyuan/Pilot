@@ -111,8 +111,9 @@ const HELLO_TRIES = 10
 const OPEN_WAIT_MS = 3000
 const OPEN_TRIES = 4
 const REPLY_TIMEOUT_MS = 20000
-// Text wrapping in font-size units (see charUnits): 272 px of reply text at 22 px, 296 px at 22 px, steps 296 px at 20 px.
-const SNIPPET_UNITS = 11.8
+// Text wrapping in font-size units (see charUnits): 272 px of reply text at 20 px (13.6 units; 13 keeps the margin the
+// band's wider glyphs needed at 22 px), 296 px at 22 px, steps 296 px at 20 px.
+const SNIPPET_UNITS = 13
 const LINE_UNITS = 13
 const STEP_UNITS = 14.2
 const MAX_SNIPPET_LINES = 16
@@ -951,7 +952,7 @@ export default {
 }
 .slineitem {
   width: 336px;
-  height: 32px;
+  height: 28px;
   padding: 0 20px;
 }
 .spadtop {
@@ -998,7 +999,7 @@ export default {
    showed between the lines. */
 .slinebox {
   width: 296px;
-  height: 32px;
+  height: 28px;
   background-color: #161b22;
   flex-direction: row;
   align-items: center;
@@ -1006,7 +1007,7 @@ export default {
 .sline {
   width: 296px;
   padding: 0 12px;
-  font-size: 22px;
+  font-size: 20px;
   color: #c9d1d9;
   lines: 1;
 }

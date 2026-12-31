@@ -2,7 +2,7 @@
 // `t` (type): `list`, `session` and `result`; see WearProtocol.kt in the Android app.
 import interconnect from '@system.interconnect'
 
-export const VERSION = '1.0.25'
+export const VERSION = '1.0.26'
 
 // Every page is bundled separately with its own copy of this module, so the connection and counters live on the
 // global object: one interconnect instance for the whole app instead of one per page overwriting the others.
