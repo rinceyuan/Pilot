@@ -35,7 +35,7 @@
         <div class="spadbox"></div>
       </list-item>
       <list-item type="sline" class="slineitem" for="{{ snippetLines }}">
-        <text class="sline">{{ $item }}</text>
+        <div class="slinebox"><text class="sline">{{ $item }}</text></div>
       </list-item>
       <list-item type="spadbot" class="spadbot" if="{{ snippetLines.length > 0 }}">
         <div class="spadbox"></div>
@@ -78,7 +78,7 @@
       <text class="rhead">{{ pageInfo }}</text>
       <list class="rlist">
         <list-item type="pline" class="slineitem" for="{{ pageLines }}">
-          <text class="sline">{{ $item }}</text>
+          <div class="slinebox"><text class="sline">{{ $item }}</text></div>
         </list-item>
       </list>
       <div class="rnav">
@@ -994,13 +994,20 @@ export default {
   lines: 1;
   text-overflow: ellipsis;
 }
-.sline {
+/* The box color sits on a fixed-size div: on the text the band paints only the glyph height (~29 px), and the black
+   showed between the lines. */
+.slinebox {
   width: 296px;
   height: 32px;
+  background-color: #161b22;
+  flex-direction: row;
+  align-items: center;
+}
+.sline {
+  width: 296px;
   padding: 0 12px;
   font-size: 22px;
   color: #c9d1d9;
-  background-color: #161b22;
   lines: 1;
 }
 .stline {
