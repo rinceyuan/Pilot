@@ -741,13 +741,30 @@ class AhpSessionClient(
         recentListSessions[envId]?.let { (at, resp) ->
             if (System.currentTimeMillis() - at < LIST_SESSIONS_SHARE_MS) return resp
         }
-        val resp = rpcCall("listSessions", buildJsonObject { put("channel", "ahp-root://") }, timeoutMs = timeoutMs).jsonObject
-        if (connectedEnvId == envId) {
-            recentListSessions[envId] = System.currentTimeMillis() to resp
-            hostActiveSessionsReadAtMs[envId] = System.currentTimeMillis()
+        // Two callers at the same moment (a fast prewarm's refresh and the list's discovery, device) share one call.
+        val mine = kotlinx.coroutines.CompletableDeferred<JsonObject>()
+        val running = inFlightListSessions.putIfAbsent(envId, mine)
+        if (running != null) return running.await()
+        try {
+            val resp = rpcCall("listSessions", buildJsonObject { put("channel", "ahp-root://") }, timeoutMs = timeoutMs).jsonObject
+            if (connectedEnvId == envId) {
+                recentListSessions[envId] = System.currentTimeMillis() to resp
+                hostActiveSessionsReadAtMs[envId] = System.currentTimeMillis()
+            }
+            mine.complete(resp)
+            return resp
+        } catch (t: Throwable) {
+            // A waiter must not read the first caller's cancellation as its own.
+            mine.completeExceptionally(
+                if (t is kotlinx.coroutines.CancellationException) IllegalStateException("listSessions cancelled") else t
+            )
+            throw t
+        } finally {
+            inFlightListSessions.remove(envId, mine)
         }
-        return resp
     }
+
+    private val inFlightListSessions = ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<JsonObject>>()
 
     /**
      * Per host, the client id of the last prewarm probe and when it was re-authenticated; the next probe resumes it
@@ -761,6 +778,16 @@ class AhpSessionClient(
     fun seedPrewarmProbeClientIds(ids: Map<String, Pair<String, Long>>) {
         prewarmProbeClientIds.putAll(ids.filter { it.key.isNotBlank() && it.value.first.isNotBlank() })
     }
+
+    /**
+     * Hosts that answered a probe resume with -32008 ("this connection has not completed `initialize`"): they keep
+     * no state for a closed client, so every resume only cost a failed round trip before the full handshake (device:
+     * 3 of 3 on one host, while another host resumed fine). Not resumed for [PROBE_RESUME_UNSUPPORTED_MS].
+     */
+    internal val probeResumeUnsupportedAtMs = ConcurrentHashMap<String, Long>()
+
+    internal fun probeResumeSupported(envId: String): Boolean =
+        System.currentTimeMillis() - (probeResumeUnsupportedAtMs[envId] ?: 0L) > PROBE_RESUME_UNSUPPORTED_MS
 
     /** Takes the host's probe client id if still fresh enough to resume. */
     internal fun takePrewarmProbeClientId(envId: String): String? {
@@ -3675,6 +3702,7 @@ internal const val SCREEN_OFF_PARKED_KEEP = 3
         internal const val RESTORED_SOCKET_ACK_TIMEOUT_MS = 6_000L
         internal const val HOST_ACTIVE_SESSIONS_FRESH_MS = 2 * 60_000L
         internal const val LIST_SESSIONS_SHARE_MS = 10_000L
+        internal const val PROBE_RESUME_UNSUPPORTED_MS = 24 * 60 * 60_000L
         /** A socket left on a network that is still up acks within a round trip; a stalled one costs this wait. */
         internal const val NETWORK_SWITCH_PROBE_TIMEOUT_MS = 3_000L
         /** A host's client id older than this is not offered to `reconnect` (its host state may be gone). */

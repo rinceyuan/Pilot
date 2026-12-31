@@ -207,7 +207,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         return Triple(reply, gate, clientId)
     }
     return try {
-        val resumeId = takePrewarmProbeClientId(env.id)
+        val resumeId = takePrewarmProbeClientId(env.id)?.takeIf { probeResumeSupported(env.id) }
         var resumed = resumeId != null
         val (result, gateToken, probeClientId) = try {
             connectAndReplay(resumeId)
@@ -216,6 +216,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         } catch (t: Throwable) {
             if (resumeId == null) throw t
             onDiagEvent?.invoke("PinnedPrewarm", "probe resume failed env=${env.id} (${t.message}); full handshake")
+            if (t.message.orEmpty().contains("-32008")) probeResumeUnsupportedAtMs[env.id] = System.currentTimeMillis()
             resumed = false
             probe.discardReplayGate()
             probe.closeSocketInternal()
@@ -245,6 +246,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
                     timeoutMs = 8_000
                 )
             }.onSuccess {
+                if (!probeResumeSupported(env.id)) return@onSuccess
                 prewarmProbeClientIds[env.id] = probeClientId to System.currentTimeMillis()
                 onPrewarmProbeClientIdsChanged?.invoke(prewarmProbeClientIds.toMap())
             }

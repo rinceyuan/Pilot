@@ -3352,7 +3352,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // "完成端到端加密认证" until the user backed out), so nothing would ever move it on.
             ConnectionPhase.DISCONNECTED, ConnectionPhase.ERROR, ConnectionPhase.CONNECTING -> {
                 autoReconnectJob?.cancel()
-                openSession(session, forceReconnect = true)
+                // After a screen-off suspend the socket was closed on purpose and the host's one is parked: a forced
+                // attach skipped both the parked socket and the fast resume (device: 5.2 s full handshake on unlock
+                // while that host's parked socket was alive). Nothing is left to distrust then.
+                val suspendedCleanly = wasAhpSuspended && phase == ConnectionPhase.DISCONNECTED
+                openSession(session, forceReconnect = !suspendedCleanly)
             }
             ConnectionPhase.CONNECTED -> {
                 if (wasAhpSuspended || bgDuration >= 4_000L) {
