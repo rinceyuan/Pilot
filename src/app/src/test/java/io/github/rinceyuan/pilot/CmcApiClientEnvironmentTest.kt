@@ -50,6 +50,33 @@ class CmcApiClientEnvironmentTest {
         assertEquals(listOf("gone", "kept"), api.listEnvironments("tok").map { it.id })
     }
 
+    private fun apiAnswering(code: Int, body: String) = CmcApiClient(
+        OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(code).message("x")
+                .body(body.toResponseBody("application/json".toMediaType())).build()
+        }.build()
+    )
+
+    @Test
+    fun malformedTasksOrPins_failInsteadOfReadingAsEmpty() = runBlocking {
+        // Read as empty, the callers saved "no tasks" (hiding every cloud session) or "no pins".
+        try {
+            apiAnswering(200, """{"unexpected":true}""").listActiveTasksSummary("tok")
+            fail("tasks without a list must fail")
+        } catch (e: IllegalStateException) { }
+        try {
+            apiAnswering(200, "<html>busy</html>").listPinnedTaskIds("tok")
+            fail("unreadable pins must fail")
+        } catch (e: IllegalStateException) { }
+        assertEquals(emptySet<String>(), apiAnswering(200, """{"items":[]}""").listPinnedTaskIds("tok"))
+    }
+
+    @Test
+    fun deleteTask_alreadyGoneCountsAsDeleted() = runBlocking {
+        apiAnswering(404, """{"message":"Not Found"}""").deleteTask("tok", "t1")
+        apiAnswering(404, """{"message":"Not Found"}""").unpinTask("tok", "t1")
+    }
+
     @Test
     fun deleteEnvironment_alreadyGoneCountsAsRemoved() = runBlocking {
         deleteCode = 404

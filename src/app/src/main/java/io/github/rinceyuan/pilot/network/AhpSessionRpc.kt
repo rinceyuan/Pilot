@@ -1189,6 +1189,8 @@ suspend fun AhpSessionClient.fetchBackgroundAndAutopilotStatus() {
  * Renames the active remote session via `session/titleChanged`.
  */
 fun AhpSessionClient.renameSession(newTitle: String): Boolean {
+    // A passive (read-only) connection has every dispatch refused.
+    if (isPassiveConnection) return false
     val sessionUri = currentSessionUri ?: return false
     val clean = newTitle.trim()
     if (clean.isEmpty()) return false
@@ -1205,6 +1207,8 @@ fun AhpSessionClient.renameSession(newTitle: String): Boolean {
         dispatchedSeqs.remove(seq)
         return false
     }
+    val previous = _state.value.sessionTitle
+    sessionActionRollbacks[seq] = sessionUri to { s -> if (s.sessionTitle == clean) s.copy(sessionTitle = previous) else s }
     _state.update { it.copy(sessionTitle = clean) }
     return true
 }
@@ -1420,6 +1424,8 @@ suspend fun AhpSessionClient.disposeCurrentSession(expectedSessionUri: String? =
     }
     // Dispose first: unsubscribing before a failed RPC left a chat that looked live but was detached.
     rpcCall("disposeSession", buildJsonObject { put("channel", sessionUri) })
+    // Another session opened meanwhile: detaching now would tear that one down.
+    if (currentSessionUri != sessionUri) return
     unsubscribeCurrent(keepQueuedSends = false)
     _state.update {
         it.copy(
@@ -1569,6 +1575,7 @@ suspend fun AhpSessionClient.openChangeset(uriOverride: String? = null, labelOve
             s.copy(changesetViewer = merged)
         }
         val shownUri = parsed.uri
+        changesetWanted = Triple(sessionUri, shownUri, parsed.label)
         buffers[shownUri]?.let { buffer ->
             flushBufferedActions(shownUri, buffer, fromSeqs[shownUri]) { action ->
                 _state.update { s ->
@@ -1626,7 +1633,8 @@ suspend fun AhpSessionClient.loadChangesetFileDiff(fileId: String) {
         ).jsonObject
     }
     _state.update { s ->
-        if (currentChangesetUri != viewer.uri || s.changesetViewer.uri != viewer.uri) return@update s
+        // Not tied to the subscription: a reconnect drops currentChangesetUri, and the spinner then never stopped.
+        if (s.changesetViewer.uri != viewer.uri) return@update s
         val files = s.changesetViewer.files.map { f ->
             if (f.id == fileId && f.beforeContent == file.beforeContent && f.afterContent == file.afterContent &&
                 f.diff.isBlank()
@@ -1677,6 +1685,7 @@ suspend fun AhpSessionClient.invokeChangesetOperation(
 }
 
 fun AhpSessionClient.closeChangeset() {
+    changesetWanted = null
     changesetRequestGen.incrementAndGet()
     currentChangesetUri?.let { uri ->
         runCatching { rpcNotify("unsubscribe", buildJsonObject { put("channel", uri) }) }

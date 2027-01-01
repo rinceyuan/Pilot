@@ -129,6 +129,10 @@ internal fun AhpSessionClient.flushBufferedActions(
 suspend fun AhpSessionClient.resubscribeExtraChannels() {
     wantedTerminal?.let { (uri, title) -> openTerminal(uri, title) }
     if (automationsWanted) openAutomations()
+    // The changeset sheet lost its subscription with the socket: live file changes stopped reaching it.
+    changesetWanted?.let { (sessionUri, uri, label) ->
+        if (currentSessionUri == sessionUri && currentChangesetUri == null) openChangeset(uriOverride = uri, labelOverride = label)
+    }
 }
 
 /** Re-reads the host terminal catalogue from the root snapshot. */

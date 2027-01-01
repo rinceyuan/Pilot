@@ -239,7 +239,17 @@ class AhpSessionClient(
         }
     }
 
+    /**
+     * Optimistic session-channel changes other than config (title, MCP server start/stop) by clientSeq: the session
+     * they were made in and how to undo them if the host refuses the action.
+     */
+    internal val sessionActionRollbacks = java.util.concurrent.ConcurrentHashMap<Long, Pair<String, (LiveSessionState) -> LiveSessionState>>()
+
+    /** Open changeset viewer (session, changeset uri, label) to subscribe again after a reconnect dropped it. */
+    @Volatile internal var changesetWanted: Triple<String, String, String>? = null
+
     internal fun clearConfigRollbacks() {
+        sessionActionRollbacks.clear()
         synchronized(configRollbacks) {
             configRollbacks.clear()
             rejectedConfigValues.clear()
@@ -3829,6 +3839,9 @@ class AhpSessionClient(
                 }
                 return
             }
+            ((params["origin"] as? JsonObject)?.get("clientSeq") ?: params["clientSeq"])?.jsonPrimitive?.longOrNull
+                ?.let { sessionActionRollbacks.remove(it) }
+                ?.let { (uri, undo) -> _state.update { s -> if (s.sessionUri == uri) undo(s) else s } }
             if (action["type"]?.jsonPrimitive?.contentOrNull == "session/configChanged") {
                 val origin = params["origin"] as? JsonObject
                 val seq = (origin?.get("clientSeq") ?: params["clientSeq"])?.jsonPrimitive?.longOrNull

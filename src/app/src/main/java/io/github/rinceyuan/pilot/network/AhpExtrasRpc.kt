@@ -95,9 +95,18 @@ fun AhpSessionClient.markCurrentSessionRead(): Boolean {
 
 /** Starts or stops a session MCP server (`session/mcpServerStartRequested` / `...StopRequested`). */
 fun AhpSessionClient.requestMcpServerRunning(serverId: String, start: Boolean): Boolean {
+    if (isPassiveConnection) return false
     val sessionUri = currentSessionUri ?: return false
     val type = if (start) "session/mcpServerStartRequested" else "session/mcpServerStopRequested"
-    val sent = dispatchClientAction(sessionUri, type) { put("id", serverId) }
+    val previous = _state.value.mcpServers.firstOrNull { it.id == serverId }?.status
+    val seq = dispatchClientActionSeq(sessionUri, type) { put("id", serverId) }
+    val sent = seq != null
+    if (seq != null && previous != null) {
+        // Refused, the shown "starting" / "stopped" stayed until an unrelated MCP update.
+        sessionActionRollbacks[seq] = sessionUri to { s ->
+            s.copy(mcpServers = s.mcpServers.map { if (it.id == serverId) it.copy(status = previous) else it })
+        }
+    }
     if (sent) {
         _state.update { s ->
             s.copy(mcpServers = s.mcpServers.map {
@@ -112,7 +121,14 @@ internal fun AhpSessionClient.dispatchClientAction(
     channel: String,
     type: String,
     fields: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit
-): Boolean {
+): Boolean = dispatchClientActionSeq(channel, type, fields) != null
+
+/** [dispatchClientAction] returning the action's clientSeq (null when not sent). */
+internal fun AhpSessionClient.dispatchClientActionSeq(
+    channel: String,
+    type: String,
+    fields: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit
+): Long? {
     val seq = nextTrackedClientSeq()
     val params = buildJsonObject {
         put("channel", channel)
@@ -124,9 +140,9 @@ internal fun AhpSessionClient.dispatchClientAction(
     }
     if (!rpcNotify("dispatchAction", params)) {
         dispatchedSeqs.remove(seq)
-        return false
+        return null
     }
-    return true
+    return seq
 }
 
 internal object AhpExtrasParser {

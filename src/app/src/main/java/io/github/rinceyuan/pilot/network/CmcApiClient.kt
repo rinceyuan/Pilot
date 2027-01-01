@@ -179,10 +179,12 @@ class CmcApiClient(
             token
         )
         val root = json.parseToJsonElement(raw)
+        // A reply without the list must fail (callers keep the cached summary): read as "no tasks", the short list
+        // counted as exhaustive and every session of a cloud task was hidden, and that was saved.
         val arr = when (root) {
             is JsonArray -> root
-            is JsonObject -> root["tasks"] as? JsonArray ?: emptyList<JsonElement>()
-            else -> emptyList<JsonElement>()
+            is JsonObject -> root["tasks"] as? JsonArray ?: throw IllegalStateException("tasks 响应缺少 tasks 列表")
+            else -> throw IllegalStateException("tasks 响应格式异常")
         }
         val activeIds = HashSet<String>(arr.size)
         var oldestUpdatedAt: String? = null
@@ -309,7 +311,9 @@ class CmcApiClient(
 
     suspend fun listPinnedTaskIds(token: String): Set<String> {
         val raw = getJson("https://api.github.com/cmc_internal/api/agents/pins", token)
-        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return emptySet()
+        // Unreadable must fail (callers keep the known pins): read as "no pins", every pin was dropped and saved.
+        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+            ?: throw IllegalStateException("pins 响应格式异常")
         val items = root["items"] as? JsonArray ?: return emptySet()
         val ids = mutableSetOf<String>()
         for (el in items) {
@@ -340,7 +344,16 @@ class CmcApiClient(
             .githubHeaders(token)
             .delete()
             .build()
-        executeJson(req)
+        executeIgnoringNotFound(req)
+    }
+
+    /** A DELETE repeated after a lost reply finds nothing left (404): that is the outcome asked for. */
+    private suspend fun executeIgnoringNotFound(req: Request) {
+        try {
+            executeJson(req)
+        } catch (e: IllegalStateException) {
+            if (e.message?.contains("HTTP 404") != true) throw e
+        }
     }
 
     suspend fun archiveTask(token: String, taskId: String) {
@@ -444,7 +457,7 @@ class CmcApiClient(
             .githubHeaders(token)
             .delete()
             .build()
-        executeJson(req)
+        executeIgnoringNotFound(req)
     }
 
     /**

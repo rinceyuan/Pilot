@@ -1,5 +1,6 @@
 package io.github.rinceyuan.pilot
 
+import io.github.rinceyuan.pilot.network.renameSession
 import io.github.rinceyuan.pilot.data.ChatPart
 import io.github.rinceyuan.pilot.data.ConnectionPhase
 import io.github.rinceyuan.pilot.network.AhpSessionClient
@@ -118,6 +119,16 @@ class FakeHostConnectionTest {
     }
 
     private fun complete(turn: String) = buildJsonObject { put("type", "chat/turnComplete"); put("turnId", turn) }
+
+    @Test
+    fun aRefusedRename_putsTheTitleBack() {
+        attach()
+        val before = awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }.sessionTitle
+        host.rejectActionTypes += "session/titleChanged"
+        assertTrue(client.renameSession("新名字"))
+        assertEquals("新名字", client.state.value.sessionTitle)
+        awaitState("title restored") { it.sessionTitle == before }
+    }
 
     @Test
     fun leavingAChatWithAQueuedSend_staysAttachedUntilTheHostStartsIt() {

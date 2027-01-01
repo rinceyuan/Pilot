@@ -27,6 +27,7 @@ class BandLinkService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startPending = false
         // Always answer startForegroundService() with startForeground(), even when about to stop.
         val foreground = runCatching { goForeground() }
             .onFailure { Log.w(TAG, "startForeground failed", it) }
@@ -81,13 +82,20 @@ class BandLinkService : Service() {
         private const val NOTIFICATION_ID = 4711
 
         /** Starts the service; refused (and ignored) while Pilot may not start a foreground service. */
+        /** A startForegroundService() not yet answered by onStartCommand (see [stop]). */
+        @Volatile private var startPending = false
+
         fun start(context: Context) {
             runCatching {
                 ContextCompat.startForegroundService(context, Intent(context, BandLinkService::class.java))
+                startPending = true
             }.onFailure { Log.w(TAG, "start refused", it) }
         }
 
         fun stop(context: Context) {
+            // Stopped before its onStartCommand ran, the service never calls startForeground and the system kills
+            // the app (quick 手环联动 on/off). Left alone it starts, sees the link turned off and stops itself.
+            if (startPending) return
             context.stopService(Intent(context, BandLinkService::class.java))
         }
 
