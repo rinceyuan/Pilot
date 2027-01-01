@@ -584,6 +584,12 @@ class PinnedSessionRefreshTest {
             // Too big for the relay as a whole, yet its catch-ups are small: the alert still gets its text.
             client.definitiveOversizedChatUris += host.chatUri
             assertFalse(client.alertTextTooCostly(host.sessionUri))
+            client.noteReplayCutOff(host.sessionUri)
+            assertFalse("one cut-off may be chance", client.alertTextTooCostly(host.sessionUri))
+            client.noteReplayCutOff(host.sessionUri)
+            assertTrue("cut off again and again", client.alertTextTooCostly(host.sessionUri))
+            client.noteReplayWentThrough(host.sessionUri)
+            assertFalse(client.alertTextTooCostly(host.sessionUri))
             client.heavyPrewarmChars[host.sessionUri] = 20L * 1024 * 1024
             assertTrue(client.alertTextTooCostly(host.sessionUri))
         } finally {

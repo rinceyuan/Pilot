@@ -1128,10 +1128,12 @@ class AhpSessionClient(
      * Catching [sessionUri] up only for an alert's text costs more than the text is worth: its last prewarm brought
      * [ALERT_TEXT_MAX_PREWARM_CHARS] or more (device: 20 MB, 21 s, for a band notification that still went out generic,
      * and the next session's alert waited behind it). A chat too big for the relay is no reason by itself: that is its
-     * full snapshot, while its catch-ups are usually small (device: 83 KB, skipped by that rule).
+     * full snapshot, while its catch-ups are usually small (device: 83 KB, skipped by that rule). Nor is a catch-up the
+     * host cuts off again and again (kept across restarts): each alert of one chat waited 7-10 s for that cut, then
+     * went out generic anyway.
      */
     internal fun alertTextTooCostly(sessionUri: String): Boolean =
-        (heavyPrewarmChars[sessionUri] ?: 0L) >= ALERT_TEXT_MAX_PREWARM_CHARS
+        (heavyPrewarmChars[sessionUri] ?: 0L) >= ALERT_TEXT_MAX_PREWARM_CHARS || replayCutOffRepeatedly(sessionUri)
 
     internal val historyBackfillGen = AtomicLong(0L)
 
