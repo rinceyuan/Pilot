@@ -3703,11 +3703,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         deferredUnsubscribeJob = viewModelScope.launch {
             delay(REOPEN_GRACE_MS)
             if (_uiState.value.screen != AppScreen.SESSIONS || attachJob?.isActive == true) return@launch
+            // Cancelled at once, a quick look at the list threw away a requested download (device: 85 MB 9 s in,
+            // reopened 2 s later and tapped again, from scratch). Opening another chat still cancels it at once.
+            ahpClient.cancelCloudHistoryDownload()
             ahpClient.unsubscribeCurrent()
             val token = tokenStore.token ?: return@launch
             maybePrewarmHostConnection(token, _uiState.value.environments.filter { it.kind == "user-local" && it.status == "online" })
         }
-        ahpClient.cancelCloudHistoryDownload()
         _uiState.update { it.copy(screen = AppScreen.SESSIONS, hostRestartStatus = null) }
         refreshDashboard()
     }
