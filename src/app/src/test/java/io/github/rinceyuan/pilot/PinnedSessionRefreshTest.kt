@@ -640,6 +640,35 @@ class PinnedSessionRefreshTest {
     }
 
     @Test
+    fun chatOverTheFrameLimit_answeredAsAnError_attachesLiveOnlyAtOnce() = runBlocking {
+        val host = FakeAhpHost("framelimit")
+        val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
+        try {
+            host.snapshotTurns += host.turn("t1", "first", "m1" to "reply 1")
+            withTimeout(15_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Chat") }
+            client.cacheCurrentSessionSnapshot()
+            client.unsubscribeCurrent()
+            delay(150L)
+            // A newer host answers instead of closing the relay.
+            host.rpcErrors["subscribe ${host.chatUri}"] = -32603 to
+                "the response to 'subscribe' is 34455511 bytes, over this connection's 33554432-byte frame limit; the channel is not subscribed"
+            val connectsBefore = host.connectCount.get()
+            withTimeout(20_000) {
+                client.attachToSession("gh-token", host.env, host.sessionUri, "Chat", forceReconnect = true, reloadFullHistory = true)
+            }
+            val s = client.state.value
+            assertEquals(io.github.rinceyuan.pilot.data.ConnectionPhase.CONNECTED, s.phase)
+            assertEquals(listOf("t1"), s.turns.map { it.id })
+            assertTrue(host.chatUri in client.definitiveOversizedChatUris)
+            assertEquals("only the forced reconnect's own connection", 1, host.connectCount.get() - connectsBefore)
+        } finally {
+            runCatching { client.closeAllParkedConnections("test end") }
+            runCatching { client.closeSocketInternal() }
+            host.close()
+        }
+    }
+
+    @Test
     fun prewarmTheHostCannotReplay_isNotRepeatedFromTheSameSeq() = runBlocking {
         val host = FakeAhpHost("missing")
         val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))

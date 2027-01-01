@@ -2194,7 +2194,8 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
                 prevSeq = sessionFromSeq,
                 passiveWarning = passiveWarning,
                 historyTaskId = historyTaskId,
-                reuseExistingConnection = false,
+                // A host that answered (frame limit) keeps this socket authenticated: no new handshake (~3 s).
+                reuseExistingConnection = t is AhpRpcException,
                 isConfirmedOversized = definitiveRelayDrop,
                 acceptEmptyHistory = true,
                 hostChatModifiedAt = hostChatModifiedAt
@@ -2686,6 +2687,10 @@ internal fun classifySubscribeFailure(t: Throwable): SubscribeFailureKind {
     val msg = t.message.orEmpty()
     return when {
         msg.contains("宿主机主动断开") -> SubscribeFailureKind.RELAY_DROP
+        // A newer host answers instead of closing the relay (device, after a host restart): "RPC -32603: the response
+        // to 'subscribe' is 34455511 bytes, over this connection's 33554432-byte frame limit; the channel is not
+        // subscribed". Taken as any other error, the open failed and retried after 1.2 s.
+        t is AhpRpcException && t.rpcMessage.contains("frame limit") -> SubscribeFailureKind.RELAY_DROP
         msg.contains("宿主机响应超时") || msg.contains("WebSocket 已关闭") -> SubscribeFailureKind.TIMEOUT
         else -> SubscribeFailureKind.OTHER
     }

@@ -71,6 +71,16 @@ class LongContextAttachTest {
             SubscribeFailureKind.OTHER,
             classifySubscribeFailure(IllegalStateException("RPC -32001: session not found"))
         )
+        assertEquals(
+            SubscribeFailureKind.RELAY_DROP,
+            classifySubscribeFailure(
+                io.github.rinceyuan.pilot.network.AhpRpcException(
+                    -32603,
+                    "the response to 'subscribe' is 34455511 bytes, over this connection's 33554432-byte frame limit; the channel is not subscribed",
+                    null
+                )
+            )
+        )
     }
 
     @Test
