@@ -5612,10 +5612,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** A removed session's unread/to-do badge and its notification would otherwise outlive it. */
     private fun dropSessionAttention(sessionId: String) {
         tokenStore.clearPendingPinnedAttentionFor(sessionId)
-        if (sessionId !in _uiState.value.attentionSessions) return
-        _uiState.update { it.copy(attentionSessions = it.attentionSessions - sessionId) }
+        // The background worker may have posted its alert before the UI merged the badge: cancel it either way.
         forgetPendingAlert(sessionId)
         CopilotIslandService.cancelCrossHostSessionAlert(getApplication(), sessionId, force = true)
+        if (sessionId !in _uiState.value.attentionSessions) return
+        _uiState.update { it.copy(attentionSessions = it.attentionSessions - sessionId) }
     }
 
     private fun isSessionGoneOnHost(t: Throwable): Boolean =
