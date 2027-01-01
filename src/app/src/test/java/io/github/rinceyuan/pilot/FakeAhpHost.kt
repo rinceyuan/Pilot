@@ -66,6 +66,13 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
      * is reported missing and must be re-subscribed) or "snapshot" (fresh snapshots instead of a replay).
      */
     @Volatile var reconnectMode = "replay"
+    /**
+     * Like the real host: `reconnect` drops the connection's authentication until the next `authenticate`, and a
+     * `reconnect` on a connection left unauthenticated that way reports its session and chat channels missing.
+     */
+    @Volatile var reconnectDropsAuth = false
+    /** `reconnect` answers that reported channels missing. */
+    val missingAnswers = AtomicInteger(0)
     @Volatile var serverSeq = 100L
         private set
 
@@ -114,6 +121,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         var nextSeq = 1L
         val unacked = TreeMap<Long, String>()
         var reconnectionToken = "rt-$connectionId-0"
+        /** A `reconnect` dropped this connection's authentication and no authenticate followed yet. */
+        @Volatile var authDropped = false
     }
 
     private val lock = Any()
@@ -281,6 +290,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         // The client sends unsubscribe as a notification (no id).
         if (method == "unsubscribe") params["channel"]?.jsonPrimitive?.contentOrNull?.let { conn.subscribed -= it }
         if (id == null) return
+        if (method == "authenticate" && !rejectAuthenticate) conn.authDropped = false
         if (method == "authenticate" && rejectAuthenticate) {
             sendRpc(conn, buildJsonObject {
                 put("jsonrpc", "2.0")
@@ -339,6 +349,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                 conn.subscribed.clear()
                 conn.subscribed += subs
                 val chats = subs.filter { it.startsWith("ahp-chat:") }.toSet()
+                val unauthenticated = reconnectDropsAuth && conn.authDropped
+                if (reconnectDropsAuth) conn.authDropped = true
                 buildJsonObject {
                     put("serverSeq", serverSeq)
                     putJsonObject("_meta") {
@@ -359,7 +371,12 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                         }
                         else -> {
                             put("type", "replay")
-                            val missing = if (reconnectMode == "missingChat") chats else emptySet()
+                            val missing = when {
+                                unauthenticated -> subs.filter { it != "ahp-root://" }.toSet()
+                                reconnectMode == "missingChat" -> chats
+                                else -> emptySet()
+                            }
+                            if (missing.isNotEmpty()) missingAnswers.incrementAndGet()
                             put("actions", JsonArray(actionLog.filter {
                                 val ch = it["channel"]?.jsonPrimitive?.contentOrNull
                                 ch in subs && ch !in missing && (it["serverSeq"]?.jsonPrimitive?.longOrNull ?: 0L) > last

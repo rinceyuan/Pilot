@@ -1763,6 +1763,8 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
     if (cloudHistoryDownload?.let { it.sessionUri != sessionUri } == true) cancelCloudHistoryDownload()
     val previous = lastSubscription
     cancelPrewarmProbe(sessionUri)
+    // Before choosing a path: without a live socket this host can still be resumed with a fast reconnect.
+    connectMutex.withLock { dropSocketIfAuthLost() }
     val cachedBeforeUnsub = loadCachedSessionSnapshot(sessionUri)
     onDiagEvent?.invoke(
         "AhpPerf",
@@ -1842,6 +1844,8 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
     if (!forceReconnect && connectedEnvId != env.id && hasParkedConnection(env.id)) {
         connectMutex.withLock { restoreParkedConnection(env.id) }
     }
+    // An attach left just before this one may only now have given up on its reconnect.
+    connectMutex.withLock { dropSocketIfAuthLost() }
     val canHotSwitch = !forceReconnect && webSocket != null && connectedEnvId == env.id
     val cachedTarget = loadCachedSessionSnapshot(sessionUri)
     val skipReplay = hotReplayRecentlyFailed(sessionUri)

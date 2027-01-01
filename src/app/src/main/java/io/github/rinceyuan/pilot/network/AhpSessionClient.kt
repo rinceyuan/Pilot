@@ -823,6 +823,23 @@ class AhpSessionClient(
 
     private val authGapGeneration = java.util.concurrent.atomic.AtomicLong(0)
 
+    /**
+     * A socket whose last `reconnect` got no answer (the attach was left, or it timed out): the host may have processed
+     * it, which drops the connection's authentication, and the answer carrying the new challenge is lost. Reused as it
+     * is, every `reconnect` on it reports the session and chat channels missing (device: 1.6 s after such a left
+     * attach, the reopen fell back to a full subscribe, 5.1 s). Never parked or reused; see [dropSocketIfAuthLost].
+     */
+    @Volatile internal var authLostSocket: WebSocket? = null
+
+    /** Closes the current socket if [authLostSocket]; the caller then connects afresh (fast reconnect or handshake). */
+    internal fun dropSocketIfAuthLost(): Boolean {
+        val ws = webSocket ?: return false
+        if (ws !== authLostSocket) return false
+        onDiagEvent?.invoke("AhpPerf", "closing socket env=$connectedEnvId: an unanswered reconnect may have dropped its auth")
+        closeSocketInternal()
+        return true
+    }
+
     private fun openAuthGap() {
         synchronized(gatedNotifies) {
             authGapOpenedAtMs = System.currentTimeMillis()
@@ -2361,6 +2378,7 @@ class AhpSessionClient(
     internal fun closeSocketInternal(preserveAwpsResume: Boolean = false) {
         val ws = webSocket
         if (ws != null) connectedEnvId?.let { hostAliveAtMs[it] = System.currentTimeMillis() }
+        if (ws != null && authLostSocket === ws) authLostSocket = null
         // The socket goes first: a frame arriving while the gate is discarded is then dropped (onMessage checks it)
         // instead of reaching the reducers ungated (a prewarm probe reduces its replay right after closing).
         webSocket = null
@@ -2470,7 +2488,7 @@ class AhpSessionClient(
         val envId = connectedEnvId ?: return false
         val group = toHostGroup ?: return false
         val env = lastAuthEnv?.takeIf { it.id == envId } ?: return false
-        if (authGap.value || maxParkedConnections <= 0) return false
+        if (authGap.value || maxParkedConnections <= 0 || ws === authLostSocket) return false
         if (currentSessionUri != null) unsubscribeCurrent(keepHistoryBackfill = keepHistoryBackfill)
         parkedPool[envId]?.let { closeParked(it, "replaced") }
         discardReplayGate()
@@ -2984,8 +3002,13 @@ class AhpSessionClient(
             // Queued sends go out only once credentials are re-bound. A failed authenticate, or a reconnect that may
             // still have reached the host (local timeout), leaves the generation unauthenticated: callers then
             // close the socket, so the queue is failed rather than delivered.
-            if (method == "authenticate") closeAuthGap(deliver = succeeded)
-            else if (method == "reconnect") onReconnectReturned(succeeded)
+            if (method == "authenticate") {
+                if (succeeded && authLostSocket === ws) authLostSocket = null
+                closeAuthGap(deliver = succeeded)
+            } else if (method == "reconnect") {
+                if (!deferred.isCompleted) authLostSocket = ws
+                onReconnectReturned(succeeded)
+            }
         }
     }
 

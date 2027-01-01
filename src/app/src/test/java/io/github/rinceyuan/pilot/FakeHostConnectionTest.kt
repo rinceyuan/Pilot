@@ -1535,6 +1535,31 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun attachLeftDuringItsReplay_theSocketWhoseAuthTheReconnectDroppedIsNotReused() {
+        host.reconnectDropsAuth = true
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        attach(sessionUri = second.sessionUri)
+        awaitState("on session 2") { it.phase == ConnectionPhase.CONNECTED && text(it, "s2-m") == "second" }
+        // Back to session 1: its replay's reconnect reaches the host, but the chat is left before the answer.
+        host.answerDelay = { method, _ -> if (method == "reconnect") 1_500L else null }
+        val reconnects = host.receivedMethods().count { it == "reconnect" }
+        runBlocking {
+            val left = launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { client.attachToSession("gh-token", host.env, host.sessionUri, "Fake session") }
+            }
+            withTimeout(5_000) { while (host.receivedMethods().count { it == "reconnect" } == reconnects) kotlinx.coroutines.delay(20) }
+            left.cancel()
+            left.join()
+        }
+        host.answerDelay = null
+        host.emit(host.chatUri, turnStarted("t2", "meanwhile"))
+        attach()
+        awaitState("session 1 caught up") { st -> st.phase == ConnectionPhase.CONNECTED && st.sessionUri == host.sessionUri && st.turns.any { it.id == "t2" } }
+        assertEquals("no reconnect on the unauthenticated socket", 0, host.missingAnswers.get())
+    }
+
+    @Test
     fun lightweightChatWithoutCloudHistory_subscribesWithoutAFutileBypassReconnect() {
         client.seedOversizedChatUris(listOf(host.chatUri))
         client.seedHistoryUnavailableChatUris(listOf(host.chatUri))
