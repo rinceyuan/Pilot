@@ -677,6 +677,28 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun toolApproval_isNotSentToThePreviousChatWhileAnotherAttaches() {
+        attach()
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/toolCallStart"); put("turnId", "t2"); put("toolCallId", "c1"); put("toolName", "bash")
+        })
+        host.emit(host.chatUri, buildJsonObject {
+            put("type", "chat/toolCallReady"); put("turnId", "t2"); put("toolCallId", "c1"); put("confirmationTitle", "Run bash?")
+        })
+        awaitState("waiting for approval") { toolPart(it, "c1")?.status == io.github.rinceyuan.pilot.data.ToolCallStatus.PENDING_CONFIRMATION }
+        // An attach of another chat shows its cached snapshot before its subscription replaces this one.
+        val subscribed = client.state.value.chatUri
+        client._state.value = client._state.value.copy(chatUri = "ahp-chat:/another")
+        assertFalse(client.confirmToolCall("t2", "c1", approved = true))
+        Thread.sleep(300)
+        assertTrue(host.receivedActions("chat/toolCallConfirmed").isEmpty())
+        assertEquals(io.github.rinceyuan.pilot.data.ToolCallStatus.PENDING_CONFIRMATION, toolPart(client.state.value, "c1")?.status)
+        client._state.value = client._state.value.copy(chatUri = subscribed)
+        assertTrue(client.confirmToolCall("t2", "c1", approved = true))
+    }
+
+    @Test
     fun confirmedToolApproval_isNotResentAfterALaterReconnect() {
         attach()
         host.emit(host.chatUri, turnStarted("t2", "go"))
@@ -1188,7 +1210,9 @@ class FakeHostConnectionTest {
         client.autoDownloadHistoryOnMetered = true
         attach()
         val s = awaitState("back on 1") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
-        assertNull("no gap left to tap", s.unsyncedAfterTurnId)
+        // The cloud has no record of it (empty history): the cached turns stay, and the gap is not offered as a tap.
+        assertEquals("hi there", text(s, "t1-m"))
+        assertTrue("no gap left to tap", s.unsyncedAfterTurnId == null || s.isOversizedWithoutHistory)
         assertEquals("downloaded as on Wi-Fi", 1, host.historyRequests.get())
     }
 

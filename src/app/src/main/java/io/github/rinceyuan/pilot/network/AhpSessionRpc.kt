@@ -625,7 +625,7 @@ internal const val INTERACTION_CONFIRM_MS = 90_000L
  * Reorders queued pending messages via `chat/queuedMessagesReordered`.
  */
 fun AhpSessionClient.reorderQueuedMessages(orderedQueuedIds: List<String>): Boolean {
-    val chatUri = currentChatUri ?: return false
+    val chatUri = chatUriForUserAction() ?: return false
     if (orderedQueuedIds.size < 2) return false
     val seq = nextTrackedClientSeq()
     val params = buildJsonObject {
@@ -664,7 +664,7 @@ fun AhpSessionClient.confirmToolCall(
     editedToolInput: String? = null,
     userSuggestion: String? = null
 ): Boolean {
-    val chatUri = currentChatUri ?: return false
+    val chatUri = chatUriForUserAction() ?: return false
     val seq = nextTrackedClientSeq()
     val trimmedSuggestion = userSuggestion?.trim().orEmpty()
     val params = buildJsonObject {
@@ -782,7 +782,7 @@ fun AhpSessionClient.confirmToolCallResult(
     toolCallId: String,
     approved: Boolean
 ): Boolean {
-    val chatUri = currentChatUri ?: return false
+    val chatUri = chatUriForUserAction() ?: return false
     val seq = nextTrackedClientSeq()
     val params = buildJsonObject {
         put("channel", chatUri)
@@ -819,7 +819,7 @@ fun AhpSessionClient.completeInputRequest(
     response: String,
     answers: Map<String, ChatInputAnswerPayload> = emptyMap()
 ): Boolean {
-    val chatUri = currentChatUri ?: return false
+    val chatUri = chatUriForUserAction() ?: return false
     val seq = nextTrackedClientSeq()
     val answersJson = if (response != "cancel" && answers.isNotEmpty()) {
         buildJsonObject {
@@ -1047,11 +1047,7 @@ fun AhpSessionClient.dismissSteeringConsumedNotice() {
  * Removes a queued/steering pending message before it is dispatched on the host.
  */
 fun AhpSessionClient.cancelPendingMessage(id: String, kind: String = "queued"): Boolean {
-    val chatUri = currentChatUri ?: return false
-    // While another chat is being attached its cached pending messages show already, but the subscription (and this
-    // uri) is still the previous chat's: the removal would go there, and the withdrawn text would be sent twice.
-    val shownChat = _state.value.chatUri
-    if (shownChat != null && shownChat != chatUri) return false
+    val chatUri = chatUriForUserAction() ?: return false
     val seq = nextTrackedClientSeq()
     val params = buildJsonObject {
         put("channel", chatUri)
@@ -1084,7 +1080,7 @@ fun AhpSessionClient.cancelActiveTurn(): Boolean {
 
 /** Dispatches `chat/turnCancelled` for [activeId] in the current chat. */
 fun AhpSessionClient.cancelTurn(activeId: String): Boolean {
-    val chatUri = currentChatUri ?: return false
+    val chatUri = chatUriForUserAction() ?: return false
     val seq = nextTrackedClientSeq()
     val params = buildJsonObject {
         put("channel", chatUri)
@@ -1104,7 +1100,7 @@ fun AhpSessionClient.cancelTurn(activeId: String): Boolean {
  * Resumes a previously interrupted/cancelled turn via `chat/turnResume`.
  */
 fun AhpSessionClient.resumeTurn(turnId: String): Boolean {
-    val chatUri = currentChatUri ?: return false
+    val chatUri = chatUriForUserAction() ?: return false
     val seq = nextTrackedClientSeq()
     val params = buildJsonObject {
         put("channel", chatUri)
@@ -1285,7 +1281,7 @@ suspend fun AhpSessionClient.readCheckpoint(checkpointNumber: Int) {
  * Broadcasts the local draft text across connected clients via `chat/draftChanged`.
  */
 fun AhpSessionClient.syncDraftToHost(text: String) {
-    val chatUri = currentChatUri ?: return
+    val chatUri = chatUriForUserAction() ?: return
     val seq = nextTrackedClientSeq()
     val params = buildJsonObject {
         put("channel", chatUri)

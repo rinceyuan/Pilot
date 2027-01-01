@@ -2189,6 +2189,18 @@ class AhpSessionClient(
         currentSessionUri = null
     }
 
+    /**
+     * The subscribed chat, for an action the user takes on what the screen shows; null while the screen shows another
+     * chat. An attach shows the target's cached snapshot (its pending approvals, questions and queued messages) at
+     * once, while this uri stays the previous chat's until the subscription is made: an approval sent then went to
+     * the previous chat (a no-op there), and its optimistic update showed the tool running while the host waited.
+     */
+    internal fun chatUriForUserAction(): String? {
+        val chatUri = currentChatUri ?: return null
+        val shown = _state.value.chatUri
+        return chatUri.takeIf { shown == null || shown == it }
+    }
+
     /** Our pending messages or our latest send in the current chat may still wait in the host queue. */
     private fun currentChatMayHoldQueuedSend(): Boolean {
         val chatUri = currentChatUri ?: return false
