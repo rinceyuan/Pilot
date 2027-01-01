@@ -543,6 +543,17 @@ class PinnedSessionRefreshTest {
             val reconnects = host.receivedMethods().count { it == "reconnect" }
             assertNull(withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) })
             assertEquals("not retried before an open", reconnects, host.receivedMethods().count { it == "reconnect" })
+
+            // The open's full load brings the cache past the seq that was cut off: the next open replays again.
+            host.beforeAnswer = null
+            host.emit(host.chatUri, buildJsonObject { put("type", "chat/turnStarted"); put("turnId", "t2"); putJsonObject("userMessage") { put("text", "second") } })
+            withTimeout(15_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Chat") }
+            client.cacheCurrentSessionSnapshot()
+            client.unsubscribeCurrent()
+            delay(150L)
+            val before = host.receivedMethods().count { it == "reconnect" }
+            withTimeout(15_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Chat") }
+            assertTrue("replayed from the new seq", host.receivedMethods().count { it == "reconnect" } > before)
         } finally {
             runCatching { client.closeAllParkedConnections("test end") }
             runCatching { client.closeSocketInternal() }

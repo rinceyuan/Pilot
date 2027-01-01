@@ -563,7 +563,7 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
                     discardReplayGate(gateToken)
                     // The socket is open and authenticated: the caller's lightweight attach reuses it. Closing it
                     // redid the whole handshake (device: 3.2 s of a 21 s open). The same seq fails a hot replay too.
-                    hotReplayFailedAtMs[sessionUri] = System.currentTimeMillis()
+                    markHotReplayFailed(sessionUri, prevSeq)
                     onDiagEvent?.invoke(
                         "AhpPerf",
                         "fastReconnect fallback env=${env.id}: heavy chat missing from seq=$prevSeq (restart=$hostRestarted), keeping the socket"
@@ -1859,7 +1859,7 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
     connectMutex.withLock { dropSocketIfAuthLost() }
     val canHotSwitch = !forceReconnect && webSocket != null && connectedEnvId == env.id
     val cachedTarget = loadCachedSessionSnapshot(sessionUri)
-    val skipReplay = hotReplayRecentlyFailed(sessionUri)
+    val skipReplay = hotReplayRecentlyFailed(sessionUri, cachedTarget?.lastServerSeq ?: 0L)
     if (skipReplay && cachedTarget?.canIncrementalReplayFor(env.id) == true) {
         onDiagEvent?.invoke("AhpPerf", "skip incremental replay for $sessionUri: it failed recently")
     }
@@ -2757,7 +2757,7 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
             // Channels the host no longer knows (the session was unloaded) fail the same way on the next open: device,
             // the same seq failed twice within 20 s, each time ~1 s before the full subscribe it ends in anyway.
             if (cached.sessionUri in missing || chatUri in missing) {
-                hotReplayFailedAtMs[cached.sessionUri] = System.currentTimeMillis()
+                markHotReplayFailed(cached.sessionUri, cached.lastServerSeq)
             }
             onDiagEvent?.invoke(
                 "AhpPerf",
@@ -2803,7 +2803,7 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
         throw ce
     } catch (t: Throwable) {
         Log.w("AhpClient", "Hot incremental replay unavailable (${t.message}), falling back to subscribe")
-        val failedBefore = hotReplayFailedAtMs.put(cached.sessionUri, System.currentTimeMillis()) != null
+        val failedBefore = markHotReplayFailed(cached.sessionUri, cached.lastServerSeq)
         onDiagEvent?.invoke("AhpPerf", "hotIncremental error (${t.message}); resetting socket for clean subscribe")
         // The host closing the relay mid-replay means the backlog since this seq is too large, and the seq is not
         // replaced while later attaches stay untrusted (history still loading): device, a firmware chat replayed from

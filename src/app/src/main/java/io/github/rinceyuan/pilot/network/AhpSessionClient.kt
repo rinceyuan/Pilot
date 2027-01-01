@@ -344,6 +344,20 @@ class AhpSessionClient(
     /** Sessions whose incremental `reconnect` replay recently failed, with the time of the failure. */
     internal val hotReplayFailedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
+    /** The cached seq each [hotReplayFailedAtMs] entry failed from (see [hotReplayRecentlyFailed]). */
+    internal val hotReplayFailedFromSeq = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** Marks [sessionUri]'s replay from [fromSeq] as failed; true if it had failed before. */
+    internal fun markHotReplayFailed(sessionUri: String, fromSeq: Long): Boolean {
+        hotReplayFailedFromSeq[sessionUri] = fromSeq
+        return hotReplayFailedAtMs.put(sessionUri, System.currentTimeMillis()) != null
+    }
+
+    internal fun clearHotReplayFailed(sessionUri: String) {
+        hotReplayFailedAtMs.remove(sessionUri)
+        hotReplayFailedFromSeq.remove(sessionUri)
+    }
+
     /**
      * Sessions whose incremental replay made the host close the relay, with the backlog (host-wide seqs since the
      * cached one) it had and when. A replay at least half that size goes straight to the subscribe path: device, one
@@ -547,8 +561,17 @@ class AhpSessionClient(
         }
     }
 
-    internal fun hotReplayRecentlyFailed(sessionUri: String): Boolean =
-        hotReplayFailedAtMs[sessionUri]?.let { System.currentTimeMillis() - it < HOT_REPLAY_FAILURE_BACKOFF_MS } == true
+    /**
+     * A replay of [sessionUri] failed lately from a seq at or after [cachedSeq]. A full load since then moved the cache
+     * past that seq: a replay from there is a different, small one (device: a chat cut off while 15k seqs behind still
+     * skipped its replay 7 min later, after an open had brought it up to date, for a full subscribe on every open).
+     */
+    internal fun hotReplayRecentlyFailed(sessionUri: String, cachedSeq: Long = 0L): Boolean {
+        val at = hotReplayFailedAtMs[sessionUri] ?: return false
+        if (System.currentTimeMillis() - at >= HOT_REPLAY_FAILURE_BACKOFF_MS) return false
+        val failedFrom = hotReplayFailedFromSeq[sessionUri] ?: return true
+        return cachedSeq <= failedFrom
+    }
 
     /** Last turn of the current chat that received an action, and when. */
     @Volatile internal var lastTurnActionId: String? = null
