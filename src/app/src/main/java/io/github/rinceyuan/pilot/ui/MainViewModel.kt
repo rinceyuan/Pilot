@@ -6594,7 +6594,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (st.isNetworkOffline) continue
                 val token = tokenStore.token?.takeIf { it.isNotBlank() } ?: break
                 val recent = synchronized(recentlyOpenedHostIds) { recentlyOpenedHostIds.toList() }
-                val hosts = (recent + ahpClient.preferredParkHostIds).distinct()
+                // A process started anew (background kill, update) knows no recent host, but its saved tickets do
+                // (device: the host used most needed the full handshake after an overnight-style restart).
+                val ticketed = ahpClient.reconnectTickets.entries.sortedByDescending { it.value.atMs }.map { it.key }
+                val hosts = (recent + ahpClient.preferredParkHostIds + ticketed).distinct()
                     .mapNotNull { id -> st.environments.firstOrNull { it.id == id && it.status == "online" && it.findAuthHpkeKey() != null } }
                     .take(HOST_KEEPALIVE_MAX_HOSTS)
                 for (env in hosts) {
