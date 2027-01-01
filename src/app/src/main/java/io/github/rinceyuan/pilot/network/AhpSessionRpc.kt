@@ -1048,6 +1048,10 @@ fun AhpSessionClient.dismissSteeringConsumedNotice() {
  */
 fun AhpSessionClient.cancelPendingMessage(id: String, kind: String = "queued"): Boolean {
     val chatUri = currentChatUri ?: return false
+    // While another chat is being attached its cached pending messages show already, but the subscription (and this
+    // uri) is still the previous chat's: the removal would go there, and the withdrawn text would be sent twice.
+    val shownChat = _state.value.chatUri
+    if (shownChat != null && shownChat != chatUri) return false
     val seq = nextTrackedClientSeq()
     val params = buildJsonObject {
         put("channel", chatUri)
