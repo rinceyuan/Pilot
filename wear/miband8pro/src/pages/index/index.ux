@@ -302,6 +302,9 @@ export default {
         cacheLoaded: false,
         savedList: '',
         savedAt: 0,
+        // A list that came within CACHE_SAVE_MS of the last save, written when that interval ends.
+        pendingList: '',
+        saveTimer: null,
         listIndex: 0,
         scrollTimer: null,
         // The open session's last state, to buzz when its turn ends or starts waiting for you.
@@ -358,6 +361,9 @@ export default {
     this.clearReplyTimer()
     if (rt.scrollTimer) clearTimeout(rt.scrollTimer)
     if (rt.pullTimer) clearTimeout(rt.pullTimer)
+    if (rt.saveTimer) clearTimeout(rt.saveTimer)
+    rt.saveTimer = null
+    if (rt.pendingList) this.writeList(rt.pendingList)
     delete RT[this.rtId]
   },
   onHide() {
@@ -731,14 +737,35 @@ export default {
       report('cache read failed ' + e)
     }
   },
-  /** Keeps the latest list for the next launch (at most every CACHE_SAVE_MS while it changes). */
+  /**
+   * Keeps the latest list for the next launch (at most every CACHE_SAVE_MS while it changes). A list inside that
+   * interval is written when it ends: dropped, the last update of a burst was never saved and the next launch showed
+   * the list from before it.
+   */
   saveList(items) {
     const rt = this.rt()
     const data = JSON.stringify(items)
-    const now = Date.now()
-    if (data === rt.savedList || (rt.savedAt && now - rt.savedAt < CACHE_SAVE_MS)) return
+    const wait = rt.savedAt ? CACHE_SAVE_MS - (Date.now() - rt.savedAt) : 0
+    if (data === rt.savedList || wait <= 0) {
+      rt.pendingList = ''
+      if (data !== rt.savedList) this.writeList(data)
+      return
+    }
+    rt.pendingList = data
+    if (!rt.saveTimer) {
+      rt.saveTimer = setTimeout(() => {
+        rt.saveTimer = null
+        const pending = rt.pendingList
+        rt.pendingList = ''
+        if (pending) this.writeList(pending)
+      }, wait)
+    }
+  },
+  writeList(data) {
+    const rt = this.rt()
+    if (data === rt.savedList) return
     rt.savedList = data
-    rt.savedAt = now
+    rt.savedAt = Date.now()
     try {
       storage.set({ key: CACHE_KEY, value: data })
     } catch (e) {
