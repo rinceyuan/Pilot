@@ -622,6 +622,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val backgroundStatusCheckedAt = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Boolean>>()
     private var lastCloudSessions: List<SessionSummary> = emptyList()
     private val lastHostDiscoveryAtMs = mutableMapOf<String, Long>()
+    /**
+     * Per host, what its last probe listed (ids, states, update times, titles, read bits) and the cooldown now in force.
+     * An unchanged list doubles the cooldown up to [HOST_DISCOVERY_MAX_COOLDOWN_MS]; any change resets it: device, 7
+     * online hosts were each probed every ~4.5 min (268 full handshakes in 2.8 h) while most of them listed nothing new.
+     */
+    private val hostDiscoveryBackoff = mutableMapOf<String, Pair<String, Long>>()
     /** In-flight discovery probe per host: a refresh landing mid-probe must not open a second handshake. */
     private val hostDiscoveryJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     @Volatile
@@ -1365,6 +1371,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (ev.archivedAt.isNullOrBlank() && (newState != null || newUpdatedAt != null)) {
                     latestSessions.filter { it.taskId == ev.taskId && (targetId == null || it.id == targetId) }
                         .forEach { feedSessionPatches[it.id] = FeedSessionPatch(newState, newUpdatedAt, nowMs) }
+                    // Activity on a host: its list (read bits, live sessions) is worth reading again at the base cooldown.
+                    latestSessions.filter { it.taskId == ev.taskId }.mapNotNull { it.environmentId }
+                        .forEach { hostDiscoveryBackoff.remove(it) }
                     feedSessionPatches.entries.removeIf { nowMs - it.value.atMs > 10 * 60_000L }
                 }
                 reconcileSessionAttention(latestSessions, latestEnvs, "feed")
@@ -1410,6 +1419,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (evt.isOnline) {
                     // A host that just came online must be re-probed on the next refresh despite the cooldown
                     lastHostDiscoveryAtMs.remove(evt.environmentId)
+        hostDiscoveryBackoff.remove(evt.environmentId)
                 }
                 _uiState.update { st ->
                     val updatedEnvs = st.environments.map { env ->
@@ -1974,6 +1984,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         backgroundStatusCheckedAt.clear()
         ahpClient.forgetPrewarmProbeClients()
         lastHostDiscoveryAtMs.clear()
+        hostDiscoveryBackoff.clear()
         _uiState.update {
             it.copy(
                 lastPinnedBgRefreshAtMs = 0L,
@@ -2025,6 +2036,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         feedSessionPatches.clear()
         pendingPinChanges.clear()
         lastHostDiscoveryAtMs.clear()
+        hostDiscoveryBackoff.clear()
         hostDiscoveryJobs.values.forEach { it.cancel() }
         hostDiscoveryJobs.clear()
         synchronized(attentionLock) {
@@ -2355,8 +2367,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val hasCache = discoveredHostSessions.containsKey(host.id)
                         // Each probe is a full tunnel + WebSocket + HPKE handshake; host online events and
                         // pull-to-refresh bypass this cooldown, routine refreshes reuse the cached host list.
-                        if (!forceHostDiscovery && hasCache && now - lastAt < HOST_DISCOVERY_COOLDOWN_MS) {
-                            Log.d(CONN_LOG_TAG, "host discovery skip ${host.id} (cooldown ${(now - lastAt) / 1000}s ago)")
+                        val cooldownMs = hostDiscoveryBackoff[host.id]?.second ?: HOST_DISCOVERY_COOLDOWN_MS
+                        if (!forceHostDiscovery && hasCache && now - lastAt < cooldownMs) {
+                            Log.d(CONN_LOG_TAG, "host discovery skip ${host.id} (cooldown ${(now - lastAt) / 1000}s ago of ${cooldownMs / 1000}s)")
                             continue
                         }
                         Log.d(
@@ -2384,6 +2397,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val hostSessions = runCatchingActive {
                                 ahpClient.discoverHostSessions(token, host)
                             }.getOrNull() ?: return@launch
+                            val signature = hostSessions
+                                .map { "${it.id}|${it.state}|${it.lastUpdatedAt}|${it.name}|${it.hostIsRead}" }
+                                .sorted().joinToString("\n")
+                            val previous = hostDiscoveryBackoff[host.id]
+                            hostDiscoveryBackoff[host.id] = signature to if (previous?.first == signature) {
+                                (previous.second * 2).coerceAtMost(HOST_DISCOVERY_MAX_COOLDOWN_MS)
+                            } else HOST_DISCOVERY_COOLDOWN_MS
                             // This reading is newer than a title remembered from an earlier visit of the chat, which
                             // would otherwise keep showing the name the session had before a rename on the PC.
                             hostSessions.forEach { hs ->
@@ -6329,6 +6349,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             discoveredHostSessions.remove(envId)
             hostListFetchedAtMs.remove(envId)
             lastHostDiscoveryAtMs.remove(envId)
+        hostDiscoveryBackoff.remove(envId)
             lastPrewarmAtByHost.remove(envId)
             synchronized(recentlyOpenedHostIds) { recentlyOpenedHostIds.remove(envId) }
             if (readOnlyAwaitingHostId == envId) readOnlyAwaitingHostId = null
@@ -7153,6 +7174,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val WEAR_LAUNCH_PUSH_TRIES = 20
         private const val MAX_RECENT_PREWARM_HOSTS = 2
         private const val HOST_DISCOVERY_COOLDOWN_MS = 180_000L
+        private const val HOST_DISCOVERY_MAX_COOLDOWN_MS = 15 * 60_000L
         private const val HOST_DISCOVERY_STAGGER_MS = 700L
         private const val MODEL_CATALOG_RETRY_DELAY_MS = 2_000L
         /** A stop the host neither confirms nor refuses within this long means the turn was not running there. */
