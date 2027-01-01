@@ -705,7 +705,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 delay(COMPLETED_ALERT_SETTLE_MS)
                 pendingCompletedAlerts.remove(sid)
                 if (_uiState.value.attentionSessions[sid] != SessionAttention.COMPLETED || attentionChangedAtMs[sid] != since) {
-                    diagnosticsLog.record("Attention", "completed alert dropped ${sid.take(8)}: it ran again within ${COMPLETED_ALERT_SETTLE_MS / 1000}s")
+                    diagnosticsLog.record(
+                        "Attention",
+                        "completed alert dropped ${sid.take(8)}: now ${_uiState.value.attentionSessions[sid]} within ${COMPLETED_ALERT_SETTLE_MS / 1000}s (running again or read)"
+                    )
                     return@launch
                 }
                 osAlert?.let(::postCrossHostAlert)
@@ -3383,6 +3386,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadCloudHistory() {
         val token = tokenStore.token ?: return
+        // Downloads that added nothing came seconds after an open, with no record of what started them.
+        diagnosticsLog.record("ChatPerf", "cloud history load tapped session=${liveState.value.sessionUri} lag=${liveState.value.cloudHistoryLag != null}")
         ahpClient.retryCloudHistoryBackfill(token, _uiState.value.activeSessionSummary?.taskId)
     }
 
