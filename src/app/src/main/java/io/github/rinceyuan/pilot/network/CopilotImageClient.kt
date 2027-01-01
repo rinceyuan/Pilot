@@ -1,6 +1,10 @@
 package io.github.rinceyuan.pilot.network
 
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -9,6 +13,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -124,10 +129,24 @@ class CopilotImageClient(
         executeImageRequest(req, op = "edit")
     }
 
-    private fun executeImageRequest(req: Request, op: String): ByteArray {
+    // The blocking call ignores coroutine cancellation (logout, closing the job) and would run for up to
+    // its 120 s timeout: cancel the OkHttp call when the coroutine is cancelled.
+    private suspend fun executeImageRequest(req: Request, op: String): ByteArray = coroutineScope {
+        val call = http.newCall(req)
+        val canceller = launch(start = CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { call.cancel() }
+        }
+        try {
+            executeBlocking(call, op)
+        } finally {
+            canceller.cancel()
+        }
+    }
+
+    private fun executeBlocking(call: Call, op: String): ByteArray {
         val startedAt = System.currentTimeMillis()
         try {
-            http.newCall(req).execute().use { resp ->
+            call.execute().use { resp ->
                 val headersAt = System.currentTimeMillis()
                 val raw = resp.body.string()
                 val bodyDoneAt = System.currentTimeMillis()

@@ -233,9 +233,10 @@ class HostExtrasParsingTest {
         var view = TerminalViewState(uri = "ahp-terminal:/t1", output = "a")
         view = AhpTerminalParser.reduceTerminal(view, obj("""{"type":"terminal/data","data":"bc"}"""))
         assertEquals("abc", view.output)
-        view = AhpTerminalParser.reduceTerminal(view, obj("""{"type":"terminal/exited","exitCode":3}"""))
+        view = AhpTerminalParser.reduceTerminal(view, obj("""{"type":"terminal/exited","exitCode":3221225786}"""))
         assertFalse(view.running)
-        assertEquals(3, view.exitCode)
+        // cmd after Ctrl+C: 0xC000013A, beyond Int.
+        assertEquals(3221225786L, view.exitCode)
         view = AhpTerminalParser.reduceTerminal(view, obj("""{"type":"terminal/cleared"}"""))
         assertEquals("", view.output)
     }
@@ -245,14 +246,15 @@ class HostExtrasParsingTest {
         val view = AhpTerminalParser.parseTerminalSnapshot(
             "ahp-terminal:/t1",
             obj(
-                """{"title":"pwsh","content":[{"type":"unclassified","value":"hello\n"},
+                """{"title":"pwsh","content":[{"type":"unclassified","value":"PS> ls\n"},
                 {"type":"command","commandId":"c1","commandLine":"ls","output":"x\n","timestamp":1,"isComplete":true}],
                 "lifecycle":{"status":"exited","exitCode":0},"claim":{"kind":"client","clientId":"me"}}"""
             ),
             "fallback"
         )
         assertEquals("pwsh", view.title)
-        assertEquals("hello\n$ ls\nx\n", view.output)
+        // The typed line is already in the stream: a command part adds only its output.
+        assertEquals("PS> ls\nx\n", view.output)
         assertFalse(view.running)
         assertEquals("me", view.claimClientId)
     }

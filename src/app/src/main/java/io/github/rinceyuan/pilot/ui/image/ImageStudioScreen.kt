@@ -162,6 +162,26 @@ fun ImageStudioScreen(
     val promptFocusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
 
+    val galleryContext = androidx.compose.ui.platform.LocalContext.current
+    var pendingGallerySave by remember { mutableStateOf<ByteArray?>(null) }
+    val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+        // Denied: the save still runs and reports the missing permission.
+        pendingGallerySave?.let(onSaveToGallery)
+        pendingGallerySave = null
+    }
+    val saveToGallery: (ByteArray) -> Unit = { bytes ->
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                galleryContext, android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingGallerySave = bytes
+            storagePermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        } else {
+            onSaveToGallery(bytes)
+        }
+    }
+
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -629,7 +649,7 @@ fun ImageStudioScreen(
                         canSendToActiveChat = canSendToActiveChat,
                         activeChatTitle = activeChatTitle,
                         onPreview = { bytes -> previewBytes = bytes },
-                        onSave = onSaveToGallery,
+                        onSave = saveToGallery,
                         onContinueEdit = {
                             turn.resultBytes?.let { bytes ->
                                 onAddReferenceImage(bytes, turn.prompt.take(12))
@@ -972,15 +992,24 @@ internal fun savePngToGallery(context: Context, bytes: ByteArray): Result<String
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
     }
-    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        ?: error("无法创建相册条目")
-    resolver.openOutputStream(uri)?.use { out ->
-        out.write(bytes)
-        out.flush()
-    } ?: error("无法写入相册文件")
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-        resolver.update(uri, done, null, null)
+    val uri = try {
+        resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+    } catch (e: SecurityException) {
+        error("没有存储权限，无法保存到相册")
+    } ?: error("无法创建相册条目")
+    try {
+        resolver.openOutputStream(uri)?.use { out ->
+            out.write(bytes)
+            out.flush()
+        } ?: error("无法写入相册文件")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+        }
+    } catch (e: Exception) {
+        // Otherwise an empty (or forever pending) entry stays in the gallery.
+        runCatching { resolver.delete(uri, null, null) }
+        throw e
     }
     filename
 }

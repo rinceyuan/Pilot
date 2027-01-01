@@ -320,6 +320,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     private val imageStudioStore = io.github.rinceyuan.pilot.data.ImageStudioStore(application)
     private var imageStudioLoaded = false
+    private var imageStudioPersistReady = false
+    private val imageStudioSaveVersion = java.util.concurrent.atomic.AtomicLong()
     private var imageStudioJob: Job? = null
     private val aiRefinedQuickPhraseMeta = mutableMapOf<String, Pair<Int, Long>>() // sessionKey -> (turnCount, timestampMs)
     private var aiQuickPhraseJob: Job? = null
@@ -1795,9 +1797,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // The code is dead now (expired / denied / polling gave up): drop it so the login button comes back.
                 _uiState.update {
                     it.copy(
                         isAuthLoading = false,
+                        deviceCode = null,
                         authError = e.message ?: "登录失败"
                     )
                 }
@@ -1836,6 +1840,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun completeLoginWithToken(token: String, clientId: String) {
         val user = api.getCurrentUser(token)
+        if (!tokenStore.login.equals(user.login, ignoreCase = true)) {
+            // Reaching the login screen without logout() (unreadable token, legacy client id) keeps the previous
+            // owner's encrypted transcripts, image boards and prefs; none of it may carry over to another account.
+            tokenStore.clear()
+            ahpClient.clearSessionSnapshotCache()
+            imageStudioJob?.cancel()
+            imageStudioLoaded = false
+            imageStudioPersistReady = false
+            withContext(Dispatchers.IO) { imageStudioStore.clearAll() }
+        }
         tokenStore.saveSession(token, user, clientId)
         _uiState.update {
             it.copy(
@@ -1955,6 +1969,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         completionJob?.cancel()
         imageStudioJob?.cancel()
         imageStudioLoaded = false
+        imageStudioPersistReady = false
         imageStudioStore.clearAll()
         directoryJob?.cancel()
         attachJob?.cancel()
@@ -4677,11 +4692,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             snapshotToSave = nextSessions
             st.copy(imageStudio = ensured.copy(sessions = nextSessions, activeSessionId = updated.id))
         }
-        if (persist) {
-            snapshotToSave?.let { list ->
-                viewModelScope.launch(Dispatchers.IO) { imageStudioStore.saveAll(list) }
-            }
-        }
+        if (persist) snapshotToSave?.let(::persistImageStudio)
+    }
+
+    /**
+     * Saves only after the stored history was read: a save replaces the whole index and deletes blobs it doesn't
+     * list, so one made before the load finished (or after it failed) would wipe every other board.
+     */
+    private fun persistImageStudio(list: List<io.github.rinceyuan.pilot.ui.image.ImageStudioSession>) {
+        if (!imageStudioPersistReady) return
+        val version = imageStudioSaveVersion.incrementAndGet()
+        viewModelScope.launch(Dispatchers.IO) { imageStudioStore.saveAll(list, version) }
     }
 
     fun openImageStudio(sessionId: String? = null) {
@@ -4702,20 +4723,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             imageStudioLoaded = true
             viewModelScope.launch {
                 val loaded = withContext(Dispatchers.IO) { imageStudioStore.loadAll() }
+                if (loaded == null) {
+                    _uiState.update { st ->
+                        val (ensured, _) = ensureStudioSession(st.imageStudio)
+                        st.copy(imageStudio = ensured, toastMessage = "生图历史读取失败；为免覆盖旧记录，本次改动不会保存")
+                    }
+                    return@launch
+                }
+                var mergedToSave: List<io.github.rinceyuan.pilot.ui.image.ImageStudioSession>? = null
                 _uiState.update { st ->
-                    if (st.imageStudio.sessions.isNotEmpty()) st
-                    else if (loaded.isNotEmpty()) {
-                        st.copy(
-                            imageStudio = st.imageStudio.copy(
-                                sessions = loaded,
-                                activeSessionId = sessionId?.takeIf { id -> loaded.any { it.id == id } } ?: loaded.first().id
-                            )
-                        )
-                    } else {
+                    // Boards touched while the history was loading stay; the loaded ones are added, not dropped.
+                    val touched = st.imageStudio.sessions.filter { it.turns.isNotEmpty() || it.references.isNotEmpty() }
+                    val touchedIds = touched.mapTo(HashSet()) { it.id }
+                    val merged = touched + loaded.filterNot { it.id in touchedIds }
+                    if (touched.isNotEmpty()) mergedToSave = merged
+                    if (merged.isEmpty()) {
                         val (ensured, _) = ensureStudioSession(st.imageStudio)
                         st.copy(imageStudio = ensured)
+                    } else {
+                        val preferred = sessionId ?: st.imageStudio.activeSessionId
+                        st.copy(
+                            imageStudio = st.imageStudio.copy(
+                                sessions = merged,
+                                activeSessionId = preferred?.takeIf { id -> merged.any { it.id == id } } ?: merged.first().id
+                            )
+                        )
                     }
                 }
+                imageStudioPersistReady = true
+                mergedToSave?.let(::persistImageStudio)
             }
         } else {
             _uiState.update { st ->
@@ -4786,9 +4822,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             snapshotToSave = nextStudio.sessions
             st.copy(imageStudio = nextStudio)
         }
-        snapshotToSave?.let { list ->
-            viewModelScope.launch(Dispatchers.IO) { imageStudioStore.saveAll(list) }
-        }
+        snapshotToSave?.let(::persistImageStudio)
     }
 
     fun closeImageStudio() {
@@ -4809,10 +4843,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val cr = getApplication<Application>().contentResolver
                     val raw = cr.openInputStream(uri)?.use { it.readBytes() }
                         ?: error("无法读取所选图片")
-                    val bmp = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size)
-                        ?: error("图片解码失败")
                     // Downscale to <= 1024px JPEG 88% so 4G upload stays ~150KB instead of multi-MB lossless PNG
                     val maxEdge = 1024
+                    val bmp = decodeUprightPhoto(raw, maxEdge) ?: error("图片解码失败")
                     val scaled = if (bmp.width > maxEdge || bmp.height > maxEdge) {
                         val scale = maxEdge.toFloat() / maxOf(bmp.width, bmp.height).toFloat()
                         android.graphics.Bitmap.createScaledBitmap(
@@ -4835,6 +4868,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(toastMessage = err.message ?: "读取参考图失败") }
             }
         }
+    }
+
+    /**
+     * Decodes a photo upright (camera photos often keep the rotation only in EXIF, which re-encoding drops) and
+     * without first allocating its full resolution (a 50 MP photo is ~200 MB as a bitmap).
+     */
+    private fun decodeUprightPhoto(raw: ByteArray, maxEdge: Int): android.graphics.Bitmap? {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            val source = android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(raw))
+            return android.graphics.ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                val longest = maxOf(info.size.width, info.size.height)
+                if (longest > maxEdge) {
+                    val scale = maxEdge.toFloat() / longest
+                    decoder.setTargetSize(
+                        (info.size.width * scale).toInt().coerceAtLeast(1),
+                        (info.size.height * scale).toInt().coerceAtLeast(1)
+                    )
+                }
+            }
+        }
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdge) sample *= 2
+        val decoded = android.graphics.BitmapFactory.decodeByteArray(
+            raw, 0, raw.size, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        ) ?: return null
+        val degrees = runCatching {
+            when (android.media.ExifInterface(java.io.ByteArrayInputStream(raw)).getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_NORMAL
+            )) {
+                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+        }.getOrDefault(0f)
+        if (degrees == 0f) return decoded
+        val rotated = android.graphics.Bitmap.createBitmap(
+            decoded, 0, 0, decoded.width, decoded.height, android.graphics.Matrix().apply { postRotate(degrees) }, true
+        )
+        if (rotated !== decoded) decoded.recycle()
+        return rotated
     }
 
     private fun detectImageMime(bytes: ByteArray): String =
@@ -4931,21 +5008,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         imageStudioJob?.cancel()
         imageStudioJob = viewModelScope.launch {
-            val result = runCatching {
-                if (refs.isNotEmpty()) {
-                    imageClient.editImages(
-                        token = token,
-                        prompt = effectivePrompt,
-                        sourceImages = refs.map { it.bytes to it.mimeType },
-                        size = aspect.apiSize
-                    )
-                } else {
-                    imageClient.generateImage(
-                        token = token,
-                        prompt = effectivePrompt,
-                        size = aspect.apiSize
-                    )
+            val result = try {
+                runCatchingActive {
+                    if (refs.isNotEmpty()) {
+                        imageClient.editImages(
+                            token = token,
+                            prompt = effectivePrompt,
+                            sourceImages = refs.map { it.bytes to it.mimeType },
+                            size = aspect.apiSize
+                        )
+                    } else {
+                        imageClient.generateImage(
+                            token = token,
+                            prompt = effectivePrompt,
+                            size = aspect.apiSize
+                        )
+                    }
                 }
+            } catch (e: CancellationException) {
+                // Only this turn stops; isGenerating belongs to whatever runs now (a newer generation, or none).
+                _uiState.update { st ->
+                    st.copy(imageStudio = st.imageStudio.copy(sessions = st.imageStudio.sessions.map { sess ->
+                        if (sess.id != targetSessionId) sess
+                        else sess.copy(turns = sess.turns.map { t ->
+                            if (t.id == turnId && t.isLoading) t.copy(isLoading = false, errorMessage = "已取消") else t
+                        })
+                    }))
+                }
+                throw e
             }
             var snapshotToSave: List<io.github.rinceyuan.pilot.ui.image.ImageStudioSession>? = null
             _uiState.update { st ->
@@ -4966,9 +5056,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val newResultRef = io.github.rinceyuan.pilot.ui.image.StudioReferenceImage(
                                 bytes = outBytes,
                                 mimeType = detectImageMime(outBytes),
-                                label = "当前版本"
+                                label = STUDIO_RESULT_LABEL
                             )
-                            val base = if (sess.references.size >= 2) sess.references.dropLast(1) else sess.references
+                            // Only a previous result is replaced; the user's own photos all stay.
+                            val base = if (sess.references.size >= 2 && sess.references.last().label == STUDIO_RESULT_LABEL) {
+                                sess.references.dropLast(1)
+                            } else {
+                                sess.references
+                            }
                             (base + newResultRef).takeLast(4)
                         } else {
                             sess.references
@@ -4994,9 +5089,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 )
             }
-            snapshotToSave?.let { list ->
-                withContext(Dispatchers.IO) { imageStudioStore.saveAll(list) }
-            }
+            snapshotToSave?.let(::persistImageStudio)
             val outBytes = result.getOrNull()
             if (outBytes != null && (_uiState.value.screen != AppScreen.IMAGE_STUDIO || !PinnedSessionRefreshWorker.isForegroundAppActive)) {
                 postImageStudioCompletedNotification(
@@ -6977,6 +7070,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val AUTO_RECONNECT_MAX_ATTEMPTS = 8
+        /** Label of the reference an edit's result is put in as (the next edit replaces it). */
+        private const val STUDIO_RESULT_LABEL = "当前版本"
         // Sockets (live chat and parked hosts) survive a short lock: unlocking within it switches at once instead of
         // redoing every handshake (3.5-5 s each). 15 s was shorter than a glance at a notification.
         private const val SCREEN_OFF_SUSPEND_DELAY_MS = 120_000L

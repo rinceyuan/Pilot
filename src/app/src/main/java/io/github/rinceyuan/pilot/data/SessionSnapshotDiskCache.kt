@@ -38,19 +38,26 @@ class SessionSnapshotDiskCache internal constructor(
     // write the transcript back afterwards (logout wiped it, then the in-flight save restored it).
     private var clearGeneration = 0L
     private val evictGeneration = HashMap<String, Long>()
+    // Saves run concurrently on a pool: a big save requested first can finish last. Each request gets a ticket;
+    // the file keeps the newest request's copy (e.g. a dropped replay seq must not be written back by an older save).
+    private var nextTicket = 0L
+    private val writtenTicket = HashMap<String, Long>()
+
+    internal data class WriteGeneration(val clear: Long, val evict: Long, val ticket: Long)
 
     /** Capture synchronously when the save is requested; the save itself runs later on a pool thread. */
-    internal fun writeGeneration(sessionUri: String): Pair<Long, Long> = synchronized(lock) {
-        clearGeneration to (evictGeneration[sessionUri] ?: 0L)
+    internal fun writeGeneration(sessionUri: String): WriteGeneration = synchronized(lock) {
+        WriteGeneration(clearGeneration, evictGeneration[sessionUri] ?: 0L, ++nextTicket)
     }
 
     internal fun save(
         snapshot: CachedSessionSnapshot,
-        generation: Pair<Long, Long> = writeGeneration(snapshot.sessionUri)
+        generation: WriteGeneration = writeGeneration(snapshot.sessionUri)
     ) {
         val activeCipher = cipher ?: return // Fail-closed: never persist plaintext transcripts
         if (snapshot.sessionUri.isBlank() || snapshot.turns.isEmpty()) return
-        val (startClearGen, startEvictGen) = generation
+        val startClearGen = generation.clear
+        val startEvictGen = generation.evict
 
         // Agentic chats with many large tool calls overflow the file cap at full fidelity; shrink tool payloads
         // and the turn count instead of dropping the snapshot (a missing one forces a full multi-MB resubscribe).
@@ -86,6 +93,8 @@ class SessionSnapshotDiskCache internal constructor(
 
         synchronized(lock) {
             if (clearGeneration != startClearGen || (evictGeneration[snapshot.sessionUri] ?: 0L) != startEvictGen) return
+            if ((writtenTicket[snapshot.sessionUri] ?: 0L) > generation.ticket) return
+            writtenTicket[snapshot.sessionUri] = generation.ticket
             runCatching {
                 if (!cacheDir.exists()) cacheDir.mkdirs()
                 val target = fileForSession(snapshot.sessionUri)

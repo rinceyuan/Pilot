@@ -206,6 +206,7 @@ fun AhpSessionClient.takeOverTerminal(): Boolean {
         }
     }
     if (!sent) return false
+    claimBeforeTakeover = Triple(uri, view.claimKind, view.claimClientId)
     _state.update { s ->
         if (s.terminalView.uri != uri) s
         else s.copy(terminalView = s.terminalView.copy(claimKind = "client", claimClientId = clientId, selfClientId = clientId))
@@ -233,6 +234,21 @@ fun AhpSessionClient.closeTerminal() {
     pendingExtraActions.remove(uri)
     runCatching { rpcNotify("unsubscribe", buildJsonObject { put("channel", uri) }) }
     _state.update { it.copy(terminalView = TerminalViewState()) }
+}
+
+/**
+ * Runs while the socket being parked is still current. The open terminal and the automations list belong to that
+ * host; left subscribed, the parked socket keeps receiving (and acking) their output until it is closed.
+ */
+internal fun AhpSessionClient.releaseExtraChannelsForPark() {
+    if (_state.value.terminalView.uri != null || wantedTerminal != null) closeTerminal()
+    if (automationsWanted || _state.value.automations.subscribed) {
+        pendingExtraActions.remove(AUTOMATIONS_CHANNEL)
+        runCatching { rpcNotify("unsubscribe", buildJsonObject { put("channel", AUTOMATIONS_CHANNEL) }) }
+        // An open sheet (host chip switched) re-subscribes on the new host; the old host's entries must not stay
+        // listed there with buttons that would send their addresses to the new host.
+        _state.update { it.copy(automations = AutomationsState(loading = automationsWanted)) }
+    }
 }
 
 /**
@@ -343,6 +359,8 @@ suspend fun AhpSessionClient.openAutomations(expectedGeneration: Long? = null) {
                 s.copy(
                     automations = s.automations.copy(
                         loading = false,
+                        subscribed = false,
+                        entries = emptyList(),
                         unsupported = unsupported,
                         error = if (unsupported) null else e.message ?: "无法加载自动化任务"
                     )
@@ -369,7 +387,8 @@ fun AhpSessionClient.closeAutomations() {
     if (current.subscribed || (wasWanted && !current.unsupported)) {
         runCatching { rpcNotify("unsubscribe", buildJsonObject { put("channel", AUTOMATIONS_CHANNEL) }) }
     }
-    if (current.subscribed || current.loading) _state.update { it.copy(automations = AutomationsState()) }
+    // Also after a failed open: late automation/set actions may have filled entries the next sheet would show.
+    _state.update { it.copy(automations = AutomationsState()) }
 }
 
 suspend fun AhpSessionClient.runAutomationNow(automationUri: String) {
@@ -495,11 +514,9 @@ internal object AhpTerminalParser {
         val content = (state["content"] as? JsonArray).orEmpty().joinToString("") { el ->
             val p = el as? JsonObject ?: return@joinToString ""
             when (p["type"]?.jsonPrimitive?.contentOrNull) {
-                "command" -> {
-                    val line = p["commandLine"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val out = p["output"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    "$ $line\n$out"
-                }
+                // The raw VT stream already holds the typed command line before the command part (spec:
+                // `content.map(p => p.type === 'command' ? p.output : p.value).join('')`).
+                "command" -> p["output"]?.jsonPrimitive?.contentOrNull.orEmpty()
                 else -> p["value"]?.jsonPrimitive?.contentOrNull.orEmpty()
             }
         }
@@ -510,7 +527,7 @@ internal object AhpTerminalParser {
             title = state["title"]?.jsonPrimitive?.contentOrNull?.ifBlank { null } ?: fallbackTitle,
             output = content.takeLast(MAX_TERMINAL_CHARS),
             running = lifecycle?.get("status")?.jsonPrimitive?.contentOrNull != "exited",
-            exitCode = lifecycle?.get("exitCode")?.jsonPrimitive?.intOrNull,
+            exitCode = lifecycle?.get("exitCode")?.jsonPrimitive?.longOrNull,
             claimKind = claim?.get("kind")?.jsonPrimitive?.contentOrNull,
             claimClientId = claim?.get("clientId")?.jsonPrimitive?.contentOrNull,
             isPty = state["isPty"]?.jsonPrimitive?.booleanOrNull ?: true
@@ -524,7 +541,8 @@ internal object AhpTerminalParser {
                 view.copy(output = (view.output + data).takeLast(MAX_TERMINAL_CHARS))
             }
             "terminal/cleared" -> view.copy(output = "")
-            "terminal/exited" -> view.copy(running = false, exitCode = action["exitCode"]?.jsonPrimitive?.intOrNull)
+            // Windows exit codes are DWORDs (Ctrl+C in cmd: 0xC000013A), beyond Int.
+            "terminal/exited" -> view.copy(running = false, exitCode = action["exitCode"]?.jsonPrimitive?.longOrNull)
             "terminal/titleChanged" -> view.copy(title = action["title"]?.jsonPrimitive?.contentOrNull ?: view.title)
             "terminal/claimed" -> {
                 val claim = action["claim"] as? JsonObject

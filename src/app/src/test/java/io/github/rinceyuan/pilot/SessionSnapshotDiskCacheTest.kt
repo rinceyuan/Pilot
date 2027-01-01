@@ -134,6 +134,22 @@ class SessionSnapshotDiskCacheTest {
     }
 
     @Test
+    fun anOlderSaveFinishingLast_doesNotOverwriteTheNewerOne() {
+        val dir = tempFolder.newFolder("cache-order")
+        val cache = SessionSnapshotDiskCache(cacheDir = dir, cipher = FakeAeadCipher())
+        val uri = "ahp-session:/s1"
+        val turns = listOf(ChatTurn(id = "t1", userText = "a"))
+        // Requested in this order (a big save, then dropping its failed replay seq); run on a pool, the
+        // second one can finish first.
+        val older = cache.writeGeneration(uri)
+        val newer = cache.writeGeneration(uri)
+        cache.save(makeSnapshot(uri, turns, lastServerSeq = 0L), newer)
+        cache.save(makeSnapshot(uri, turns, lastServerSeq = 900L), older)
+
+        assertEquals(0L, cache.load(uri)!!.lastServerSeq)
+    }
+
+    @Test
     fun failClosed_writesNothingWhenCipherIsUnavailable() {
         val dir = tempFolder.newFolder("cache-no-cipher")
         val cache = SessionSnapshotDiskCache(cacheDir = dir, cipher = null)

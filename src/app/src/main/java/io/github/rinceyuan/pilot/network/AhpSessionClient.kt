@@ -288,6 +288,8 @@ class AhpSessionClient(
     /** Bumped by closeTerminal(); a createTerminal that finishes after the sheet closed must not open it. */
     @Volatile internal var terminalOpenGeneration = 0L
     @Volatile internal var automationsWanted = false
+    /** Terminal uri and its claim (kind, clientId) before our optimistic takeover; restored if the host refuses it. */
+    @Volatile internal var claimBeforeTakeover: Triple<String, String?, String?>? = null
     /** Bumped by closeAutomations(); an open that started before the sheet closed must not subscribe. */
     @Volatile internal var automationsOpenGeneration = 0L
     internal val lastCursorReplyMs = ConcurrentHashMap<String, Long>()
@@ -2376,7 +2378,8 @@ class AhpSessionClient(
         // run while the CPU sleeps (device: kept sockets were reused 7-14 min later in ~2.5 s). The parking time
         // limit still closes them.
         // The chat stays on screen: its cloud history download (a one-shot REST transfer) keeps going.
-        if (webSocket != null && connectedEnvId != null) parkCurrentSocket(keepHistoryBackfill = true)
+        // The same chat (and its open terminal) stays on screen: keep the sheets' channels for the resume.
+        if (webSocket != null && connectedEnvId != null) parkCurrentSocket(keepHistoryBackfill = true, releaseExtraChannels = false)
         parkedPool.values.sortedByDescending { it.parkedAtMs }.drop(SCREEN_OFF_PARKED_KEEP)
             .forEach { closeParked(it, "screen off") }
         stopAhpKeepAliveTimer()
@@ -2564,14 +2567,18 @@ class AhpSessionClient(
         _state.update { it.copy(hostActiveSessionUris = it.hostActiveSessionUris - envId) }
     }
 
-    /** Detaches the current authenticated socket into [parkedPool] instead of closing it. */
-    internal fun parkCurrentSocket(keepHistoryBackfill: Boolean = false): Boolean {
+    /**
+     * Detaches the current authenticated socket into [parkedPool] instead of closing it. [releaseExtraChannels]:
+     * the open terminal / automations belong to this host and go when another host takes over.
+     */
+    internal fun parkCurrentSocket(keepHistoryBackfill: Boolean = false, releaseExtraChannels: Boolean = true): Boolean {
         val ws = webSocket ?: return false
         val envId = connectedEnvId ?: return false
         val group = toHostGroup ?: return false
         val env = lastAuthEnv?.takeIf { it.id == envId } ?: return false
         if (authGap.value || maxParkedConnections <= 0 || ws === authLostSocket) return false
         if (currentSessionUri != null) unsubscribeCurrent(keepHistoryBackfill = keepHistoryBackfill)
+        if (releaseExtraChannels) releaseExtraChannelsForPark()
         parkedPool[envId]?.let { closeParked(it, "replaced") }
         discardReplayGate()
         stopAhpKeepAliveTimer()
@@ -3818,6 +3825,16 @@ class AhpSessionClient(
                 val seq = (origin?.get("clientSeq") ?: params["clientSeq"])?.jsonPrimitive?.longOrNull
                 val rollback = seq?.let { synchronized(configRollbacks) { configRollbacks.remove(it) } }
                 if (rollback != null) undoRejectedConfig(rollback)
+            }
+            if (action["type"]?.jsonPrimitive?.contentOrNull == "terminal/claimed") {
+                // A refused takeover left the terminal looking writable; typed input would be dropped silently.
+                claimBeforeTakeover?.takeIf { it.first == channel }?.let { (uri, kind, clientId) ->
+                    claimBeforeTakeover = null
+                    _state.update { s ->
+                        if (s.terminalView.uri != uri) s
+                        else s.copy(terminalView = s.terminalView.copy(claimKind = kind, claimClientId = clientId))
+                    }
+                }
             }
             val rejectedSendId = when (action["type"]?.jsonPrimitive?.contentOrNull) {
                 "chat/turnStarted" -> action["turnId"]?.jsonPrimitive?.contentOrNull

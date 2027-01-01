@@ -96,7 +96,7 @@ data class TerminalViewState(
     val title: String = "",
     val output: String = "",
     val running: Boolean = true,
-    val exitCode: Int? = null,
+    val exitCode: Long? = null,
     val claimClientId: String? = null,
     val claimKind: String? = null,
     /** False for pipe-backed shells, which need `\n` (a bare `\r` never ends the line). */

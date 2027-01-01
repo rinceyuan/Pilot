@@ -533,7 +533,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
 internal fun AhpSessionClient.commitPrewarmedSnapshot(
     snapshot: CachedSessionSnapshot,
     expectedMemGen: Long,
-    diskGeneration: Pair<Long, Long>?,
+    diskGeneration: io.github.rinceyuan.pilot.data.SessionSnapshotDiskCache.WriteGeneration?,
     writeDisk: Boolean = true,
     probeStartedAtMs: Long = 0L
 ): Boolean {
@@ -553,7 +553,9 @@ internal fun AhpSessionClient.commitPrewarmedSnapshot(
     if (!committed) return false
     val disk = snapshotDiskCache
     if (writeDisk && disk != null && snapshot.turns.isNotEmpty()) {
-        val gen = diskGeneration ?: disk.writeGeneration(snapshot.sessionUri)
+        // Clear/evict checks still count from the probe's start; the ticket orders this save among those requested now.
+        val now = disk.writeGeneration(snapshot.sessionUri)
+        val gen = diskGeneration?.copy(ticket = now.ticket) ?: now
         backfillScope.launch {
             disk.save(snapshot, gen)
         }

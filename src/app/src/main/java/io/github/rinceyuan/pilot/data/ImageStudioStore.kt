@@ -19,6 +19,9 @@ class ImageStudioStore(context: Context) {
     private val blobsDir = File(rootDir, "blobs")
     private val indexFile = File(rootDir, "sessions.json")
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    // Saves run on pool threads: they share the tmp file and each sweeps blobs by its own list.
+    private val ioLock = Any()
+    private var savedVersion = 0L
 
     @Serializable
     private data class StoredRef(
@@ -55,7 +58,10 @@ class ImageStudioStore(context: Context) {
         val referenceLabel: String? = null
     )
 
-    fun loadAll(): List<ImageStudioSession> = runCatching {
+    /** Null when the history exists but could not be read: callers must then not save over it. */
+    fun loadAll(): List<ImageStudioSession>? = synchronized(ioLock) { loadAllLocked() }
+
+    private fun loadAllLocked(): List<ImageStudioSession>? = try {
         if (!indexFile.exists()) return emptyList()
         val stored = json.decodeFromString<List<StoredSession>>(indexFile.readText())
         stored.sortedByDescending { it.updatedAtMs }.take(MAX_SESSIONS).map { s ->
@@ -97,9 +103,16 @@ class ImageStudioStore(context: Context) {
                 references = sessionRefs
             )
         }
-    }.getOrDefault(emptyList())
+    } catch (e: Throwable) {
+        // Includes OutOfMemoryError from reading every blob.
+        if (e is VirtualMachineError && e !is OutOfMemoryError) throw e
+        null
+    }
 
-    fun saveAll(sessions: List<ImageStudioSession>) {
+    /** [version] orders saves requested in sequence; an older one landing later is dropped. */
+    fun saveAll(sessions: List<ImageStudioSession>, version: Long) = synchronized(ioLock) {
+        if (version < savedVersion) return@synchronized
+        savedVersion = version
         runCatching {
             rootDir.mkdirs()
             blobsDir.mkdirs()
@@ -155,7 +168,7 @@ class ImageStudioStore(context: Context) {
         }
     }
 
-    fun clearAll() {
+    fun clearAll() = synchronized(ioLock) {
         runCatching { rootDir.deleteRecursively() }
     }
 
@@ -174,7 +187,9 @@ class ImageStudioStore(context: Context) {
     private fun readBlob(name: String?): ByteArray? {
         if (name.isNullOrBlank()) return null
         val file = File(blobsDir, name)
-        return if (file.exists()) runCatching { file.readBytes() }.getOrNull() else null
+        // A blob that exists but can't be read (I/O error, OOM) fails the whole load: treated as missing, the next
+        // save would drop it from the index and delete the file.
+        return if (file.exists()) file.readBytes() else null
     }
 
     companion object {
