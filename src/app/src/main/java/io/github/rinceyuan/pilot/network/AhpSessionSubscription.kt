@@ -550,8 +550,13 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
                 val missing = if (hostRestarted) (reportedMissing + sessionUri + chatUri).distinct() else reportedMissing
                 if (chatUri in missing && shouldUseLightweightAttach(chatUri)) {
                     discardReplayGate(gateToken)
-                    runCatching { ws.close(1000, "heavy/oversized chat missing in fast reconnect") }
-                    closeSocketInternal()
+                    // The socket is open and authenticated: the caller's lightweight attach reuses it. Closing it
+                    // redid the whole handshake (device: 3.2 s of a 21 s open). The same seq fails a hot replay too.
+                    hotReplayFailedAtMs[sessionUri] = System.currentTimeMillis()
+                    onDiagEvent?.invoke(
+                        "AhpPerf",
+                        "fastReconnect fallback env=${env.id}: heavy chat missing from seq=$prevSeq (restart=$hostRestarted), keeping the socket"
+                    )
                     return@withLock false
                 }
                 if (sessionUri !in missing && chatUri !in missing) {
@@ -747,6 +752,15 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
     // Only a real answer (empty, or HTTP 404) means the chat has no cloud history; a network / 5xx / auth
     // failure must not mark it unavailable for the whole process or clear its oversized marks.
     fun historyFetchFailed() = download?.failedOrCancelled == true
+    // No cloud history (known from an earlier answer) and nothing cached: the bypass below could only end in its
+    // "no cloud history" fallback to chat/subscribe, after a reconnect + authenticate (device: ~1.3 s) for nothing.
+    if (download == null && savedHistory == null && !cachedComplete && !deferLatest && !isConfirmedOversized &&
+        !acceptEmptyHistory && chatUri in historyUnavailableChatUris
+    ) {
+        onDiagEvent?.invoke("ChatPerf", "bypass skipped chat=$chatUri: no cloud history, subscribing")
+        clearSnapshotBypassMarks(chatUri)
+        return false
+    }
     var gateToken: Long? = null
 
     return try {

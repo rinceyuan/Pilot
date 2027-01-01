@@ -1516,6 +1516,35 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun fastReconnect_heavyChatMissing_keepsTheAuthenticatedSocketForTheLightweightAttach() {
+        attach()
+        awaitState("on 1") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }
+        host.dropConnection()
+        host.forgetRelayConnections()
+        awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+        client.seedOversizedChatUris(listOf(host.chatUri))
+        host.historyEvents = { historyOk() }
+        // The host can no longer replay the chat from the old seq; from the session snapshot's seq it can.
+        host.reconnectMode = "missingChat"
+        host.afterAnswer = { method, _ -> if (method == "reconnect") host.reconnectMode = "replay" }
+        val initializes = host.receivedMethods().count { it == "initialize" }
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri && text(it, "t1-m") == "hi there" }
+        assertTrue("fast reconnect tried", "reconnect" in host.receivedMethods())
+        assertEquals("no second handshake", initializes, host.receivedMethods().count { it == "initialize" })
+    }
+
+    @Test
+    fun lightweightChatWithoutCloudHistory_subscribesWithoutAFutileBypassReconnect() {
+        client.seedOversizedChatUris(listOf(host.chatUri))
+        client.seedHistoryUnavailableChatUris(listOf(host.chatUri))
+        attach()
+        awaitState("full host snapshot") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }
+        assertEquals("no bypass reconnect", 0, host.receivedMethods().count { it == "reconnect" })
+        assertEquals(0, host.historyRequests.get())
+    }
+
+    @Test
     fun screenOff_doesNotAbortTheCloudHistoryDownload() {
         client.seedOversizedChatUris(listOf(host.chatUri), definitive = listOf(host.chatUri))
         host.historyEvents = { historyOk().setHeadersDelay(2_500, java.util.concurrent.TimeUnit.MILLISECONDS) }
