@@ -1308,6 +1308,11 @@ private suspend fun AhpSessionClient.fetchCloudHistoryWithRetry(
         } catch (t: Throwable) {
             val msg = t.message.orEmpty()
             val final = msg.contains("HTTP 404") || msg.contains("HTTP 401") || msg.contains("HTTP 403")
+            // Only Logcat had these: a tap that ended 9 s later with nothing left no cause in the diagnostics log (device).
+            onDiagEvent?.invoke(
+                "NetDiag",
+                "history download failed task=${taskId.take(8)} attempt=${attempt + 1}: ${t.javaClass.simpleName} ${msg.take(120)}"
+            )
             if (!retryAllowed() || final || attempt >= HISTORY_FETCH_RETRY_DELAYS_MS.size) throw t
             Log.w("AhpClient", "Cloud history download failed (attempt ${attempt + 1}), retrying: ${t.message}")
             kotlinx.coroutines.delay(HISTORY_FETCH_RETRY_DELAYS_MS[attempt++])
@@ -1604,6 +1609,12 @@ internal fun AhpSessionClient.ensureOversizedHistoryBackfill(
             val dl = download
             // A local-only session (no cloud task; the session id fallback 404s) has no history to fetch.
             val fetchFailed = dl?.failedOrCancelled == true
+            if (fetchFailed && historicalTurns.isEmpty()) {
+                onDiagEvent?.invoke(
+                    "NetDiag",
+                    "history download gave nothing chat=$chatUri: ${if (dl?.failed?.get() == true) "failed" else "cancelled"}"
+                )
+            }
             // An empty answer is final like a 404, as on the live-only attach (device: a chat whose cloud task has
             // no events re-requested it on every switch back); only a failed or cancelled download is retried.
             if (dl?.notFound?.get() == true || (historicalTurns.isEmpty() && !fetchFailed)) markHistoryUnavailable(chatUri)

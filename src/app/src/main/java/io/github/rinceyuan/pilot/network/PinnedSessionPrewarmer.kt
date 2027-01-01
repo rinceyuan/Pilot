@@ -592,9 +592,12 @@ internal class PinnedSessionPrewarmer(
         if (!isEnabled() || sessions.isEmpty()) return
         synchronized(lock) {
             for (session in sessions) {
+                if (!isSettledStateForPrewarm(session.state)) {
+                    queue.remove(session.id)
+                    continue
+                }
                 if (!session.isLiveCapable || !isPinned(session)) continue
                 if (session.id == activeChatSessionId()) continue
-                if (!isSettledStateForPrewarm(session.state)) continue
                 val existing = queue[session.id]
                 // Event-triggered requests (requireNewerThanCache=false) upgrade a dashboard check.
                 val nextRequireNewer = if (existing != null) {
@@ -610,6 +613,16 @@ internal class PinnedSessionPrewarmer(
                 workerJob = scope.launch { drainLoop(debounceMs) }
             }
         }
+    }
+
+    /**
+     * [sessionId] is now in [state]. A prewarm is queued with the state it had then; running again within the debounce
+     * (queued turns go idle for under a second), it still ran on that stale idle: device, a heavy chat prewarmed 27 MB
+     * over 21 s for a finish that lasted 50 ms, then was mid-turn again.
+     */
+    fun noteSessionState(sessionId: String, state: String?) {
+        if (isSettledStateForPrewarm(state)) return
+        synchronized(lock) { queue.remove(sessionId) }
     }
 
     /** [sessionId] was just caught up elsewhere (an alert text): start its cooldown and drop a queued prewarm. */

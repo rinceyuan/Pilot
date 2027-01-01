@@ -1283,6 +1283,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     feedSessionPatches.entries.removeIf { nowMs - it.value.atMs > 10 * 60_000L }
                 }
                 reconcileSessionAttention(latestSessions, latestEnvs, "feed")
+                // Running again: a prewarm queued for its finish would catch it mid-turn (it may no longer be a target).
+                latestSessions.filter { it.taskId == ev.taskId && (targetId == null || it.id == targetId) }
+                    .forEach { pinnedPrewarmer.noteSessionState(it.id, it.state) }
                 // Screen off: still post attention notifications above, but skip REST dashboard refreshes
                 if (!isScreenInteractive || !checkScreenInteractive()) return@collect
                 if (ev.archivedAt.isNullOrBlank()) {

@@ -435,6 +435,39 @@ class PinnedSessionRefreshTest {
     }
 
     @Test
+    fun prewarmer_dropsAQueuedPrewarmWhenTheSessionRunsAgain() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val host = sampleHost()
+            val executed = CopyOnWriteArrayList<String>()
+            val prewarmer = PinnedSessionPrewarmer(
+                scope = scope,
+                isEnabled = { true },
+                isNetworkAllowed = { true },
+                isUserAttachBusy = { false },
+                activeChatSessionId = { null },
+                resolveToken = { "gh-token" },
+                resolveHost = { host },
+                isPinned = { true },
+                loadCachedSnapshot = { uri -> sampleCached(sessionId = uri.removePrefix("ahp-session:/")) },
+                runPrewarm = { _, _, uri ->
+                    val id = uri.removePrefix("ahp-session:/")
+                    executed += id
+                    sampleCached(sessionId = id, seq = 150L)
+                }
+            )
+            prewarmer.enqueue(listOf(sampleSession(id = "s1", state = "idle"), sampleSession(id = "s2", state = "idle")), requireNewerThanCache = false, debounceMs = 200L)
+            // Queued turns: idle for 50 ms, then running again.
+            prewarmer.noteSessionState("s1", "in_progress")
+            prewarmer.enqueue(listOf(sampleSession(id = "s2", state = "in_progress")), requireNewerThanCache = false, debounceMs = 200L)
+            delay(800L)
+            assertEquals(emptyList<String>(), executed.toList())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun prewarmPinnedSessionSnapshot_replaysNewTurnsSilentlyWithoutTouchingMainStateOrAnnouncingClient() = runBlocking {
         val host = FakeAhpHost("pin")
         val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
