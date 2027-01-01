@@ -2316,6 +2316,7 @@ fun ChatScreen(
                             )
                             if (turn.id == liveState.unsyncedAfterTurnId) {
                                 UnsyncedTurnsNotice(
+                                    unavailable = liveState.isOversizedWithoutHistory,
                                     loading = liveState.isLoadingOlderTurns,
                                     receivedBytes = liveState.historyBackfillBytes,
                                     failed = liveState.historyBackfillMissing,
@@ -2511,6 +2512,8 @@ private fun formatLagAge(atMs: Long): String {
 /** Marks where the turns after the cached ones are missing (not downloaded on mobile data); a tap loads them. */
 @Composable
 private fun UnsyncedTurnsNotice(
+    /** Neither the host (over 32 MB) nor the cloud (no record) can fill the gap: a tap would only fail again. */
+    unavailable: Boolean,
     loading: Boolean,
     receivedBytes: Long,
     failed: Boolean,
@@ -2530,7 +2533,7 @@ private fun UnsyncedTurnsNotice(
     Surface(
         onClick = {
             when {
-                loading -> Unit
+                loading || unavailable -> Unit
                 lag != null && !failed && !armed -> armed = true
                 else -> {
                     armed = false
@@ -2557,6 +2560,7 @@ private fun UnsyncedTurnsNotice(
                     loading && receivedBytes > 0L ->
                         "正在下载离开期间的对话 %.1f MB...".format(receivedBytes / (1024.0 * 1024.0))
                     loading -> "正在下载离开期间的对话..."
+                    unavailable -> "离开期间的对话无法在手机上补齐：会话超出宿主机 32MB 上限，云端也没有记录，请在电脑上查看"
                     failed -> "离开期间的对话下载失败，点此重试"
                     lag != null && armed ->
                         "再点一次确认下载" + (lagSize?.let { "（约 $it）" } ?: "") + "，可能仍没有新内容"

@@ -610,6 +610,36 @@ class PinnedSessionRefreshTest {
     }
 
     @Test
+    fun oversizedChatWithoutCloudHistory_keepsItsCachedTurns() = runBlocking {
+        val host = FakeAhpHost("nohist")
+        val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
+        try {
+            host.snapshotTurns += host.turn("t1", "first", "m1" to "reply 1")
+            withTimeout(15_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Chat") }
+            client.cacheCurrentSessionSnapshot()
+            client.unsubscribeCurrent()
+            delay(150L)
+            // The chat grew past the host's 32 MiB snapshot limit, and its task has no cloud history (404).
+            host.beforeAnswer = { method, params ->
+                if (method == "subscribe" && params["channel"]?.jsonPrimitive?.contentOrNull == host.chatUri) {
+                    host.relayClose(); true
+                } else false
+            }
+            withTimeout(20_000) {
+                client.attachToSession("gh-token", host.env, host.sessionUri, "Chat", forceReconnect = true, reloadFullHistory = true)
+            }
+            val s = client.state.value
+            assertEquals(io.github.rinceyuan.pilot.data.ConnectionPhase.CONNECTED, s.phase)
+            assertEquals("the cached transcript stays on screen", listOf("t1"), s.turns.map { it.id })
+            assertEquals("with the gap to the live turns marked", "t1", s.unsyncedAfterTurnId)
+        } finally {
+            runCatching { client.closeAllParkedConnections("test end") }
+            runCatching { client.closeSocketInternal() }
+            host.close()
+        }
+    }
+
+    @Test
     fun prewarmTheHostCannotReplay_isNotRepeatedFromTheSameSeq() = runBlocking {
         val host = FakeAhpHost("missing")
         val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))

@@ -922,10 +922,15 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
         }
         if (download != null && quickHistory != null) noteCloudHistoryDownloaded(chatUri, sessionUri, initialHistory, preReconnectTurnIds)
         lastSubscription = expectedSub
+        // The cloud has no history of this chat (404 or empty) and the host cannot send it (over 32 MiB).
+        val noCloudHistory = quickHistory != null && initialHistory.isEmpty() && !historyFailed && !cachedComplete && !deferLatest
         _state.update { s ->
-            // A failed fetch keeps the cached turns. A genuinely empty history keeps the old behaviour: the stale
-            // pre-reconnect turns are dropped and the chat is flagged as live-only without history.
-            val mergedTurns = if ((quickHistory == null || historyFailed || cachedComplete || deferLatest) && s.chatUri == chatUri && s.turns.isNotEmpty()) {
+            // A failed fetch keeps the cached turns, and so does a chat without cloud history: dropped, the chat
+            // showed nothing at all, and its "retry" button loaded it the same way again (device: 25 cached turns
+            // gone, then three 11 s reloads, each ending empty). The gap to the live turns stays marked.
+            val keepCached = (quickHistory == null || historyFailed || cachedComplete || deferLatest || noCloudHistory) &&
+                s.chatUri == chatUri && s.turns.isNotEmpty()
+            val mergedTurns = if (keepCached) {
                 s.turns
             } else {
                 AhpParser.mergeDeltaBypassTurns(
@@ -960,10 +965,10 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
                 turnsNextCursor = null,
                 isLoadingOlderTurns = (quickHistory == null),
                 isSyncingLatestTurns = quickHistory == null && mergedTurns.isNotEmpty(),
-                isOversizedWithoutHistory = (quickHistory != null && mergedTurns.isEmpty()),
+                isOversizedWithoutHistory = quickHistory != null && (mergedTurns.isEmpty() || noCloudHistory),
                 historyBackfillMissing = historyFailed,
                 cloudHistoryOnDemand = (cachedComplete || deferLatest) && chatUri !in historyUnavailableChatUris,
-                unsyncedAfterTurnId = if (deferLatest) mergedTurns.lastOrNull()?.id else null,
+                unsyncedAfterTurnId = if (deferLatest || (noCloudHistory && keepCached)) mergedTurns.lastOrNull()?.id else null,
                 cloudHistoryLag = if (deferLatest && historyStale) cloudHistoryLag(chatUri) else null,
                 pendingMessages = emptyList(),
                 stuckTurnId = knownUnrecoverable ?: s.stuckTurnId,
