@@ -223,6 +223,15 @@ private val prewarmFailedAtMs = java.util.concurrent.ConcurrentHashMap<String, L
 private const val PREWARM_RETRY_AFTER_FAILURE_MS = 2 * 60_000L
 
 /**
+ * Sessions whose last full-handshake prewarm was told the session or chat channel is missing from the cached seq, and
+ * when. The host answers the same for that seq every time (device: one chat twice within 6 s, another three times in
+ * half an hour, each a full handshake for nothing), so the next try waits for a newer seq (an open) or this long.
+ */
+private val prewarmMissingFromSeq = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Long>>()
+
+private const val PREWARM_MISSING_RETRY_MS = 20 * 60_000L
+
+/**
  * Hosts that recently left a request unanswered (「宿主机响应超时」), and when. Their background catch-ups wait: device,
  * a busy host timed out three prewarms of two chats (14-27 s each) while the user's opens of it waited 20-41 s behind
  * them. The user's own opens still go through.
@@ -259,6 +268,13 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         return skip("cache not replayable (env=${cached.envId == env.id} turns=${cached.turns.size} seq=${cached.lastServerSeq} oversized=${cached.isOversizedWithoutHistory})")
     }
     val chatUri = cached.chatUri ?: return skip("no chat")
+    prewarmMissingFromSeq[sessionUri]?.let { (seq, at) ->
+        val agoMs = System.currentTimeMillis() - at
+        if (seq == cached.lastServerSeq && agoMs < PREWARM_MISSING_RETRY_MS) {
+            return skip("the host could not replay from seq $seq ${agoMs / 1000}s ago, waits for an open")
+        }
+        prewarmMissingFromSeq.remove(sessionUri)
+    }
     prewarmReplayDroppedAtMs[sessionUri]?.let { droppedAt ->
         if (cached.cachedAtMs <= droppedAt) {
             onDiagEvent?.invoke("PinnedPrewarm", "skipped $sessionUri: the host cut off its last prewarm, waits for an open")
@@ -379,6 +395,13 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         val isSnapshot = resultType == "snapshot" && !hostRestarted
         if (!isSnapshot && (resultType != "replay" || cached.sessionUri in missing || chatUri in missing || hostRestarted)) {
             probe.discardReplayGate(gateToken)
+            // On a fully authenticated probe this is the host's answer for this seq, not a connection problem; an open's
+            // hot replay from it would get the same (the open path marks it likewise).
+            if (!resumed && !hostRestarted && resultType == "replay" && (cached.sessionUri in missing || chatUri in missing)) {
+                val now = System.currentTimeMillis()
+                prewarmMissingFromSeq[sessionUri] = cached.lastServerSeq to now
+                hotReplayFailedAtMs[sessionUri] = now
+            }
             onDiagEvent?.invoke(
                 "PinnedPrewarm",
                 "skipped $sessionUri: type=$resultType missing=${missing.size} hostRestarted=$hostRestarted resumed=$resumed"
@@ -463,6 +486,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         // The replay works again from this seq: a mark from an earlier failure (the host had unloaded the session)
         // made the next open skip it and download the cloud history again (device: 24 MB twice within 34 s).
         hotReplayFailedAtMs.remove(sessionUri)
+        prewarmMissingFromSeq.remove(sessionUri)
         noteReplayWentThrough(sessionUri, if (isSnapshot) 0L else (finalSeq - cached.lastServerSeq).coerceAtLeast(0L))
         prewarmFailedAtMs.remove(sessionUri)
         val receivedChars = probe.receivedFrameChars.get()

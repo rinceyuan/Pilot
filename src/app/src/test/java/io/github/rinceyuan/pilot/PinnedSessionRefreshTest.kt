@@ -551,6 +551,30 @@ class PinnedSessionRefreshTest {
     }
 
     @Test
+    fun prewarmTheHostCannotReplay_isNotRepeatedFromTheSameSeq() = runBlocking {
+        val host = FakeAhpHost("missing")
+        val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
+        try {
+            host.snapshotTurns += host.turn("t1", "first", "m1" to "reply 1")
+            withTimeout(15_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Chat") }
+            client.cacheCurrentSessionSnapshot()
+            client.unsubscribeCurrent()
+            delay(150L)
+            host.reconnectMode = "missingChat"
+            assertNull(withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) })
+            assertTrue("an open skips the same doomed replay", client.hotReplayRecentlyFailed(host.sessionUri))
+
+            val reconnects = host.receivedMethods().count { it == "reconnect" }
+            assertNull(withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) })
+            assertEquals("not asked again from the same seq", reconnects, host.receivedMethods().count { it == "reconnect" })
+        } finally {
+            runCatching { client.closeAllParkedConnections("test end") }
+            runCatching { client.closeSocketInternal() }
+            host.close()
+        }
+    }
+
+    @Test
     fun aSnapshotAnswer_isKeptAsTheNewCache() = runBlocking {
         val host = FakeAhpHost("snap")
         val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))

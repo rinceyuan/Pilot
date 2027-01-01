@@ -1566,20 +1566,17 @@ class FakeHostConnectionTest {
         attach(sessionUri = second.sessionUri)
         awaitState("on session 2") { it.phase == ConnectionPhase.CONNECTED && text(it, "s2-m") == "second" }
         host.reconnectMode = "missingChat"
-        val shown = java.util.concurrent.CopyOnWriteArrayList<String>()
-        val watcher = Thread {
-            while (!Thread.currentThread().isInterrupted) {
-                client.state.value.connectionProgress.steps
-                    .firstOrNull { it.state == io.github.rinceyuan.pilot.data.ConnectStepState.ACTIVE }
-                    ?.let { if (shown.lastOrNull() != it.label) shown += it.label }
-                try { Thread.sleep(2) } catch (_: InterruptedException) { break }
+        // What the card lists when the subscribe after the failed replay reaches the host (the attach is too quick to sample).
+        var stepsAtSubscribe: List<String>? = null
+        host.beforeAnswer = { method, params ->
+            if (method == "subscribe" && params["channel"]?.jsonPrimitive?.contentOrNull == host.sessionUri && stepsAtSubscribe == null) {
+                stepsAtSubscribe = client.state.value.connectionProgress.steps.map { it.label }
             }
-        }.apply { start() }
+            false
+        }
         attach()
         awaitState("back on session 1") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
-        watcher.interrupt()
-        watcher.join()
-        assertTrue("steps shown: $shown", "订阅会话状态" in shown)
+        assertTrue("steps at subscribe: $stepsAtSubscribe", stepsAtSubscribe?.contains("订阅会话状态") == true)
     }
 
     @Test
