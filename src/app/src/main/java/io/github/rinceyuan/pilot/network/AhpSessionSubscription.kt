@@ -1128,6 +1128,17 @@ internal suspend fun AhpSessionClient.tryDeltaBypassForLargeChat(
     }
 }
 
+/**
+ * The snapshot cache is normally saved when the chat is left. After a large download that was too late: the process
+ * died 3 min after a 23 MB catch-up and the next open downloaded the same 23 MB again from the old seq (device).
+ */
+internal fun AhpSessionClient.saveAfterLargeCatchUp(downloadedChars: Long) {
+    if (downloadedChars < LARGE_CATCH_UP_CHARS) return
+    runCatching { cacheCurrentSessionSnapshot() }
+}
+
+private const val LARGE_CATCH_UP_CHARS = 1_000_000L
+
 /** Applies a `reconnect` result of type `snapshot`; false (nothing applied) unless it holds both channels. */
 internal fun AhpSessionClient.applyReconnectSnapshots(
     result: JsonObject,
@@ -1935,6 +1946,7 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
                 "AhpPerf",
                 "attach done session=$sessionUri path=hotIncremental totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size} kb=${lastReplayChars / 1024}"
             )
+            saveAfterLargeCatchUp(lastReplayChars)
             ensureOversizedHistoryBackfill(token, sessionUri, cachedTarget.chatUri!!, historyTaskId)
             return
         }
@@ -1976,6 +1988,7 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
                 "AhpPerf",
                 "attach done session=$sessionUri path=coldIncremental connectMs=$connectMs totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size} kb=${lastReplayChars / 1024}"
             )
+            saveAfterLargeCatchUp(lastReplayChars)
             ensureOversizedHistoryBackfill(token, sessionUri, coldTarget.chatUri!!, historyTaskId)
             return
         }
@@ -2309,6 +2322,8 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
             "AhpPerf",
             "attach done session=$sessionUri path=chatSubscribe connectMs=$connectMs totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size}"
         )
+        // A full transcript is the costliest download there is (device: 226 turns, 16 s).
+        saveAfterLargeCatchUp(Long.MAX_VALUE)
     } catch (ce: kotlinx.coroutines.CancellationException) {
         subscribeGate?.let { discardReplayGate(it) }
         throw ce
