@@ -648,8 +648,9 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
             val turns = when {
                 endedIdx > 0 -> turns.mapIndexed { i, t -> if (i < endedIdx && t.isActive) endedWithoutItsAction(t) else t }
                 // The host ended a turn this list holds under another id (or not at all): only one turn runs, so
-                // the one still running here is that turn. A later action of a really running one revives it.
-                endedIdx < 0 && turnId != null -> turns.map { if (it.isActive && it.state == null) endedWithoutItsAction(it) else it }
+                // the one still running here is that turn. A later action of a really running one revives it, so
+                // only the flag is cleared: its pending approvals must stay answerable if the guess was wrong.
+                endedIdx < 0 && turnId != null -> turns.map { if (it.isActive && it.state == null) it.copy(isActive = false) else it }
                 else -> turns
             }
 

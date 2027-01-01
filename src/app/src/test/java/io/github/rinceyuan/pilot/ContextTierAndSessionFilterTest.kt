@@ -746,6 +746,19 @@ class ContextTierAndSessionFilterTest {
     }
 
     @Test
+    fun guessedEndOfAnotherId_keepsTheApprovalOfTheTurnRunningHere() {
+        val waiting = emptyList<ChatTurn>().reduce(
+            """{"type":"chat/turnStarted","turnId":"local-id","message":{"text":"go"}}""",
+            """{"type":"chat/toolCallStart","turnId":"local-id","toolCallId":"c1","toolName":"bash"}""",
+            """{"type":"chat/toolCallReady","turnId":"local-id","toolCallId":"c1","confirmationTitle":"Run bash?"}"""
+        )
+        // The guess may be wrong; the host then sends nothing more for this turn until it is approved.
+        val turns = waiting.reduce("""{"type":"chat/turnComplete","turnId":"host-id"}""")
+        val tool = turns.single().parts.filterIsInstance<ChatPart.ToolCall>().single()
+        assertEquals(ToolCallStatus.PENDING_CONFIRMATION, tool.status)
+    }
+
+    @Test
     fun handoffTitleAvoidsDuplicateSuffixAndHandlesPlaceholders() {
         assertEquals("[M] MacOS Enviroment (续)", AhpParser.buildHandoffSessionTitle("[M] MacOS Enviroment"))
         assertEquals("[M] MacOS Enviroment (续)", AhpParser.buildHandoffSessionTitle("[M] MacOS Enviroment (续)"))
