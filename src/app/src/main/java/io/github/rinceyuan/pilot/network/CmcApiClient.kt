@@ -17,6 +17,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -467,6 +468,23 @@ class CmcApiClient(
      * Automatically falls back to the legacy raw JSONL event stream when AHP events are empty or unavailable.
      * [onProgress] receives the decoded bytes read so far (a long session's history runs to 10+ MB).
      */
+    /**
+     * [okhttp3.Call.execute] whose call is cancelled with the coroutine: the progress stream only notices cancellation
+     * between reads, so a download stalled in one read kept its socket and thread until the 90 s read timeout.
+     */
+    private suspend fun <T> okhttp3.Call.executeCancellable(block: (okhttp3.Response) -> T): T =
+        kotlinx.coroutines.coroutineScope {
+            val call = this@executeCancellable
+            val canceller = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                try { kotlinx.coroutines.awaitCancellation() } finally { call.cancel() }
+            }
+            try {
+                call.execute().use(block)
+            } finally {
+                canceller.cancel()
+            }
+        }
+
     suspend fun fetchHistoricalTaskTurns(
         token: String,
         taskId: String,
@@ -491,7 +509,7 @@ class CmcApiClient(
             .githubHeaders(token, accept = "application/vnd.github.ahp+json")
             .get()
             .build()
-        val ahpTurns = streamHttp.newCall(ahpReq).execute().use { resp ->
+        val ahpTurns = streamHttp.newCall(ahpReq).executeCancellable { resp ->
             when {
                 resp.isSuccessful -> {
                     val body = HistoryProgressInputStream(resp.body.byteStream(), job, onProgress)
@@ -523,7 +541,7 @@ class CmcApiClient(
             .get()
             .build()
 
-        streamHttp.newCall(req).execute().use { resp ->
+        streamHttp.newCall(req).executeCancellable { resp ->
             if (!resp.isSuccessful) {
                 val err = resp.body.string().take(200)
                 if (resp.code == 401 || resp.code == 403) {
