@@ -394,6 +394,16 @@ class PinnedSessionRefreshTest {
             client.commitPrewarmedSnapshot(base.copy(lastServerSeq = 120L), expectedMemGen = gen1, diskGeneration = null, writeDisk = false)
         )
         client.currentSessionUri = null
+
+        // The host restarted while the probe ran (another connection found it): its old-numbering seq is not kept.
+        val probeStarted = System.currentTimeMillis() - 1_000L
+        client.invalidateHostSeqs(base.envId!!)
+        assertFalse(
+            client.commitPrewarmedSnapshot(
+                base.copy(lastServerSeq = 130L), expectedMemGen = client.snapshotCacheGeneration.get(),
+                diskGeneration = null, writeDisk = false, probeStartedAtMs = probeStarted
+            )
+        )
     }
 
     @Test

@@ -2040,6 +2040,8 @@ class AhpSessionClient(
         if (sessionUri.isNullOrBlank()) return null
         getCachedSessionSnapshot(sessionUri)?.let { return it }
         val disk = snapshotDiskCache ?: return null
+        // A forget / clear while the file was being decrypted must not put the snapshot back (memory, then disk).
+        val genAtStart = snapshotCacheGeneration.get()
         val loaded = kotlinx.coroutines.withContext(Dispatchers.IO) {
             disk.load(sessionUri)
         }?.let { s ->
@@ -2048,6 +2050,7 @@ class AhpSessionClient(
             if (resetAt != null && s.lastServerSeq > 0L && s.cachedAtMs < resetAt) s.copy(lastServerSeq = 0L) else s
         } ?: return null
         synchronized(sessionSnapshotCacheLock) {
+            if (snapshotCacheGeneration.get() != genAtStart) return null
             sessionSnapshotCache[sessionUri] = loaded
             enforceSnapshotCacheByteBudget(sessionSnapshotCache, MAX_CACHED_SNAPSHOT_TOTAL_BYTES)
         }
@@ -3013,6 +3016,9 @@ class AhpSessionClient(
             "authenticate", "initialize", "ping" -> Unit
             else -> awaitAuthGapClosed()
         }
+        // An authenticate still on its way when the next reconnect (a quick switch on the same host) opened a new gap
+        // answers for the generation before it: closing that gap let queued sends out unauthenticated.
+        val authGapGenAtSend = authGapGeneration.get()
         val ws = webSocket ?: run {
             if (method == "reconnect") closeAuthGap(deliver = false)
             throw IllegalStateException("WebSocket 未连接")
@@ -3058,11 +3064,11 @@ class AhpSessionClient(
             // still have reached the host (local timeout), leaves the generation unauthenticated: callers then
             // close the socket, so the queue is failed rather than delivered.
             if (method == "authenticate") {
-                if (succeeded && authLostSocket === ws) {
+                if (succeeded && authLostSocket === ws && authGapGeneration.get() == authGapGenAtSend) {
                     authLostSocket = null
                     authLostAwpsConnectionId = null
                 }
-                closeAuthGap(deliver = succeeded)
+                if (authGapGeneration.get() == authGapGenAtSend) closeAuthGap(deliver = succeeded)
             } else if (method == "reconnect") {
                 if (!deferred.isCompleted) {
                     authLostSocket = ws

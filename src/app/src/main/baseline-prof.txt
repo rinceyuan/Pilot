@@ -1399,7 +1399,7 @@ PLio/github/rinceyuan/pilot/network/PinnedSessionPrewarmerKt$commitPrewarmedSnap
 PLio/github/rinceyuan/pilot/network/PinnedSessionPrewarmerKt$commitPrewarmedSnapshot$1;->invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;
 PLio/github/rinceyuan/pilot/network/PinnedSessionPrewarmerKt$prewarmPinnedSessionSnapshot$1;-><init>(Lkotlin/coroutines/Continuation;)V
 PLio/github/rinceyuan/pilot/network/PinnedSessionPrewarmerKt$prewarmPinnedSessionSnapshot$1;->invokeSuspend(Ljava/lang/Object;)Ljava/lang/Object;
-PLio/github/rinceyuan/pilot/network/PinnedSessionPrewarmerKt;->commitPrewarmedSnapshot(Lio/github/rinceyuan/pilot/network/AhpSessionClient;Lio/github/rinceyuan/pilot/network/CachedSessionSnapshot;JLkotlin/Pair;Z)Z
+PLio/github/rinceyuan/pilot/network/PinnedSessionPrewarmerKt;->commitPrewarmedSnapshot(Lio/github/rinceyuan/pilot/network/AhpSessionClient;Lio/github/rinceyuan/pilot/network/CachedSessionSnapshot;JLkotlin/Pair;ZJ)Z
 PLio/github/rinceyuan/pilot/network/PinnedSessionPrewarmerKt;->prewarmPinnedSessionSnapshot(Lio/github/rinceyuan/pilot/network/AhpSessionClient;Ljava/lang/String;Lio/github/rinceyuan/pilot/data/EnvironmentInfo;Ljava/lang/String;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
 PLio/github/rinceyuan/pilot/network/PinnedSessionPrewarmerKt;->shouldPrewarmPinnedSession(Lio/github/rinceyuan/pilot/data/SessionSummary;ZLjava/lang/String;Lio/github/rinceyuan/pilot/network/CachedSessionSnapshot;Lio/github/rinceyuan/pilot/data/EnvironmentInfo;JJJZ)Z
 PLio/github/rinceyuan/pilot/network/QuickPhraseAiRefiner$Companion;->parseAiQuickPhrasesResponse$app(Ljava/lang/String;ILkotlinx/serialization/json/Json;)Ljava/util/List;

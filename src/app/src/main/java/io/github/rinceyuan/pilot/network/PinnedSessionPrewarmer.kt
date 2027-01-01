@@ -263,6 +263,9 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         onDiagEvent?.invoke("PinnedPrewarm", "skipped $sessionUri: metered, last prewarm ${chars / 1024} KB")
         return null
     }
+    // Taken before the load: a forget landing between the load and these reads would otherwise pass the commit check.
+    val startMemGen = snapshotCacheGeneration.get()
+    val startDiskGen = snapshotDiskCache?.writeGeneration(sessionUri)
     val cached = loadCachedSessionSnapshot(sessionUri) ?: return skip("nothing cached")
     if (!cached.canIncrementalReplayFor(env.id)) {
         return skip("cache not replayable (env=${cached.envId == env.id} turns=${cached.turns.size} seq=${cached.lastServerSeq} oversized=${cached.isOversizedWithoutHistory})")
@@ -282,9 +285,6 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         }
         prewarmReplayDroppedAtMs.remove(sessionUri, droppedAt)
     }
-
-    val startMemGen = snapshotCacheGeneration.get()
-    val startDiskGen = snapshotDiskCache?.writeGeneration(sessionUri)
 
     val probe = AhpSessionClient(wsHttp, api, json)
     val startedAtMs = System.currentTimeMillis()
@@ -388,7 +388,12 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         val seqAtConnect = probe.hostSeqAtInitialize?.takeIf { !resumed && it.first == env.id }?.second
         val restartedSinceCache = seqAtConnect != null && seqAtConnect < cached.lastServerSeq
         if (restartedSinceCache) onDiagEvent?.invoke("AhpPerf", "host restart detected at connect env=${env.id} seq ${cached.lastServerSeq} -> $seqAtConnect")
-        val hostRestarted = probe.adoptHostSeqAfterReconnect(result, cached.lastServerSeq, env.id) || restartedSinceCache
+        // A resumed probe made no handshake: a snapshot answer from below the cached seq tells the restart instead.
+        val snapshotBelowCache = resultType == "snapshot" && (result["snapshots"] as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonObject)?.get("fromSeq")?.jsonPrimitive?.longOrNull }
+            .any { it in 1 until cached.lastServerSeq }
+        val hostRestarted = probe.adoptHostSeqAfterReconnect(result, cached.lastServerSeq, env.id) || restartedSinceCache ||
+            snapshotBelowCache
         if (hostRestarted) {
             // Invalidate pre-restart seqs on the main client's cache too (preserving preview turns) so
             // later prewarms and attaches do not keep trying dead sequence numbers from the old host PID.
@@ -483,7 +488,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
             cachedAtMs = now
         )
 
-        if (!commitPrewarmedSnapshot(prewarmed, startMemGen, startDiskGen, writeDisk = !unchangedRecently)) {
+        if (!commitPrewarmedSnapshot(prewarmed, startMemGen, startDiskGen, writeDisk = !unchangedRecently, probeStartedAtMs = startedAtMs)) {
             onDiagEvent?.invoke("PinnedPrewarm", "not committed $sessionUri: session opened or cache changed meanwhile")
             return null
         }
@@ -529,12 +534,16 @@ internal fun AhpSessionClient.commitPrewarmedSnapshot(
     snapshot: CachedSessionSnapshot,
     expectedMemGen: Long,
     diskGeneration: Pair<Long, Long>?,
-    writeDisk: Boolean = true
+    writeDisk: Boolean = true,
+    probeStartedAtMs: Long = 0L
 ): Boolean {
     if (currentSessionUri == snapshot.sessionUri) return false
     val committed = synchronized(sessionSnapshotCacheLock) {
         if (currentSessionUri == snapshot.sessionUri) return@synchronized false
         if (snapshotCacheGeneration.get() != expectedMemGen) return@synchronized false
+        // The host restarted while the probe ran (found by another connection): its seq counts in the old numbering.
+        val resetAt = hostSeqResetAtMs[snapshot.envId]
+        if (probeStartedAtMs > 0L && resetAt != null && resetAt >= probeStartedAtMs) return@synchronized false
         val existing = sessionSnapshotCache[snapshot.sessionUri]
         if (existing != null && existing.lastServerSeq > snapshot.lastServerSeq) return@synchronized false
         sessionSnapshotCache[snapshot.sessionUri] = snapshot
@@ -663,6 +672,22 @@ internal class PinnedSessionPrewarmer(
 
     private suspend fun drainLoop(initialDelayMs: Long) {
         val myJob = currentCoroutineContext()[Job]
+        try {
+            drainQueue(initialDelayMs, myJob)
+        } finally {
+            // Returning on an empty queue leaves this job active for a moment: an enqueue in that gap saw a live
+            // worker, started none, and its target waited for some later enqueue.
+            synchronized(lock) {
+                if (workerJob === myJob) {
+                    workerJob = if (queue.isNotEmpty() && myJob?.isCancelled != true) {
+                        scope.launch { drainLoop(PINNED_PREWARM_DEBOUNCE_MS) }
+                    } else null
+                }
+            }
+        }
+    }
+
+    private suspend fun drainQueue(initialDelayMs: Long, myJob: Job?) {
         if (initialDelayMs > 0L) delay(initialDelayMs)
         while (true) {
             if (!isEnabled() || !isNetworkAllowed()) {

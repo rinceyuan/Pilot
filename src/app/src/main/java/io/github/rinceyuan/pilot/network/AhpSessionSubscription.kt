@@ -522,6 +522,19 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
             rpcCall("reconnect", reconnectParams, timeoutMs = 15_000, maxWhileStreamingMs = RECONNECT_MAX_STREAMING_MS).jsonObject
         }
         val hostRestarted = adoptHostSeqAfterReconnect(result, prevSeq, env.id)
+        // The reconnect answer carries no serverSeq; a snapshot from below prevSeq (this host's) is a restart. Taken
+        // as the max (updateServerSeq), the old process's higher seq stayed and was cached as trusted.
+        var restartSeenInSnapshot = false
+        fun adoptSnapshotSeq(fromSeq: Long?) {
+            if (fromSeq != null && fromSeq in 1 until prevSeq && !restartSeenInSnapshot) {
+                restartSeenInSnapshot = true
+                onDiagEvent?.invoke("AhpPerf", "host restart detected from a snapshot env=${env.id} seq $prevSeq -> $fromSeq")
+                lastSeenServerSeq.set(fromSeq)
+                invalidateHostSeqs(env.id)
+            } else {
+                updateServerSeq(fromSeq)
+            }
+        }
         connectedEnvId = env.id
         lastReconnectEnvId = env.id
         lastReconnectClientId = conn.clientId
@@ -581,7 +594,7 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
                         val snapResp = rpcCall("subscribe", buildJsonObject { put("channel", sessionUri) }, timeoutMs = SESSION_SUBSCRIBE_TIMEOUT_MS, maxWhileStreamingMs = CHAT_SUBSCRIBE_MAX_STREAMING_MS).jsonObject
                         val snapObj = snapResp["snapshot"] as? JsonObject
                         val fromSeq = snapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull
-                        updateServerSeq(fromSeq)
+                        adoptSnapshotSeq(fromSeq)
                         if (fromSeq != null) snapshotFromSeq[sessionUri] = fromSeq
                         (snapObj?.get("state") as? JsonObject)?.let { applySessionSnapshot(sessionUri, it, fallbackTitle) }
                     }
@@ -594,7 +607,7 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
                         ).jsonObject
                         val snapObj = snapResp["snapshot"] as? JsonObject
                         val fromSeq = snapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull
-                        updateServerSeq(fromSeq)
+                        adoptSnapshotSeq(fromSeq)
                         if (fromSeq != null) snapshotFromSeq[chatUri] = fromSeq
                         (snapObj?.get("state") as? JsonObject)?.let {
                             applyChatSnapshot(chatUri, it)
@@ -615,7 +628,7 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
                 var gotChat = false
                 snapshots?.forEach { el ->
                     val sObj = el as? JsonObject ?: return@forEach
-                    updateServerSeq(sObj["fromSeq"]?.jsonPrimitive?.longOrNull)
+                    adoptSnapshotSeq(sObj["fromSeq"]?.jsonPrimitive?.longOrNull)
                     val res = sObj["resource"]?.jsonPrimitive?.contentOrNull
                     val stateObj = sObj["state"] as? JsonObject ?: return@forEach
                     when (res) {
@@ -2094,11 +2107,11 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
                     keepConnectingPhase = true,
                     preserveProgressStep = true
                 )
-                runCatchingActive {
-                    val resnap = rpcCall("subscribe", buildJsonObject { put("channel", sessionUri) }, timeoutMs = SESSION_SUBSCRIBE_TIMEOUT_MS, maxWhileStreamingMs = CHAT_SUBSCRIBE_MAX_STREAMING_MS).jsonObject
-                    updateServerSeq((resnap["snapshot"] as? JsonObject)?.get("fromSeq")?.jsonPrimitive?.longOrNull)
-                    currentSessionUri = sessionUri
-                }
+                // Not swallowed: the chat subscribe below would still end CONNECTED with the session channel
+                // unsubscribed and currentSessionUri null (title, pending messages, active clients all dropped).
+                val resnap = rpcCall("subscribe", buildJsonObject { put("channel", sessionUri) }, timeoutMs = SESSION_SUBSCRIBE_TIMEOUT_MS, maxWhileStreamingMs = CHAT_SUBSCRIBE_MAX_STREAMING_MS).jsonObject
+                updateServerSeq((resnap["snapshot"] as? JsonObject)?.get("fromSeq")?.jsonPrimitive?.longOrNull)
+                currentSessionUri = sessionUri
             }
         }
         subscribeGate = openReplayGate(setOf(sessionUri, chatUri))

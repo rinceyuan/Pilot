@@ -76,6 +76,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     /** Like the real host: after [restart] a `reconnect` without `initialize` first is refused (-32008). */
     @Volatile var forgetClientsOnRestart = false
     @Volatile private var restarted = false
+    /** Client actions that arrived while a `reconnect` had dropped the connection's auth (see [reconnectDropsAuth]). */
+    val unauthenticatedDispatches = AtomicInteger(0)
     /** `reconnect` answers that reported channels missing. */
     val missingAnswers = AtomicInteger(0)
     @Volatile var serverSeq = 100L
@@ -290,6 +292,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         if (method == "subscribe") params["channel"]?.jsonPrimitive?.contentOrNull?.let { conn.subscribed += it }
         if (beforeAnswer?.invoke(method, params) == true) return
         if (method == "dispatchAction") {
+            if (reconnectDropsAuth && conn.authDropped) unauthenticatedDispatches.incrementAndGet()
             handleClientAction(params)
             return
         }

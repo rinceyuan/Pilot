@@ -417,6 +417,34 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun quickSwitchWhileAnAuthenticateIsPending_holdsSendsForTheNextOne() {
+        host.reconnectDropsAuth = true
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        attach(sessionUri = second.sessionUri)
+        awaitState("on 2") { it.phase == ConnectionPhase.CONNECTED && text(it, "s2-m") == "second" }
+        host.answerDelay = { method, _ ->
+            when (method) {
+                "authenticate" -> 300L
+                "reconnect" -> 1_500L
+                else -> null
+            }
+        }
+        attach()
+        awaitState("on 1") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        // The first switch's authenticate is still unanswered when this reconnect drops the auth it restores.
+        val switching = Thread { runCatching { attach(sessionUri = second.sessionUri) } }.apply { start() }
+        Thread.sleep(600)
+        client.rpcNotify("dispatchAction", buildJsonObject {
+            put("channel", second.sessionUri)
+            putJsonObject("action") { put("type", "test/probe") }
+        })
+        switching.join(10_000)
+        Thread.sleep(800)
+        assertEquals("sent between the reconnect and its authenticate", 0, host.unauthenticatedDispatches.get())
+    }
+
+    @Test
     fun hostSwitch_parksSocketAndCatchesUpOnReturn() {
         val hostB = FakeAhpHost("b").also { extraHosts += it }
         hostB.snapshotTurns += hostB.turn("b1", "on b", "b1-m" to "from b")

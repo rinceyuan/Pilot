@@ -636,6 +636,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val nextAttention: Map<String, SessionAttention>
         val cancelIds: List<String>
         val toPost: List<PendingCrossHostAlert>
+        val candidates: List<PendingCrossHostAlert>
         val flips = mutableListOf<String>()
 
         synchronized(attentionLock) {
@@ -658,10 +659,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             cancelIds = currentAttention.keys.filter { it !in nextAttention }
             val shouldPostOsAlert = !foreground || activeChatSessionId != null
-            if (shouldPostOsAlert) {
+            // Built even when no notification is due now: a completion posts after settling, by the state then.
+            run {
                 val sessionsById = updatedSessions.associateBy { it.id }
                 val newlyTriggered = newlyTriggeredAttention(currentAttention, nextAttention)
-                toPost = newlyTriggered.mapNotNull { (sid, level) ->
+                candidates = newlyTriggered.mapNotNull { (sid, level) ->
                     if (sid == activeChatSessionId && foreground) return@mapNotNull null
                     val session = sessionsById[sid] ?: return@mapNotNull null
                     val hostName = session.environmentId?.let { envId ->
@@ -674,9 +676,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         attention = level
                     )
                 }
-            } else {
-                toPost = emptyList()
             }
+            toPost = if (shouldPostOsAlert) candidates else emptyList()
         }
 
         if (nextAttention != currentAttention) {
@@ -687,10 +688,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val appCtx = getApplication<Application>()
         for (prevId in cancelIds) {
-            pendingCompletedAlerts.remove(prevId)?.cancel()
+            forgetPendingAlert(prevId)
             CopilotIslandService.cancelCrossHostSessionAlert(appCtx, prevId)
-            // It ran again: its next alert is a new outcome and needs its own text, even within the dedup window.
-            alertDetailStartedAt.keys.removeIf { it.startsWith("$prevId:") }
         }
         toPost.filter { it.attention != SessionAttention.COMPLETED }.forEach(::postCrossHostAlert)
         // Completions alert (notification, band) only once they have settled; the band also needs this call-back when no
@@ -698,7 +697,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val newlyCompleted = newlyTriggeredAttention(currentAttention, nextAttention)
             .filter { it.second == SessionAttention.COMPLETED }.map { it.first }
         for (sid in newlyCompleted) {
-            val osAlert = toPost.firstOrNull { it.sessionId == sid }
+            val osAlert = candidates.firstOrNull { it.sessionId == sid }
             val since = attentionChangedAtMs[sid]
             pendingCompletedAlerts.remove(sid)?.cancel()
             // Off screen the CPU may sleep through the wait (its clock stops): the alert then came only at the next wake.
@@ -714,13 +713,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         return@launch
                     }
-                    osAlert?.let(::postCrossHostAlert)
+                    // Decided now: on the list when it finished and gone within the settle, it was never posted; in the
+                    // background then and back in the app since, it was posted anyway.
+                    osAlert?.takeIf { shouldPostOsAlertNow(sid) }?.let(::postCrossHostAlert)
                     if (wearBridge.bandActive()) sendWearAlerts()
                 } finally {
                     runCatching { if (wake?.isHeld == true) wake.release() }
                 }
             }
         }
+    }
+
+    private fun shouldPostOsAlertNow(sessionId: String): Boolean {
+        if (!isAppInForeground) return true
+        val st = _uiState.value
+        return st.screen == AppScreen.CHAT && st.activeSessionSummary?.id != sessionId
+    }
+
+    /**
+     * [sessionId]'s alert no longer applies (ran again, opened, read elsewhere, removed): nothing of it may still go
+     * out, and its next alert needs its own text even within the dedup window. A band alert waiting for its text
+     * buzzed for a request already handled on the PC; a fill skipped as a duplicate left the next one generic.
+     */
+    private fun forgetPendingAlert(sessionId: String) {
+        pendingCompletedAlerts.remove(sessionId)?.cancel()
+        pendingBandAlerts.remove(sessionId)?.job?.cancel()
+        alertDetailStartedAt.keys.removeIf { it.startsWith("$sessionId:") }
     }
 
     private fun acquireAlertWakeLock(tag: String, timeoutMs: Long): android.os.PowerManager.WakeLock? = runCatching {
@@ -2369,6 +2387,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openSessionById(sessionId: String) {
         if (sessionId.isBlank()) return
         tokenStore.clearPendingPinnedAttentionFor(sessionId)
+        forgetPendingAlert(sessionId)
         CopilotIslandService.cancelCrossHostSessionAlert(getApplication(), sessionId, force = true)
         if (tokenStore.token.isNullOrBlank()) return
         val st = _uiState.value
@@ -2432,6 +2451,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         tokenStore.clearPendingPinnedAttentionFor(session.id)
         // The create dialog's model only applies to retries of that new session, not to later opens of others.
         if (pendingNewSessionModel?.sessionUri != session.ahpResourceUri) pendingNewSessionModel = null
+        forgetPendingAlert(session.id)
         CopilotIslandService.cancelCrossHostSessionAlert(getApplication(), session.id, force = true)
         if (!fromAutoReconnect) {
             autoReconnectJob?.cancel()
@@ -3553,6 +3573,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (st.screen != AppScreen.CHAT) return
         val session = st.activeSessionSummary ?: return
         tokenStore.clearPendingPinnedAttentionFor(session.id)
+        forgetPendingAlert(session.id)
         CopilotIslandService.cancelCrossHostSessionAlert(getApplication(), session.id, force = true)
         if (session.id in st.attentionSessions) {
             _uiState.update { it.copy(attentionSessions = it.attentionSessions - session.id) }
@@ -4231,6 +4252,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { st -> st.copy(attentionSessions = st.attentionSessions - cleared) }
         cleared.forEach {
             tokenStore.clearPendingPinnedAttentionFor(it)
+            forgetPendingAlert(it)
             CopilotIslandService.cancelCrossHostSessionAlert(getApplication(), it, force = true)
         }
     }
@@ -5364,6 +5386,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         tokenStore.clearPendingPinnedAttentionFor(sessionId)
         if (sessionId !in _uiState.value.attentionSessions) return
         _uiState.update { it.copy(attentionSessions = it.attentionSessions - sessionId) }
+        forgetPendingAlert(sessionId)
         CopilotIslandService.cancelCrossHostSessionAlert(getApplication(), sessionId, force = true)
     }
 
