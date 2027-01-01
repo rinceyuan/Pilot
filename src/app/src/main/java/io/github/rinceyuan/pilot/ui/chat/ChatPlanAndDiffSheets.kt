@@ -754,7 +754,9 @@ internal fun ChangesetBottomSheet(
                             LaunchedEffect(file.id, file.beforeContent, file.afterContent) {
                                 if (file.diff.isBlank()) onLoadFileDiff(file.id)
                             }
-                            val openTarget = (file.afterContent as? ChangesetContent.Reference)?.uri
+                            val deleted = file.beforeContent != null && file.afterContent == null
+                            // A deleted file's path no longer exists on the host.
+                            val openTarget = if (deleted) null else (file.afterContent as? ChangesetContent.Reference)?.uri
                                 ?.takeIf { it.startsWith("ahp-") || it.startsWith("file://") }
                                 ?: file.path.takeIf { it.isNotBlank() }
                             if (!openTarget.isNullOrBlank()) {

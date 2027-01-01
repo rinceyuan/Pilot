@@ -291,6 +291,9 @@ internal fun TurnItem(
                 }
                 is ChatPart.InputRequest -> InputRequestCard(
                     request = part.request,
+                    // An unanswered question stays in a finished turn without a response (spec); answering it
+                    // then goes nowhere. A turn ended only by a guess (state still null) stays answerable.
+                    turnEnded = !turn.isActive && turn.state != null,
                     isLiveConnected = isLiveConnected,
                     onComplete = { response, answers ->
                         onCompleteInputRequest(part.request.id, response, answers)

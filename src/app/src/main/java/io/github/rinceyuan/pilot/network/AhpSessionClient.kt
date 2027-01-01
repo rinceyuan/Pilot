@@ -1607,6 +1607,8 @@ class AhpSessionClient(
         awpsConnectionId = null
         awpsReconnectionToken = null
         lastAwpsSequenceId = 0L
+        // A partial kept for a resume (screen off mid-snapshot) can't be finished on a new connection.
+        reassembler.clear()
 
         val request = Request.Builder()
             .url(wsUrl)
@@ -3392,7 +3394,8 @@ class AhpSessionClient(
 
     private fun handleJsonRpc(msg: JsonObject) {
         val id = msg["id"]?.jsonPrimitive?.intOrNull
-        if (id != null) {
+        // A request from the host carries a method (and its own id, which may equal one of ours).
+        if (id != null && msg["method"] == null) {
             val deferred = pendingRpcs.remove(id) ?: return
             val err = msg["error"] as? JsonObject
             if (err != null) {

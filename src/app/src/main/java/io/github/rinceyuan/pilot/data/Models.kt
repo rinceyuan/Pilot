@@ -576,7 +576,9 @@ data class CheckpointSummary(
     val tokensRemoved: Long = 0L,
     val messagesRemoved: Int = 0,
     val content: String? = null,
-    val isLoading: Boolean = false
+    val isLoading: Boolean = false,
+    /** Set when the last read failed; content stays null so opening it again retries. */
+    val loadError: String? = null
 )
 
 data class GitHubReferenceItem(

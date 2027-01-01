@@ -1775,11 +1775,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun rejectPlanWithFeedback(requestId: String, feedback: String) {
-        completeInputRequest(requestId, "decline", emptyMap())
+        // Without the decline the plan question stays open and the feedback would queue behind it (again on
+        // every retry).
+        if (!completeInputRequest(requestId, "decline", emptyMap())) return
         val trimmed = feedback.trim()
         if (trimmed.isNotEmpty()) {
+            val sessionUri = liveState.value.sessionUri
             viewModelScope.launch {
                 delay(350L)
+                // Switched chats meanwhile: the feedback belongs to the plan's session.
+                if (liveState.value.sessionUri != sessionUri) return@launch
                 sendReply("请按以下意见修改计划：\n$trimmed", sendAsSteering = false)
             }
         }

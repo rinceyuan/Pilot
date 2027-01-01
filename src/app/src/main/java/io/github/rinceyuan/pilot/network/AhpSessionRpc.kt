@@ -1242,8 +1242,9 @@ suspend fun AhpSessionClient.readCheckpoint(checkpointNumber: Int) {
     val sessionUri = currentSessionUri ?: return
     _state.update { s ->
         if (s.sessionUri != sessionUri) s
-        else s.copy(checkpoints = s.checkpoints.map { if (it.number == checkpointNumber) it.copy(isLoading = true) else it })
+        else s.copy(checkpoints = s.checkpoints.map { if (it.number == checkpointNumber) it.copy(isLoading = true, loadError = null) else it })
     }
+    var loadError: String? = null
     val content = runCatchingActive {
         val res = rpcCall(
             "extensions/readCheckpoint",
@@ -1258,14 +1259,15 @@ suspend fun AhpSessionClient.readCheckpoint(checkpointNumber: Int) {
             ?: res["text"]?.jsonPrimitive?.contentOrNull
             ?: "(检查点暂无正文内容)"
     }.getOrElse { err ->
-        "读取检查点失败: ${err.message ?: "未知错误"}"
+        loadError = "读取检查点失败: ${err.message ?: "未知错误"}"
+        null
     }
     if (currentSessionUri != sessionUri) return
     _state.update { s ->
         if (s.sessionUri != sessionUri) return@update s
         s.copy(
             checkpoints = s.checkpoints.map {
-                if (it.number == checkpointNumber) it.copy(content = content, isLoading = false) else it
+                if (it.number == checkpointNumber) it.copy(content = content ?: it.content, isLoading = false, loadError = loadError) else it
             }
         )
     }
@@ -1442,7 +1444,10 @@ suspend fun AhpSessionClient.disposeCurrentSession(expectedSessionUri: String? =
 internal fun AhpSessionClient.toFileUri(pathOrUri: String): String {
     val trimmed = pathOrUri.trim()
     if (trimmed.startsWith("file://") || trimmed.startsWith("ahp-")) return trimmed
+    // Only what a URI parser would misread is escaped: `#` starts a fragment, `?` a query and `%` an escape
+    // (C:\Projects\C#\App reached the host as C:\Projects\C). The host's parser copes with the rest.
     val normalized = trimmed.replace('\\', '/')
+        .replace("%", "%25").replace("#", "%23").replace("?", "%3F")
     return if (normalized.startsWith("/")) "file://$normalized" else "file:///$normalized"
 }
 
@@ -1887,7 +1892,8 @@ suspend fun AhpSessionClient.fetchCompletions(text: String, offset: Int = text.l
     } catch (ce: kotlinx.coroutines.CancellationException) {
         throw ce
     } catch (t: Throwable) {
-        Log.d("AhpClient", "completions($text) unavailable: ${t.message}")
+        // The draft itself stays out of logs (lite builds copy logcat to files).
+        Log.d("AhpClient", "completions(len=${text.length}) unavailable: ${t.message}")
         emptyList()
     }
 }

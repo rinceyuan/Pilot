@@ -79,10 +79,13 @@ class ResilientDns internal constructor(
     }
 
     fun clearCache() {
-        synchronized(lock) {
-            cache.clear()
-            lastPersistedAtMs = 0L
-            runCatching { cacheFile?.delete() }
+        // diskLock first (as persistToDisk): a write in progress would otherwise put the old file back.
+        synchronized(diskLock) {
+            synchronized(lock) {
+                cache.clear()
+                lastPersistedAtMs = 0L
+                runCatching { cacheFile?.delete() }
+            }
         }
     }
 

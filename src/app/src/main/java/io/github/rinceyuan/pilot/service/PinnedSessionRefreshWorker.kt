@@ -260,6 +260,13 @@ class PinnedSessionRefreshWorker(
                 }
                 Quadruple(envsDef.await(), sessionsDef.await(), pinsDef.await(), tasksDef.await())
             }
+            // The app came to the foreground during the fetch (e.g. from a notification): it owns the snapshot,
+            // badges and alerts now. Saved from here, results from before it opened a session brought a
+            // cleared badge and its notification back.
+            if (isForegroundAppActive || isTaskFeedLive) {
+                Log.d(TAG, "Dropped background check: app became active during the fetch")
+                return Result.success()
+            }
 
             val onlineHostIds = envs
                 .filter { it.kind == "user-local" && it.status == "online" }

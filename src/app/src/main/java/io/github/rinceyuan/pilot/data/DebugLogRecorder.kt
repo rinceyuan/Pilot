@@ -47,7 +47,8 @@ object DebugLogRecorder {
                         val line = reader.readLine() ?: break
                         if (isNoise(line)) continue
                         val writer = out ?: break
-                        writer.write(line)
+                        // Same redaction as the diagnostics log: these files can be pulled or shared too.
+                        writer.write(ConnectionDiagnosticsLog.redactSensitive(line))
                         writer.newLine()
                         written += line.toByteArray(Charsets.UTF_8).size + 1
                         // Flush whenever logcat has nothing more queued so the latest lines are always on disk

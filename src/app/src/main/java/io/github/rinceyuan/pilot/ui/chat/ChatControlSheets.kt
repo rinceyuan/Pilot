@@ -831,6 +831,13 @@ internal fun SessionControlBottomSheet(
                                                 color = GhColors.TextPrimary
                                             )
                                         }
+                                    } else if (cp.loadError != null) {
+                                        Text(
+                                            text = "${cp.loadError}（点此重试）",
+                                            fontSize = 11.sp,
+                                            color = GhColors.Red,
+                                            modifier = Modifier.clickable { onReadCheckpoint(cp.number) }
+                                        )
                                     }
                                 }
                             }

@@ -125,11 +125,8 @@ fun AhpParser.parseChangesetFile(obj: JsonObject): ChangesetFileDiff? {
         ?: obj["path"]?.primOrNull?.contentOrNull
         ?: obj["uri"]?.primOrNull?.contentOrNull
         ?: id
-    val cleanPath = rawUri
-        .removePrefix("file:///")
-        .removePrefix("file://")
-        // URLDecoder treats '+' as space (application/x-www-form-urlencoded); preserve literal '+' in file paths.
-        .let { runCatching { java.net.URLDecoder.decode(it.replace("+", "%2B"), "UTF-8") }.getOrDefault(it) }
+    // Keeps the leading '/' of POSIX paths and the \\server of UNC ones (plain prefix removal dropped both).
+    val cleanPath = normalizeRemoteDirectoryPath(rawUri) ?: rawUri
     val diffObj = edit?.get("diff") as? JsonObject
     val added = diffObj?.get("added")?.primOrNull?.intOrNull ?: 0
     val removed = diffObj?.get("removed")?.primOrNull?.intOrNull ?: 0
@@ -409,8 +406,8 @@ fun AhpParser.parseListProjectsResult(result: JsonElement): List<RemoteProjectIn
             ?: o["uri"]?.primOrNull?.contentOrNull
             ?: return@mapNotNull null
         // The CLI stores Windows projects as extended-length paths (`\\?\C:\...`), which file URIs cannot carry.
-        val cleanPath = rawPath.removePrefix("file:///").removePrefix("file://")
-            .removePrefix("\\\\?\\").removePrefix("//?/")
+        // Also turns `\\?\UNC\srv\share` into `\\srv\share` and keeps the leading '/' of POSIX paths.
+        val cleanPath = normalizeRemoteDirectoryPath(rawPath) ?: return@mapNotNull null
         val name = o["name"]?.primOrNull?.contentOrNull?.ifBlank { null }
             ?: cleanPath.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
         val id = o["id"]?.primOrNull?.contentOrNull ?: cleanPath

@@ -158,10 +158,12 @@ internal fun InputRequestCard(
     request: ChatInputRequest,
     isLiveConnected: Boolean,
     onComplete: (String, Map<String, ChatInputAnswerPayload>) -> Unit,
-    onRejectPlanWithFeedback: (String) -> Unit = {}
+    onRejectPlanWithFeedback: (String) -> Unit = {},
+    turnEnded: Boolean = false
 ) {
-    if (!request.isPending) {
+    if (!request.isPending || turnEnded) {
         val statusLabel = when (request.response) {
+            null, "" -> "未回答（本轮已结束）"
             "accept" -> "已提交回复"
             "decline" -> "已拒绝"
             "cancel" -> "已取消"
@@ -267,6 +269,18 @@ internal fun InputRequestCard(
                 "multi-select" -> {
                     val selected = multiSelections[q.id].orEmpty().toList()
                     val freeform = freeformValues[q.id]?.trim()?.takeIf { it.isNotBlank() }
+                    val count = selected.size + (if (freeform != null) 1 else 0)
+                    if (count > 0 || q.required) {
+                        // min / max count the chosen options here (spec: ChatInputMultiSelectQuestion).
+                        if (q.min != null && count < q.min) {
+                            validationError = "「${q.title.ifBlank { q.id }}」至少选择 ${q.min} 项"
+                            return
+                        }
+                        if (q.max != null && count > q.max) {
+                            validationError = "「${q.title.ifBlank { q.id }}」最多选择 ${q.max} 项"
+                            return
+                        }
+                    }
                     if (selected.isEmpty() && freeform == null) {
                         if (q.required) {
                             validationError = "请至少选择一项「${q.title.ifBlank { q.id }}」"

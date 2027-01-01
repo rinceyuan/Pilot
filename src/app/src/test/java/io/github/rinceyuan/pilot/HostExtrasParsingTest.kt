@@ -430,6 +430,14 @@ class HostExtrasParsingTest {
     }
 
     @Test
+    fun listProjects_keepsUncSharesAndPosixRoots() {
+        val projects = AhpParser.parseListProjectsResult(
+            obj("""{"projects":[{"id":"p1","path":"\\\\?\\UNC\\srv\\share\\repo"},{"id":"p2","path":"file:///home/u/p"}]}""")
+        )
+        assertEquals(listOf("\\\\srv\\share\\repo", "/home/u/p"), projects.map { it.path })
+    }
+
+    @Test
     fun terminal_detectsUnansweredCursorQuery() {
         assertEquals(2, AhpTerminalParser.cursorQueryCount("\u001B[6nabc\u001B[6n"))
         assertEquals(0, AhpTerminalParser.cursorQueryCount("plain"))
