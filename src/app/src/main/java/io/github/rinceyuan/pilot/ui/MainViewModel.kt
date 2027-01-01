@@ -2030,6 +2030,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         pendingDeepLinkSessionId = null
         CopilotIslandService.cancelAllCrossHostAlerts(getApplication())
+        // stop() only cancels an alert this process posted; one from before a restart would outlive the account.
+        CopilotIslandService.cancelAttentionAlert(getApplication(), force = true)
         CopilotIslandService.stop(getApplication())
         taskFeedClient.stop()
         ahpClient.clearOversizedChatUris()
@@ -5309,8 +5311,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val resp = api.pinTask(token, taskId)
                     diagnosticsLog.record("Pins", "pin task=$taskId session=${session.id.take(8)} resp=${resp.take(160)}")
                 }
-                // Keep overlaying until a refresh that started after this point has replaced the pin list.
-                pinChange.confirmedAtMs = System.currentTimeMillis()
+                // Keep overlaying until a refresh that started after this point has replaced the pin list. A pin is
+                // confirmed only once keepPinnedTaskListed is done: a refresh started while it unarchives the task
+                // would read the pin list without it and show the pin gone for a moment.
+                if (wasPinned) pinChange.confirmedAtMs = System.currentTimeMillis()
                 // Device: the pin call succeeded, yet the next refresh dropped it: the task was archived while its
                 // session kept running on the host, and the pin list leaves archived tasks out. Pinning means the
                 // user wants it, so restore the task; only a deleted one falls back to a local pin.
@@ -5320,6 +5324,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     PinKept.LOCAL -> "已置顶（云端任务已删除，改为本机置顶）"
                     PinKept.SERVER -> "已置顶该会话"
                 }
+                if (!wasPinned) pinChange.confirmedAtMs = System.currentTimeMillis()
                 _uiState.update { it.copy(toastMessage = toast) }
             } catch (e: CancellationException) {
                 pendingPinChanges.remove(taskId, pinChange)
