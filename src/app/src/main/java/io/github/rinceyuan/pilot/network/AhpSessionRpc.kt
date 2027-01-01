@@ -1846,7 +1846,12 @@ suspend fun AhpSessionClient.openRemoteFile(uriOrPath: String) {
                 "(二进制文件：${contentType ?: "binary"}，暂不支持文本预览)"
             } else {
                 runCatching {
-                    val decodedBytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT)
+                    // Only the first 40 000 characters are shown: decoding a whole large file (up to the 32 MB frame)
+                    // into bytes and then a String first risked running out of memory.
+                    val head = if (data.length > REMOTE_FILE_BASE64_HEAD) {
+                        data.substring(0, REMOTE_FILE_BASE64_HEAD).filterNot(Char::isWhitespace).let { it.substring(0, it.length - it.length % 4) }
+                    } else data
+                    val decodedBytes = android.util.Base64.decode(head, android.util.Base64.DEFAULT)
                     val sampleLen = minOf(decodedBytes.size, 4096)
                     val hasNullByte = (0 until sampleLen).any { decodedBytes[it] == 0.toByte() }
                     if (hasNullByte) "(二进制文件，暂不支持文本预览)"
@@ -1886,6 +1891,9 @@ suspend fun AhpSessionClient.openRemoteFile(uriOrPath: String) {
         }
     }
 }
+
+/** Base64 characters decoded for a preview: ~120 KB, enough for its 40 000 characters even in 3-byte UTF-8. */
+private const val REMOTE_FILE_BASE64_HEAD = 160_000
 
 fun AhpSessionClient.dismissRemoteFile() {
     _state.update { it.copy(remoteFilePreview = null) }

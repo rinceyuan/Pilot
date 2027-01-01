@@ -24,8 +24,10 @@ class ConnectionDiagnosticsLog internal constructor(
     private val lock = Any()
 
     fun record(tag: String, message: String) {
-        val cleanMsg = redactSensitive(message).replace('\n', ' ').replace('\r', ' ').trim()
-        if (cleanMsg.isEmpty()) return
+        val fullMsg = redactSensitive(message).replace('\n', ' ').replace('\r', ' ').trim()
+        if (fullMsg.isEmpty()) return
+        // One line larger than a file would overflow the two-file bound (a long RPC error, a huge list).
+        val cleanMsg = if (fullMsg.length > MAX_LINE_CHARS) fullMsg.take(MAX_LINE_CHARS) + "…(+${fullMsg.length - MAX_LINE_CHARS})" else fullMsg
         val ts = TIME_FMT.format(clock())
         val line = "$ts [$tag] $cleanMsg\n"
         val lineByteSize = line.toByteArray(Charsets.UTF_8).size
@@ -98,6 +100,7 @@ class ConnectionDiagnosticsLog internal constructor(
         private const val CURRENT_FILE = "pilot-diag.log"
         private const val ARCHIVED_FILE = "pilot-diag.log.1"
         internal const val MAX_FILE_BYTES = 256L * 1024L // 2 files * 256 KB = 512 KB total cap
+        internal const val MAX_LINE_CHARS = 4000
         private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ISO_INSTANT.withZone(ZoneOffset.UTC)
 
         private val GITHUB_TOKEN_REGEX = Regex("""\b(gh[opusr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b""")

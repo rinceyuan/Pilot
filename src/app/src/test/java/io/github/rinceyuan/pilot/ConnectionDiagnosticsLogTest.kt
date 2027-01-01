@@ -59,6 +59,15 @@ class ConnectionDiagnosticsLogTest {
     }
 
     @Test
+    fun oneHugeEvent_staysWithinTheFileBound() {
+        val dir = tempFolder.newFolder("diag-huge")
+        val log = ConnectionDiagnosticsLog(dir)
+        log.record("AhpPerf", "x".repeat(1_000_000))
+        val size = java.io.File(dir, "pilot-diag.log").length()
+        assertTrue("one line of $size bytes", size <= ConnectionDiagnosticsLog.MAX_FILE_BYTES)
+    }
+
+    @Test
     fun recordRotateExportAndClear_enforcesBoundedSizeAndPreservesOrder() {
         val dir = tempFolder.newFolder("diag")
         var step = 0L
