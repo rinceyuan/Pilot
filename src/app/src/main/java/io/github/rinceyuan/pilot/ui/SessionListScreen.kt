@@ -52,7 +52,6 @@ import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
@@ -64,6 +63,8 @@ import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.SaveAlt
+import androidx.compose.material.icons.filled.ScreenLockPortrait
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -3091,7 +3092,7 @@ private fun AccountMenuBottomSheet(
                     )
                     HorizontalDivider(color = GhColors.Border.copy(alpha = 0.6f))
                     AccountMenuRow(
-                        icon = Icons.Default.Cable,
+                        icon = Icons.Default.ScreenLockPortrait,
                         iconTint = GhColors.Primary,
                         title = "锁屏保持主机连接：" + if (state.screenOffHostKeepAlive) "开" else "关",
                         subtitle = if (state.screenOffHostKeepAlive) {
@@ -3152,7 +3153,7 @@ private fun AccountMenuBottomSheet(
                     )
                     HorizontalDivider(color = GhColors.Border.copy(alpha = 0.6f))
                     AccountMenuRow(
-                        icon = Icons.Default.Description,
+                        icon = Icons.Default.SaveAlt,
                         iconTint = GhColors.Primary,
                         title = "导出诊断日志",
                         subtitle = "导出脱敏的连接/网络日志（不含对话内容）",
@@ -3160,7 +3161,7 @@ private fun AccountMenuBottomSheet(
                     )
                     HorizontalDivider(color = GhColors.Border.copy(alpha = 0.6f))
                     AccountMenuRow(
-                        icon = Icons.Default.Description,
+                        icon = Icons.Default.Computer,
                         iconTint = GhColors.Primary,
                         title = "发送诊断日志到电脑",
                         subtitle = "通过实时通道直接写到在线电脑的 pilot-diagnostics 文件夹",
