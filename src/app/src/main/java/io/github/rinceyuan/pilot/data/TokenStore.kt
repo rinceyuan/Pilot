@@ -711,6 +711,19 @@ class TokenStore internal constructor(
         prefs.edit { if (set.isEmpty()) remove(KEY_PROBE_RESUME_UNSUPPORTED) else putStringSet(KEY_PROBE_RESUME_UNSUPPORTED, set) }
     }
 
+    /** Host id to when it refused getAutopilotObjectiveState; see AhpSessionClient.autopilotObjectiveUnsupportedAtMs. */
+    fun getAutopilotObjectiveUnsupported(): Map<String, Long> =
+        prefs.getStringSet(KEY_AUTOPILOT_OBJECTIVE_UNSUPPORTED, emptySet()).orEmpty().mapNotNull { entry ->
+            val env = entry.substringBefore('|')
+            val at = entry.substringAfter('|', "").toLongOrNull() ?: return@mapNotNull null
+            if (env.isNotBlank()) env to at else null
+        }.toMap()
+
+    fun setAutopilotObjectiveUnsupported(marks: Map<String, Long>) {
+        val set = marks.entries.take(16).mapTo(LinkedHashSet()) { "${it.key}|${it.value}" }
+        prefs.edit { if (set.isEmpty()) remove(KEY_AUTOPILOT_OBJECTIVE_UNSUPPORTED) else putStringSet(KEY_AUTOPILOT_OBJECTIVE_UNSUPPORTED, set) }
+    }
+
     /** Session URI to (replays the host cut off, when); see AhpSessionClient.replayDropCounts. */
     fun getReplayDropCounts(): Map<String, Pair<Int, Long>> = getCountedStrings(KEY_REPLAY_DROP_COUNTS).mapValues { it.value.first.toInt() to it.value.second }
 
@@ -804,6 +817,7 @@ class TokenStore internal constructor(
             remove(KEY_RECONNECT_STATE)
             remove(KEY_REPLAY_DROPS)
             remove(KEY_PROBE_RESUME_UNSUPPORTED)
+            remove(KEY_AUTOPILOT_OBJECTIVE_UNSUPPORTED)
             remove(KEY_REPLAY_DROP_COUNTS)
             remove(KEY_RESUME_IDLE_LIMITS)
             remove(KEY_BIG_REPLAYS)
@@ -881,6 +895,7 @@ class TokenStore internal constructor(
         internal const val KEY_RECONNECT_STATE = "reconnect_state_v1"
         internal const val KEY_REPLAY_DROPS = "replay_drops_v1"
         internal const val KEY_PROBE_RESUME_UNSUPPORTED = "probe_resume_unsupported_v1"
+        internal const val KEY_AUTOPILOT_OBJECTIVE_UNSUPPORTED = "autopilot_objective_unsupported_v1"
         internal const val KEY_REPLAY_DROP_COUNTS = "replay_drop_counts_v1"
         internal const val KEY_RESUME_IDLE_LIMITS = "resume_idle_limits_v1"
         internal const val KEY_BIG_REPLAYS = "big_replays_v1"

@@ -955,7 +955,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val hadSome = backgroundStatusCheckedAt[uri]?.second == true
                     // Autopilot asks for its objective, which a host without getAutopilotObjectiveState never has:
                     // with it every open asked (device: 132 of 132, all mode=autopilot hint=0 idle).
-                    val objectiveReadable = ahpClient.connectedEnvId?.let { it !in ahpClient.autopilotObjectiveUnsupportedEnvs } ?: true
+                    val objectiveReadable = !ahpClient.autopilotObjectiveUnsupported(ahpClient.connectedEnvId)
                     val mayHaveSome = live.backgroundTaskHintCount > 0 || live.activeTurnId != null ||
                         (live.sessionMode == "autopilot" && objectiveReadable) || hadSome
                     if (!mayHaveSome) {
@@ -1109,6 +1109,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ahpClient.onReplayDropsChanged = { drops -> tokenStore.setReplayDrops(drops) }
         ahpClient.onPrewarmProbeClientIdsChanged = { ids -> tokenStore.setPrewarmProbeClientIds(ids) }
         ahpClient.seedProbeResumeUnsupported(tokenStore.getProbeResumeUnsupported())
+        ahpClient.seedAutopilotObjectiveUnsupported(tokenStore.getAutopilotObjectiveUnsupported())
+        ahpClient.onAutopilotObjectiveUnsupportedChanged = { marks -> tokenStore.setAutopilotObjectiveUnsupported(marks) }
         ahpClient.seedReplayDropCounts(tokenStore.getReplayDropCounts())
         ahpClient.onReplayDropCountsChanged = { counts -> tokenStore.setReplayDropCounts(counts) }
         ahpClient.seedResumeIdleLimits(tokenStore.getResumeIdleLimits())

@@ -114,6 +114,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     @Volatile var rejectionDelayMs = 0L
     /** Rejects client dispatchActions of these action types instead of echoing them. */
     val rejectActionTypes = ConcurrentHashMap.newKeySet<String>()
+    /** Methods answered with this JSON-RPC error (code, message) instead of a result. */
+    val rpcErrors = ConcurrentHashMap<String, Pair<Int, String>>()
     /** Answers the legacy cloud history request (`tasks/{id}/events`) by attempt number (1-based); null = 404. */
     @Volatile var historyEvents: ((attempt: Int) -> MockResponse)? = null
     val historyRequests = AtomicInteger(0)
@@ -316,6 +318,14 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                 put("jsonrpc", "2.0")
                 put("id", id)
                 putJsonObject("error") { put("code", -32001); put("message", "authentication failed") }
+            })
+            return
+        }
+        rpcErrors[method]?.let { (code, message) ->
+            sendRpc(conn, buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", id)
+                putJsonObject("error") { put("code", code); put("message", message) }
             })
             return
         }

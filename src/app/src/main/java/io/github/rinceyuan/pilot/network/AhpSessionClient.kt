@@ -313,8 +313,36 @@ class AhpSessionClient(
     /** Invoked (on the socket thread) when the host rejected one of [retryableSends] for unbound credentials. */
     @Volatile var onCredentialPinFailure: ((io.github.rinceyuan.pilot.data.RetryableSend) -> Unit)? = null
 
-    /** Hosts that answered `extensions/getAutopilotObjectiveState` with -32601 (method not found); not asked again. */
-    internal val autopilotObjectiveUnsupportedEnvs: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    /**
+     * Hosts that refused `extensions/getAutopilotObjectiveState` (any RPC error: the relay emits it, the CLI host does
+     * not implement it and "degrades"), and when. Only -32601 counted and only in memory: on device it never once
+     * succeeded, yet every open of an autopilot chat asked again, and its background-status check with it (51
+     * getBackgroundTasks in 3 h, all hint=0). Kept across restarts for [AUTOPILOT_OBJECTIVE_UNSUPPORTED_MS].
+     */
+    internal val autopilotObjectiveUnsupportedAtMs = ConcurrentHashMap<String, Long>()
+
+    @Volatile var onAutopilotObjectiveUnsupportedChanged: ((Map<String, Long>) -> Unit)? = null
+
+    fun seedAutopilotObjectiveUnsupported(marks: Map<String, Long>) {
+        val now = System.currentTimeMillis()
+        marks.forEach { (env, at) -> if (env.isNotBlank() && now - at < AUTOPILOT_OBJECTIVE_UNSUPPORTED_MS) autopilotObjectiveUnsupportedAtMs[env] = at }
+    }
+
+    internal fun autopilotObjectiveUnsupported(envId: String?): Boolean {
+        val at = envId?.let { autopilotObjectiveUnsupportedAtMs[it] } ?: return false
+        return System.currentTimeMillis() - at < AUTOPILOT_OBJECTIVE_UNSUPPORTED_MS
+    }
+
+    internal fun noteAutopilotObjectiveSupport(envId: String, refusal: AhpRpcException?) {
+        val changed = if (refusal != null) {
+            val first = autopilotObjectiveUnsupportedAtMs.put(envId, System.currentTimeMillis()) == null
+            if (first) onDiagEvent?.invoke("AhpPerf", "autopilot objective refused env=$envId: ${refusal.code} ${refusal.rpcMessage.take(80)}")
+            true
+        } else {
+            autopilotObjectiveUnsupportedAtMs.remove(envId) != null
+        }
+        if (changed) onAutopilotObjectiveUnsupportedChanged?.invoke(autopilotObjectiveUnsupportedAtMs.toMap())
+    }
 
     /** Invoked (on the socket thread) when withdrawing a pending message failed because the runtime already has it. */
     @Volatile var onPendingMessageHandedOff: ((String) -> Unit)? = null
@@ -4272,6 +4300,7 @@ internal const val SCREEN_OFF_PARKED_KEEP = 3
         internal const val RESUME_IDLE_LIMIT_MIN_MS = 8 * 60_000L
         internal const val RESUME_IDLE_LIMIT_MEMORY_MS = 7 * 24 * 60 * 60_000L
         internal const val REPLAY_DROPS_TO_SKIP = 2
+        internal const val AUTOPILOT_OBJECTIVE_UNSUPPORTED_MS = 24 * 60 * 60_000L
         /** ~2 MB received by one hot replay (JSON characters, ~bytes). */
         internal const val BIG_REPLAY_CHARS = 2L * 1024 * 1024
         /** Azure Web PubSub keeps a dropped reliable connection's session for about a minute. */

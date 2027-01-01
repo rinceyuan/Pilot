@@ -18,6 +18,7 @@ import io.github.rinceyuan.pilot.network.openChangeset
 import io.github.rinceyuan.pilot.network.updateSessionConfig
 import io.github.rinceyuan.pilot.network.sendUserMessage
 import io.github.rinceyuan.pilot.network.cancelPendingMessage
+import io.github.rinceyuan.pilot.network.fetchBackgroundAndAutopilotStatus
 import io.github.rinceyuan.pilot.network.retryCloudHistoryBackfill
 import io.github.rinceyuan.pilot.network.writeHostTextFile
 import kotlinx.coroutines.async
@@ -674,6 +675,23 @@ class FakeHostConnectionTest {
             Thread.sleep(50)
         }
         fail("approval lost: phone shows ${toolPart(client.state.value, "c1")?.status}, host never received it")
+    }
+
+    @Test
+    fun autopilotObjectiveRefusedByTheHost_isNotAskedAgain_evenAfterARestart() {
+        // The CLI host does not implement it and "degrades": not the standard -32601.
+        host.rpcErrors["extensions/getAutopilotObjectiveState"] = -32603 to "relay host does not implement vendor method"
+        var saved: Map<String, Long> = emptyMap()
+        client.onAutopilotObjectiveUnsupportedChanged = { saved = it }
+        attach()
+        runBlocking {
+            client.fetchBackgroundAndAutopilotStatus()
+            client.fetchBackgroundAndAutopilotStatus()
+        }
+        assertEquals(1, host.receivedMethods().count { it == "extensions/getAutopilotObjectiveState" })
+        val restarted = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
+        restarted.seedAutopilotObjectiveUnsupported(saved)
+        assertTrue(restarted.autopilotObjectiveUnsupported(host.env.id))
     }
 
     @Test
