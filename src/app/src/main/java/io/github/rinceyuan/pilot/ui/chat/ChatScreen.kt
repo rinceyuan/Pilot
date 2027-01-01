@@ -1754,18 +1754,33 @@ fun ChatScreen(
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f)
                         )
-                        OutlinedButton(
-                            onClick = onCreateNewSessionOnSameHost,
-                            border = BorderStroke(1.dp, GhColors.Yellow.copy(alpha = 0.7f)),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-                            modifier = Modifier.height(30.dp)
-                        ) {
-                            Text(
-                                text = "新建会话",
-                                color = GhColors.Yellow,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                        // The host asks for the session to be resumed; a host restart does that and re-attaches it.
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp), horizontalAlignment = Alignment.End) {
+                            OutlinedButton(
+                                onClick = { showRestartHostConfirm = true },
+                                enabled = hostRestartStatus.isNullOrBlank(),
+                                border = BorderStroke(1.dp, GhColors.Yellow.copy(alpha = 0.8f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text(
+                                    text = "重启宿主机",
+                                    color = GhColors.Yellow,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            TextButton(
+                                onClick = onCreateNewSessionOnSameHost,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text(
+                                    text = "新建会话",
+                                    color = GhColors.TextSecondary,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
                         }
                     }
                 }

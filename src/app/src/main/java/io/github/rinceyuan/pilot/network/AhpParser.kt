@@ -188,7 +188,7 @@ object AhpParser {
 
     fun parseProjectionStopped(el: JsonElement?): String? {
         if (el == null || el is JsonNull) return null
-        val defaultNotice = "宿主机已停止同步该会话状态（输出过载或已中断），当前无法继续接收新轮次，建议新建远程会话或在电脑端重新打开。"
+        val defaultNotice = "宿主机已停止同步该会话状态（输出过载或已中断），当前无法继续接收新轮次。重启宿主机可原地恢复本会话，也可新建会话。"
         if (el is JsonPrimitive) {
             val boolVal = el.booleanOrNull
             if (boolVal != null) return if (boolVal) defaultNotice else null
@@ -207,7 +207,7 @@ object AhpParser {
             ?: obj["detail"]?.primOrNull?.contentOrNull?.trim()?.ifBlank { null }
             ?: obj["error"]?.primOrNull?.contentOrNull?.trim()?.ifBlank { null }
         return if (!detail.isNullOrBlank()) {
-            "宿主机已停止同步该会话状态：$detail（建议新建远程会话或在电脑端重新打开）"
+            "宿主机已停止同步该会话状态：$detail（重启宿主机可原地恢复本会话，也可新建会话）"
         } else {
             defaultNotice
         }
