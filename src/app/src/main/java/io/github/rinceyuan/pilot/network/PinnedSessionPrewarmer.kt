@@ -441,7 +441,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         // The replay works again from this seq: a mark from an earlier failure (the host had unloaded the session)
         // made the next open skip it and download the cloud history again (device: 24 MB twice within 34 s).
         hotReplayFailedAtMs.remove(sessionUri)
-        noteReplayWentThrough(sessionUri)
+        noteReplayWentThrough(sessionUri, if (isSnapshot) 0L else (finalSeq - cached.lastServerSeq).coerceAtLeast(0L))
         prewarmFailedAtMs.remove(sessionUri)
         val receivedChars = probe.receivedFrameChars.get()
         if (receivedChars >= PREWARM_HEAVY_CHARS) heavyPrewarmChars[sessionUri] = receivedChars

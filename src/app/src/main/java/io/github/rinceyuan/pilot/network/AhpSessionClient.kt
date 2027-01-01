@@ -398,9 +398,21 @@ class AhpSessionClient(
         onReplayDropCountsChanged?.invoke(replayDropCounts.toMap())
     }
 
-    internal fun noteReplayWentThrough(sessionUri: String) {
+    /**
+     * A replay of [sessionUri] carrying [backlog] went through. The recorded drop is no firm size limit then: kept, it
+     * turned away every later replay half its size for a week (device: one drop at 3550, then prewarms of 5241-18976
+     * went through while each open skipped a 3985 replay and showed the chat with its latest turns missing).
+     */
+    internal fun noteReplayWentThrough(sessionUri: String, backlog: Long = 0L) {
         if (replayDropCounts.remove(sessionUri) != null) onReplayDropCountsChanged?.invoke(replayDropCounts.toMap())
+        val (dropped, at) = replayDrops[sessionUri] ?: return
+        if (backlog < dropped / 2) return
+        if (backlog >= dropped) replayDrops.remove(sessionUri) else replayDrops[sessionUri] = (backlog * 2 + 2) to at
+        onReplayDropsChanged?.invoke(replayDrops.toMap())
     }
+
+    /** Host-wide seqs the last incremental replay started behind (see [tryHotIncrementalReplay]). */
+    @Volatile internal var lastReplayBacklog = 0L
 
     internal fun replayCutOffRepeatedly(sessionUri: String): Boolean =
         replayDropCounts[sessionUri]?.let { (n, at) -> n >= REPLAY_DROPS_TO_SKIP && System.currentTimeMillis() - at < REPLAY_DROP_MEMORY_MS } == true
@@ -1113,15 +1125,13 @@ class AhpSessionClient(
     internal val heavyPrewarmChars = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /**
-     * Catching [sessionUri] up only for an alert's text costs more than the text is worth: its chat is too big for the
-     * relay, or its last prewarm brought [ALERT_TEXT_MAX_PREWARM_CHARS] or more (device: 20 MB, 21 s, for a band
-     * notification that still went out generic, and the next session's alert waited behind it).
+     * Catching [sessionUri] up only for an alert's text costs more than the text is worth: its last prewarm brought
+     * [ALERT_TEXT_MAX_PREWARM_CHARS] or more (device: 20 MB, 21 s, for a band notification that still went out generic,
+     * and the next session's alert waited behind it). A chat too big for the relay is no reason by itself: that is its
+     * full snapshot, while its catch-ups are usually small (device: 83 KB, skipped by that rule).
      */
-    internal fun alertTextTooCostly(sessionUri: String): Boolean {
-        if ((heavyPrewarmChars[sessionUri] ?: 0L) >= ALERT_TEXT_MAX_PREWARM_CHARS) return true
-        val chatUri = getCachedSessionSnapshot(sessionUri)?.chatUri ?: return false
-        return chatUri in definitiveOversizedChatUris
-    }
+    internal fun alertTextTooCostly(sessionUri: String): Boolean =
+        (heavyPrewarmChars[sessionUri] ?: 0L) >= ALERT_TEXT_MAX_PREWARM_CHARS
 
     internal val historyBackfillGen = AtomicLong(0L)
 

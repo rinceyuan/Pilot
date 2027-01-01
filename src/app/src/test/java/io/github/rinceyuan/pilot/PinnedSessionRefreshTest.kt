@@ -574,6 +574,25 @@ class PinnedSessionRefreshTest {
     }
 
     @Test
+    fun alertText_isSkippedOnlyAfterAHeavyCatchUp() = runBlocking {
+        val host = FakeAhpHost("alert-cost")
+        val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
+        try {
+            host.snapshotTurns += host.turn("t1", "first", "m1" to "reply 1")
+            withTimeout(15_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Chat") }
+            client.cacheCurrentSessionSnapshot()
+            // Too big for the relay as a whole, yet its catch-ups are small: the alert still gets its text.
+            client.definitiveOversizedChatUris += host.chatUri
+            assertFalse(client.alertTextTooCostly(host.sessionUri))
+            client.heavyPrewarmChars[host.sessionUri] = 20L * 1024 * 1024
+            assertTrue(client.alertTextTooCostly(host.sessionUri))
+        } finally {
+            runCatching { client.closeSocketInternal() }
+            host.close()
+        }
+    }
+
+    @Test
     fun noPrewarmStartsWhileTheSessionIsBeingOpened() = runBlocking {
         val host = FakeAhpHost("opening")
         val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
@@ -664,6 +683,15 @@ class PinnedSessionRefreshTest {
             assertNotNull(client.replayDropBacklog("s9"))
             client.forgetPrewarmProbeClients()
             assertNull(client.replayDropBacklog("s9"))
+
+            // A replay the recorded drop would have turned away went through: the limit moves up past it.
+            client.recordReplayDrop("s7", 3_550L)
+            client.noteReplayWentThrough("s7", backlog = 1_000L)
+            assertEquals("a smaller one says nothing", 3_550L, client.replayDropBacklog("s7"))
+            client.noteReplayWentThrough("s7", backlog = 2_000L)
+            assertTrue("a replay of 2000 is not skipped again", 2_000L < client.replayDropBacklog("s7")!! / 2)
+            client.noteReplayWentThrough("s7", backlog = 5_241L)
+            assertNull("one past the drop shows it was no size limit", client.replayDropBacklog("s7"))
         } finally {
             host.close()
         }

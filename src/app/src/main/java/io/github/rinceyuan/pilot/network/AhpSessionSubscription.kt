@@ -1877,7 +1877,7 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
     } else null
     if (canTryHotIncremental && cachedTarget != null) {
         if (tryHotIncrementalReplay(token, env, cachedTarget, passiveWarningEarly)) {
-            noteReplayWentThrough(sessionUri)
+            noteReplayWentThrough(sessionUri, lastReplayBacklog)
             onDiagEvent?.invoke(
                 "AhpPerf",
                 "attach done session=$sessionUri path=hotIncremental totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size} kb=${lastReplayChars / 1024}"
@@ -1905,6 +1905,7 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
         val replayed = tryHotIncrementalReplay(token, env, cachedTarget, passiveWarning)
         Log.i("AhpClient", "Cold-socket incremental replay for $sessionUri from seq=${cachedTarget.lastServerSeq}: $replayed")
         if (replayed) {
+            noteReplayWentThrough(sessionUri, lastReplayBacklog)
             onDiagEvent?.invoke(
                 "AhpPerf",
                 "attach done session=$sessionUri path=coldIncremental connectMs=$connectMs totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size} kb=${lastReplayChars / 1024}"
@@ -2627,6 +2628,7 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
     if (webSocket == null || connectedEnvId != env.id || cached.lastServerSeq <= 0L) return false
     // Host-wide seqs since the cached one: a rough size of the backlog this replay would carry.
     val backlog = (lastSeenServerSeq.get() - cached.lastServerSeq).coerceAtLeast(0L)
+    lastReplayBacklog = backlog
     if (cached.turns.isNotEmpty() && bigReplayDeferred(cached.sessionUri)) {
         onDiagEvent?.invoke(
             "AhpPerf",
