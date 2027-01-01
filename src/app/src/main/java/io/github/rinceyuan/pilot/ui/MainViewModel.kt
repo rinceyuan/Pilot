@@ -4360,7 +4360,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshBackgroundStatus() {
         viewModelScope.launch {
-            runCatchingActive { ahpClient.fetchBackgroundAndAutopilotStatus() }
+            // Asked by the user: a host once marked as refusing the objective is asked again (a success clears it).
+            runCatchingActive { ahpClient.fetchBackgroundAndAutopilotStatus(askObjectiveAnyway = true) }
             val after = liveState.value
             after.sessionUri?.let { uri ->
                 val has = after.runningBackgroundWork.isNotEmpty() || !after.autopilotObjective?.objective.isNullOrBlank()

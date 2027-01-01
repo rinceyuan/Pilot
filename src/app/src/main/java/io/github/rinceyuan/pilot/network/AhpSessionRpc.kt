@@ -1157,7 +1157,7 @@ suspend fun AhpSessionClient.setSessionApproveAll(enabled: Boolean): Boolean {
  * Fetches running background tasks (`extensions/getBackgroundTasks`) and Autopilot objective
  * (`extensions/getAutopilotObjectiveState`) for the active live session.
  */
-suspend fun AhpSessionClient.fetchBackgroundAndAutopilotStatus() {
+suspend fun AhpSessionClient.fetchBackgroundAndAutopilotStatus(askObjectiveAnyway: Boolean = false) {
     val sessionUri = currentSessionUri ?: return
     val bgRes = runCatchingActive {
         rpcCall(
@@ -1167,7 +1167,7 @@ suspend fun AhpSessionClient.fetchBackgroundAndAutopilotStatus() {
         ).jsonObject
     }.getOrNull()
     val envId = connectedEnvId
-    val objRes = if (autopilotObjectiveUnsupported(envId)) null else runCatchingActive {
+    val objRes = if (!askObjectiveAnyway && autopilotObjectiveUnsupported(envId)) null else runCatchingActive {
         rpcCall(
             "extensions/getAutopilotObjectiveState",
             buildJsonObject { put("channel", sessionUri) },
@@ -1176,8 +1176,11 @@ suspend fun AhpSessionClient.fetchBackgroundAndAutopilotStatus() {
     }.onSuccess {
         if (envId != null) noteAutopilotObjectiveSupport(envId, refusal = null)
     }.onFailure { e ->
-        // The host's own answer, not a lost connection or a timeout.
-        if (envId != null && e is AhpRpcException) noteAutopilotObjectiveSupport(envId, refusal = e)
+        // The host's own answer, not a lost connection or a timeout; and about the method, not this session or
+        // connection (auth gap, session unloaded or gone, permission), which a host implementing it answers too.
+        if (envId != null && e is AhpRpcException && e.code !in OBJECTIVE_REFUSAL_NOT_ABOUT_SUPPORT) {
+            noteAutopilotObjectiveSupport(envId, refusal = e)
+        }
     }.getOrNull()
     if (currentSessionUri != sessionUri) return
     _state.update { s ->
@@ -1187,6 +1190,9 @@ suspend fun AhpSessionClient.fetchBackgroundAndAutopilotStatus() {
         s.copy(backgroundWork = tasks, autopilotObjective = obj)
     }
 }
+
+/** RPC errors about the session or connection (not found, not initialized, auth, permission, ...), not the method. */
+private val OBJECTIVE_REFUSAL_NOT_ABOUT_SUPPORT = setOf(-32001, -32007, -32008, AhpRpcException.AHP_PERMISSION_DENIED, -32011)
 
 /**
  * Renames the active remote session via `session/titleChanged`.

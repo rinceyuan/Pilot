@@ -695,6 +695,15 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun autopilotObjectiveSessionError_doesNotMarkTheHost() {
+        // A host implementing the method answers "session not found" for an unloaded session: not a refusal.
+        host.rpcErrors["extensions/getAutopilotObjectiveState"] = -32001 to "session not found"
+        attach()
+        runBlocking { client.fetchBackgroundAndAutopilotStatus() }
+        assertFalse(client.autopilotObjectiveUnsupported(host.env.id))
+    }
+
+    @Test
     fun toolApproval_isNotSentToThePreviousChatWhileAnotherAttaches() {
         attach()
         host.emit(host.chatUri, turnStarted("t2", "go"))
