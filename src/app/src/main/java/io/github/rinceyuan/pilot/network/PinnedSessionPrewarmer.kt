@@ -218,7 +218,7 @@ private val sessionOpenedAtMs = java.util.concurrent.ConcurrentHashMap<String, L
 private const val PREWARM_AFTER_OPEN_MS = 30_000L
 
 /** When each session's last prewarm failed (a timeout, the relay closed, ...). */
-private val prewarmFailedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+internal val prewarmFailedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
 private const val PREWARM_RETRY_AFTER_FAILURE_MS = 2 * 60_000L
 
@@ -284,6 +284,13 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
             return null
         }
         prewarmReplayDroppedAtMs.remove(sessionUri, droppedAt)
+    }
+    // The mark above goes with the process; the persisted cut-off record does not (device: 72a7c998 cut off, the app
+    // reinstalled 10 s later, and the next prewarm got cut off the same way).
+    replayDropCounts[sessionUri]?.second?.let { cutOffAt ->
+        if (cached.cachedAtMs <= cutOffAt && System.currentTimeMillis() - cutOffAt < AhpSessionClient.REPLAY_DROP_MEMORY_MS) {
+            return skip("the host cut off a replay of it after its cache was saved, waits for an open")
+        }
     }
 
     val probe = AhpSessionClient(wsHttp, api, json)

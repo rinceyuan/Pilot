@@ -586,6 +586,11 @@ class PinnedSessionRefreshTest {
             val reconnects = host.receivedMethods().count { it == "reconnect" }
             assertNull(withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) })
             assertEquals("not retried before an open", reconnects, host.receivedMethods().count { it == "reconnect" })
+            // Nor after a process restart, which loses the in-memory mark.
+            client.prewarmReplayDroppedAtMs.clear()
+            io.github.rinceyuan.pilot.network.prewarmFailedAtMs.clear()
+            assertNull(withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) })
+            assertEquals("not retried after a restart", reconnects, host.receivedMethods().count { it == "reconnect" })
 
             // The open's full load brings the cache past the seq that was cut off: the next open replays again.
             host.beforeAnswer = null

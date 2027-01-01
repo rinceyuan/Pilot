@@ -730,6 +730,18 @@ class ContextTierAndSessionFilterTest {
     private fun List<ChatTurn>.reduce(vararg actions: String) = actions.fold(this) { t, a -> AhpParser.reduceAction(t, act(a)) }
 
     @Test
+    fun lateContentUpdateKeepsAFinishedToolFinished() {
+        val turns = listOf(ChatTurn(id = "t1", isActive = true)).reduce(
+            """{"type":"chat/toolCallStart","turnId":"t1","toolCallId":"c1","toolName":"bash"}""",
+            """{"type":"chat/toolCallComplete","turnId":"t1","toolCallId":"c1","result":{"success":true}}""",
+            """{"type":"chat/toolCallContentChanged","turnId":"t1","toolCallId":"c1","content":"tail"}"""
+        )
+        val call = turns.single().parts.filterIsInstance<ChatPart.ToolCall>().single()
+        assertEquals(ToolCallStatus.COMPLETED, call.status)
+        assertEquals("tail", call.output)
+    }
+
+    @Test
     fun endedTurn_staysEndedWhenLateUpdatesArrive() {
         val done = emptyList<ChatTurn>().reduce(
             """{"type":"chat/turnStarted","turnId":"t1","message":{"text":"go"}}""",

@@ -360,11 +360,16 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                         maxChars = if (isTaskComplete) 16000 else 3000
                     )
                     val inputLimit = if (isTaskComplete) 16000 else 2000
+                    // A content-only update (no status) never changes the status: arriving after the tool
+                    // ended it would otherwise show the finished tool as running again.
                     val resolvedStatus = if (type == "chat/toolCallContentChanged" &&
                         old.status in setOf(
                             ToolCallStatus.PENDING_CONFIRMATION,
                             ToolCallStatus.PENDING_RESULT_CONFIRMATION,
-                            ToolCallStatus.AUTH_REQUIRED
+                            ToolCallStatus.AUTH_REQUIRED,
+                            ToolCallStatus.COMPLETED,
+                            ToolCallStatus.FAILED,
+                            ToolCallStatus.CANCELLED
                         ) && statusStr.isBlank()
                     ) {
                         old.status
