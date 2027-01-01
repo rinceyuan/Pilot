@@ -441,6 +441,42 @@ class TokenStore internal constructor(
         }
     }
 
+    /**
+     * Every session's last observed state and attention, as the app last knew them. The dashboard snapshot only
+     * changes on a REST refresh: after a restart, states the task feed had moved since looked unchanged-but-old, and
+     * a completion already alerted was taken for a new one and alerted again (device: after an app update).
+     */
+    fun getObservedSessionStates(): Map<String, String> = readTabMap(KEY_OBSERVED_SESSION_STATES) { it }
+
+    fun saveObservedSessionStates(states: Map<String, String>) =
+        writeTabMap(KEY_OBSERVED_SESSION_STATES, states.entries.take(MAX_SAVED_SESSION_ENTRIES).associate { it.key to it.value })
+
+    fun getAttentionSnapshot(): Map<String, SessionAttention> =
+        readTabMap(KEY_ATTENTION_SNAPSHOT) { runCatching { SessionAttention.valueOf(it) }.getOrNull() }
+
+    fun saveAttentionSnapshot(attention: Map<String, SessionAttention>) =
+        writeTabMap(KEY_ATTENTION_SNAPSHOT, attention.entries.take(MAX_SAVED_SESSION_ENTRIES).associate { it.key to it.value.name })
+
+    private fun <T : Any> readTabMap(key: String, parse: (String) -> T?): Map<String, T> {
+        val raw = prefs.getString(key, null).orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        val result = LinkedHashMap<String, T>()
+        for (line in raw.lineSequence()) {
+            val tab = line.indexOf('\t')
+            if (tab > 0 && tab < line.length - 1) parse(line.substring(tab + 1))?.let { result[line.substring(0, tab)] = it }
+        }
+        return result
+    }
+
+    private fun writeTabMap(key: String, values: Map<String, String>) {
+        val serialized = values.entries
+            .filter { (k, v) -> k.isNotBlank() && v.isNotBlank() }
+            .joinToString("\n") { (k, v) -> "${k.replace('\t', ' ').replace('\n', ' ')}\t${v.replace('\t', ' ').replace('\n', ' ')}" }
+        prefs.edit {
+            if (serialized.isBlank()) remove(key) else putString(key, serialized)
+        }
+    }
+
     fun clearPendingPinnedAttentionFor(sessionId: String) {
         if (sessionId.isBlank()) return
         val current = getPendingPinnedAttention()
@@ -776,6 +812,8 @@ class TokenStore internal constructor(
             remove("disposed_sessions")
             remove(KEY_PINNED_OBSERVED_STATES)
             remove(KEY_PENDING_PINNED_ATTENTION)
+            remove(KEY_OBSERVED_SESSION_STATES)
+            remove(KEY_ATTENTION_SNAPSHOT)
             remove(KEY_LAST_PINNED_BG_REFRESH_AT_MS)
         }
     }
@@ -880,6 +918,9 @@ class TokenStore internal constructor(
         internal const val KEY_LAST_PINNED_BG_REFRESH_AT_MS = "last_pinned_bg_refresh_at_ms_v1"
         internal const val KEY_PINNED_OBSERVED_STATES = "pinned_observed_states_v1"
         internal const val KEY_PENDING_PINNED_ATTENTION = "pending_pinned_attention_v1"
+        internal const val KEY_OBSERVED_SESSION_STATES = "observed_session_states_v1"
+        internal const val KEY_ATTENTION_SNAPSHOT = "attention_snapshot_v1"
+        private const val MAX_SAVED_SESSION_ENTRIES = 300
         const val DEFAULT_PINNED_BG_REFRESH_ENABLED = true
         const val DEFAULT_PINNED_BG_REFRESH_INTERVAL_MINUTES = 15
         const val MIN_PINNED_BG_REFRESH_INTERVAL_MINUTES = 15

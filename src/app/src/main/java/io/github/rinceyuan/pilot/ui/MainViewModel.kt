@@ -67,6 +67,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -480,6 +481,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val bandAlertCoalescer = io.github.rinceyuan.pilot.wear.BandAlertCoalescer()
     // Declared before init: applyBandAlertSink (run from the constructor) clears it when band alerts are off.
     private val pendingBandAlerts = java.util.concurrent.ConcurrentHashMap<String, PendingBandAlert>()
+    private var observedStatesSaveJob: Job? = null
     private val wearBridge = io.github.rinceyuan.pilot.wear.WearBridge(
         context = application,
         scope = viewModelScope,
@@ -687,6 +689,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (flips.isNotEmpty()) diagnosticsLog.record("Attention", "via $source: ${flips.joinToString("; ")}")
         persistPinnedBaselineAndAttention(updatedSessions, nextAttention)
+        scheduleObservedStatesSave()
 
         val appCtx = getApplication<Application>()
         for (prevId in cancelIds) {
@@ -723,6 +726,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching { if (wake?.isHeld == true) wake.release() }
                 }
             }
+        }
+    }
+
+    /** Saves the states the next process starts its transitions from (see TokenStore.getObservedSessionStates). */
+    private fun scheduleObservedStatesSave() {
+        observedStatesSaveJob?.cancel()
+        observedStatesSaveJob = viewModelScope.launch {
+            delay(1_000L)
+            val listed = _uiState.value.sessions.mapTo(HashSet()) { it.id }
+            val states = synchronized(attentionLock) { lastObservedSessionStates.filterKeys { it in listed } }
+            withContext(Dispatchers.IO) { tokenStore.saveObservedSessionStates(states) }
         }
     }
 
@@ -1226,19 +1240,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         startWearBridge()
         startSessionLastLines()
+        viewModelScope.launch {
+            _uiState.map { it.attentionSessions }.distinctUntilChanged().drop(1).collectLatest { attention ->
+                delay(1_000L)
+                withContext(Dispatchers.IO) { tokenStore.saveAttentionSnapshot(attention) }
+            }
+        }
         val savedToken = tokenStore.token
         val savedClientId = tokenStore.clientId
         if (!savedToken.isNullOrBlank()) {
             if (savedClientId == GitHubDeviceAuth.CLIENT_ID || savedClientId == "manual") {
                 val cachedSnapshot = tokenStore.loadDashboardSnapshot()
-                if (cachedSnapshot != null) {
-                    synchronized(attentionLock) {
-                        for (s in cachedSnapshot.sessions) {
-                            lastObservedSessionStates[s.id] = s.state
-                        }
-                    }
+                synchronized(attentionLock) {
+                    cachedSnapshot?.sessions?.forEach { s -> lastObservedSessionStates[s.id] = s.state }
+                    // Newer than the snapshot (task feed changes since its last refresh), then the worker's pinned ones.
+                    lastObservedSessionStates.putAll(tokenStore.getObservedSessionStates())
+                    lastObservedSessionStates.putAll(tokenStore.getPinnedObservedStates())
                 }
-                val pendingPinnedAttention = tokenStore.getPendingPinnedAttention()
+                // Badges of sessions not pinned survived no restart; the worker's pinned ones are the latest.
+                val pendingPinnedAttention = tokenStore.getAttentionSnapshot() + tokenStore.getPendingPinnedAttention()
                 _uiState.update {
                     it.copy(
                         screen = AppScreen.SESSIONS,
