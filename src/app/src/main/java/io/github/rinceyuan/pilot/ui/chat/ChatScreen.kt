@@ -628,15 +628,15 @@ fun ChatScreen(
         )
     }
 
+    // Learned phrases come from the user's own messages only: keyed on the turn list, this re-ran for every streamed
+    // delta (~0.7 MB of garbage and 1 ms each in a long chat).
+    val userTexts = liveState.turns.map { it.userText }
     val resolvedQuickPhrases = remember(
-        liveState.turns,
+        userTexts,
         quickPhrases,
         sessionPinnedPhrases,
         hiddenLearnedPhrases,
-        aiLearnedPhrases,
-        liveState.changesets,
-        liveState.changes,
-        liveState.planState.content
+        aiLearnedPhrases
     ) {
         SessionQuickPhrases.resolve(
             turns = liveState.turns,

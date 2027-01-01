@@ -14,6 +14,8 @@ import io.github.rinceyuan.pilot.network.reduceAction
 import io.github.rinceyuan.pilot.network.resolveModelSelectionFromTurns
 import io.github.rinceyuan.pilot.network.stampMissingModel
 import io.github.rinceyuan.pilot.ui.chat.formatDuration
+import io.github.rinceyuan.pilot.ui.chat.MarkdownBlock
+import io.github.rinceyuan.pilot.ui.chat.parseMarkdownBlocks
 import io.github.rinceyuan.pilot.data.SessionAttention
 import io.github.rinceyuan.pilot.ui.MainUiState
 import io.github.rinceyuan.pilot.ui.SessionFilter
@@ -756,6 +758,21 @@ class ContextTierAndSessionFilterTest {
         val turns = waiting.reduce("""{"type":"chat/turnComplete","turnId":"host-id"}""")
         val tool = turns.single().parts.filterIsInstance<ChatPart.ToolCall>().single()
         assertEquals(ToolCallStatus.PENDING_CONFIRMATION, tool.status)
+    }
+
+    @Test
+    fun markdownParagraphsAreSeparateBlocks_soAStreamingReplyReRendersOnlyItsTail() {
+        val blocks = parseMarkdownBlocks("one\nline two\n\n  \nthree\n```kt\ncode\n\nmore\n```\nfour")
+        assertEquals(
+            listOf(
+                MarkdownBlock.ProseBlock("one\nline two"),
+                MarkdownBlock.ParagraphGap,
+                MarkdownBlock.ProseBlock("three"),
+                MarkdownBlock.CodeBlock(code = "code\n\nmore", language = "kt"),
+                MarkdownBlock.ProseBlock("four")
+            ),
+            blocks
+        )
     }
 
     @Test

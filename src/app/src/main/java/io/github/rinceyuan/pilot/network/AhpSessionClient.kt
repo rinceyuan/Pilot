@@ -3524,7 +3524,7 @@ class AhpSessionClient(
                 nextPending = AhpParser.reducePendingMessages(nextPending, action)
                 if (!isPassiveConnection &&
                     s.phase == ConnectionPhase.CONNECTED &&
-                    actionType in setOf("chat/turnStarted", "chat/turnComplete", "chat/pendingMessageSet")
+                    actionType in STALE_ERROR_CLEARING_ACTIONS
                 ) {
                     shouldClearStaleError = true
                 }
@@ -3927,36 +3927,14 @@ class AhpSessionClient(
         if (handleExtraChannelAction(channel, action, params["serverSeq"]?.jsonPrimitive?.longOrNull)) return
 
         val actionType = action["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        if (actionType in setOf(
-                "session/metaChanged",
-                "session/activityChanged",
-                "chat/activityChanged",
-                "chat/pendingMessageSet",
-                "chat/pendingMessageRemoved",
-                "chat/toolCallReady",
-                "chat/toolCallConfirmed",
-                "chat/toolCallResultConfirmed",
-                "chat/toolCallAuthRequired",
-                "chat/toolCallAuthResolved",
-                "chat/inputRequested",
-                "chat/inputAnswerChanged",
-                "chat/inputCompleted",
-                "chat/truncated",
-                "chat/backgroundWorkSet",
-                "chat/backgroundWorkRemoved",
-                "session/mcpServerStateChanged",
-                "session/workingDirectoryReplaced"
-            )
-        ) {
-            if (io.github.rinceyuan.pilot.BuildConfig.DEV_TOOLS) {
-                // metaChanged re-sends the whole checkpoint list each time; its key names are enough to follow it.
-                val detail = if (actionType == "session/metaChanged") {
-                    "_meta=${(action["_meta"] as? JsonObject)?.keys}"
-                } else {
-                    "payload=${action.toString().take(360)}"
-                }
-                Log.d("AhpClient", "action[$actionType] keys=${action.keys} $detail")
+        if (io.github.rinceyuan.pilot.BuildConfig.DEV_TOOLS && actionType in LOGGED_ACTION_TYPES) {
+            // metaChanged re-sends the whole checkpoint list each time; its key names are enough to follow it.
+            val detail = if (actionType == "session/metaChanged") {
+                "_meta=${(action["_meta"] as? JsonObject)?.keys}"
+            } else {
+                "payload=${action.toString().take(360)}"
             }
+            Log.d("AhpClient", "action[$actionType] keys=${action.keys} $detail")
         }
 
         if (channel == currentChatUri) {
@@ -4232,6 +4210,28 @@ internal const val SCREEN_OFF_PARKED_KEEP = 3
         internal const val RESTORED_SOCKET_ACK_TIMEOUT_MS = 6_000L
         internal const val HOST_ACTIVE_SESSIONS_FRESH_MS = 2 * 60_000L
         internal const val LIST_SESSIONS_SHARE_MS = 10_000L
+        /** Actions whose payload a dev build logs (built once: this runs for every incoming action). */
+        private val LOGGED_ACTION_TYPES = setOf(
+            "session/metaChanged",
+            "session/activityChanged",
+            "chat/activityChanged",
+            "chat/pendingMessageSet",
+            "chat/pendingMessageRemoved",
+            "chat/toolCallReady",
+            "chat/toolCallConfirmed",
+            "chat/toolCallResultConfirmed",
+            "chat/toolCallAuthRequired",
+            "chat/toolCallAuthResolved",
+            "chat/inputRequested",
+            "chat/inputAnswerChanged",
+            "chat/inputCompleted",
+            "chat/truncated",
+            "chat/backgroundWorkSet",
+            "chat/backgroundWorkRemoved",
+            "session/mcpServerStateChanged",
+            "session/workingDirectoryReplaced"
+        )
+        private val STALE_ERROR_CLEARING_ACTIONS = setOf("chat/turnStarted", "chat/turnComplete", "chat/pendingMessageSet")
         internal const val PROBE_RESUME_UNSUPPORTED_MS = 24 * 60 * 60_000L
         internal const val REPLAY_DROP_MEMORY_MS = 7 * 24 * 60 * 60_000L
         /** A socket left on a network that is still up acks within a round trip; a stalled one costs this wait. */

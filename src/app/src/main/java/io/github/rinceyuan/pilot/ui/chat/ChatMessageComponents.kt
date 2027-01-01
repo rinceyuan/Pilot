@@ -1223,6 +1223,9 @@ internal fun MarkdownContentColumn(content: String) {
                 }
             }
 
+            // With the column's 8 dp spacing this matches the blank line the paragraphs had in one Text (21 sp).
+            MarkdownBlock.ParagraphGap -> Spacer(Modifier.height(5.dp))
+
             is MarkdownBlock.ProseBlock -> {
                 if (block.text.isNotBlank()) {
                     val formatted = remember(block.text, linkListener) {
@@ -1547,6 +1550,8 @@ internal sealed class MarkdownBlock {
     data class TableBlock(val headers: List<String>, val rows: List<List<String>>) : MarkdownBlock()
     data class QuoteBlock(val text: String) : MarkdownBlock()
     data class ProseBlock(val text: String) : MarkdownBlock()
+    /** Blank line between two paragraphs, which are separate blocks (see parseMarkdownBlocks). */
+    data object ParagraphGap : MarkdownBlock()
 }
 
 private val TABLE_SEPARATOR_REGEX = Regex("""^\s*\|?(?:\s*:?-{1,}:?\s*\|)+\s*:?-{1,}:?\s*\|?\s*$""")
@@ -1579,6 +1584,8 @@ private fun splitTableRow(line: String): List<String> {
     return cells
 }
 
+private val PARAGRAPH_BREAK_REGEX = Regex("\n[ \t]*\n")
+
 internal fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
     val blocks = mutableListOf<MarkdownBlock>()
     for (seg in splitCodeFences(markdown)) {
@@ -1591,7 +1598,16 @@ internal fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
 
         fun flushProse() {
             val joined = proseBuf.joinToString("\n").trim()
-            if (joined.isNotEmpty()) blocks.add(MarkdownBlock.ProseBlock(joined))
+            // One block per paragraph: while a reply streams only its last paragraph changes, so the others keep their
+            // rendered text (one block re-rendered and re-laid out the whole reply for every delta, ~1 MB each).
+            var first = true
+            for (paragraph in joined.split(PARAGRAPH_BREAK_REGEX)) {
+                val text = paragraph.trim()
+                if (text.isEmpty()) continue
+                if (!first) blocks.add(MarkdownBlock.ParagraphGap)
+                blocks.add(MarkdownBlock.ProseBlock(text))
+                first = false
+            }
             proseBuf.clear()
         }
 
