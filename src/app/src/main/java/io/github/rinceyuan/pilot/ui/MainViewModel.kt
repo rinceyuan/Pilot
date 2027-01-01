@@ -3539,6 +3539,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearSessionCacheAndReload() {
         val session = _uiState.value.activeSessionSummary ?: return
         val sessionUri = liveState.value.sessionUri ?: return
+        // Over the host's 32 MiB limit and without cloud history, the cached turns are the only copy: cleared, the
+        // chat stayed empty and every reload ended empty again (device: 25 turns lost, then 6 reloads).
+        val shownChat = liveState.value.chatUri
+        if (shownChat != null && liveState.value.turns.isNotEmpty() && shownChat in ahpClient.definitiveOversizedChatUris &&
+            shownChat in ahpClient.historyUnavailableChatUris
+        ) {
+            diagnosticsLog.record("ChatPerf", "cache clear refused session=$sessionUri: its cached turns are the only copy")
+            _uiState.update {
+                it.copy(toastMessage = "该会话超出宿主机 32MB 上限且云端没有记录，本机缓存是唯一的历史副本，已保留（清除后无法找回）")
+            }
+            return
+        }
         viewModelScope.launch {
             ahpClient.forgetSessionTranscript(sessionUri)
             diagnosticsLog.record("ChatPerf", "cleared cached transcript session=$sessionUri")
