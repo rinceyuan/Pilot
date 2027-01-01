@@ -1584,7 +1584,7 @@ private fun splitTableRow(line: String): List<String> {
     return cells
 }
 
-private val PARAGRAPH_BREAK_REGEX = Regex("\n[ \t]*\n")
+private val PARAGRAPH_BREAK_REGEX = Regex("\n(?:[ \t]*\n)+")
 
 internal fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
     val blocks = mutableListOf<MarkdownBlock>()
@@ -1602,8 +1602,9 @@ internal fun parseMarkdownBlocks(markdown: String): List<MarkdownBlock> {
             // rendered text (one block re-rendered and re-laid out the whole reply for every delta, ~1 MB each).
             var first = true
             for (paragraph in joined.split(PARAGRAPH_BREAK_REGEX)) {
-                val text = paragraph.trim()
-                if (text.isEmpty()) continue
+                // Leading spaces stay: an indented line after a blank one (a list item's paragraph) keeps its indent.
+                val text = paragraph.trimEnd()
+                if (text.isBlank()) continue
                 if (!first) blocks.add(MarkdownBlock.ParagraphGap)
                 blocks.add(MarkdownBlock.ProseBlock(text))
                 first = false

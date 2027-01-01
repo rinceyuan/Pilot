@@ -257,6 +257,17 @@ data class MainUiState(
         return environments.firstOrNull { it.id == envId }?.shortHostName
     }
 
+    /**
+     * Live (the 实时在线 tab and its counts): a session that can be driven now. A cloud session keeps its host id and
+     * last state after the host went offline (`/remote off`, PC shut down); it is read-only then and belongs to history.
+     * Before the host list is known nothing is excluded.
+     */
+    fun isLiveSession(s: SessionSummary): Boolean {
+        if (!s.isLiveCapable || (s.state != "in_progress" && s.state != "idle")) return false
+        if (environments.isEmpty()) return true
+        return environments.any { it.id == s.environmentId && it.status == "online" }
+    }
+
     val filteredSessions: List<SessionSummary>
         get() {
             val byHost = if (selectedHostFilterId.isNullOrBlank()) {
@@ -266,8 +277,8 @@ data class MainUiState(
             }
             val filtered = when (filter) {
                 SessionFilter.ALL -> byHost
-                SessionFilter.LIVE -> byHost.filter { it.isLiveCapable && (it.state == "in_progress" || it.state == "idle") }
-                SessionFilter.HISTORY -> byHost.filter { !it.isLiveCapable || (it.state != "in_progress" && it.state != "idle") }
+                SessionFilter.LIVE -> byHost.filter(::isLiveSession)
+                SessionFilter.HISTORY -> byHost.filterNot(::isLiveSession)
             }
             if (attentionSessions.isEmpty() && pinnedTaskIds.isEmpty() && localPinnedSessionIds.isEmpty()) return filtered
             // Stable sort: pinned always first; within each part needs-action, then unread completions, then server order.
@@ -942,8 +953,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // The sheet's refresh still asks on demand.
                     val live = liveState.value
                     val hadSome = backgroundStatusCheckedAt[uri]?.second == true
+                    // Autopilot asks for its objective, which a host without getAutopilotObjectiveState never has:
+                    // with it every open asked (device: 132 of 132, all mode=autopilot hint=0 idle).
+                    val objectiveReadable = ahpClient.connectedEnvId?.let { it !in ahpClient.autopilotObjectiveUnsupportedEnvs } ?: true
                     val mayHaveSome = live.backgroundTaskHintCount > 0 || live.activeTurnId != null ||
-                        live.sessionMode == "autopilot" || hadSome
+                        (live.sessionMode == "autopilot" && objectiveReadable) || hadSome
                     if (!mayHaveSome) {
                         diagnosticsLog.record("AhpPerf", "background status skipped session=$uri (no hint, idle)")
                     } else {
@@ -3370,6 +3384,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             toast("当前会话或宿主机不可用，无法执行重启")
             return
         }
+        // The restart goes out through a terminal on the live socket: without one it fails, and cancelling the
+        // scheduled auto-reconnect below left the chat dead until a manual refresh.
+        if (!ahpClient.isConnectedToHost(hostId)) {
+            toast("未连接到该宿主机，请先重连会话")
+            return
+        }
         val hostInfo = st.environments.firstOrNull { it.id == hostId }
         val hostName = hostInfo?.shortHostName ?: hostId.take(8)
         val sessionId = live.sessionUri?.removePrefix("ahp-session:/")?.takeIf { it.isNotBlank() }
@@ -3428,11 +3448,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update { it.copy(environments = freshEnvs) }
                     }
                     val candidateEnvs = freshEnvs ?: _uiState.value.environments
-                    val targetEnv = candidateEnvs.firstOrNull { it.id == hostId }
+                    // The old entry may linger offline while the restarted host registered under a new id.
+                    val targetEnv = candidateEnvs.firstOrNull { it.id == hostId && it.status == "online" }
                         ?: candidateEnvs.firstOrNull {
                             it.kind == "user-local" && it.status == "online" && it.shortHostName == hostName
                         }
-                    if (targetEnv != null && targetEnv.status == "online") {
+                    if (targetEnv != null) {
                         _uiState.update { it.copy(hostRestartStatus = "宿主机已上线，正在恢复原会话…") }
                         val heavy = isCurrentChatHeavy()
                         if (heavy) ahpClient.clearLocalRunningTurns()
@@ -3447,7 +3468,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             break
                         }
                         // Host may still be finishing startup or session catalog hydration; reset and retry.
-                        if (stillOnRestartedSession()) ahpClient.prepareForHostRestart("ahp-session:/$sessionId", hostId)
+                        if (stillOnRestartedSession()) ahpClient.prepareForHostRestart("ahp-session:/$sessionId", targetEnv.id)
                     }
                     delay(2_500L)
                 }
@@ -4835,6 +4856,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         snapshotToSave?.let(::persistImageStudio)
     }
+
+    /** Host whose defaults (directory, models) the live state carries: the one the client is connected to. */
+    fun liveHostId(): String? = ahpClient.connectedEnvId
 
     fun closeImageStudio() {
         _uiState.update { st ->

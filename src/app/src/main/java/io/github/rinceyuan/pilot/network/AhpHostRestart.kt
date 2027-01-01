@@ -148,12 +148,18 @@ object AhpHostRestart {
         return Base64.getEncoder().encodeToString(baos.toByteArray())
     }
 
+    // A worker signals ready before its slow owner lookup (the launcher tries its next start method after 2.5 s) and
+    // takes a lock file so only one runs: a second worker would kill the host the first had just restarted.
     internal fun buildWindowsWorkerScript(targetSessionId: String, workingDirectory: String): String {
         val psSid = escapePowerShellSingleQuoted(targetSessionId)
         val psCwd = escapePowerShellSingleQuoted(workingDirectory)
         return """
             |param([string]${"$"}Mode='worker',[string]${"$"}ReadyFile='',[string]${"$"}CopilotHome='')
             |${"$"}sid='$psSid';${"$"}prefCwd='$psCwd'
+            |if(${"$"}Mode -ne 'launch'){
+            |  if(${"$"}ReadyFile){Set-Content -LiteralPath ${"$"}ReadyFile -Value '1' -EA 0}
+            |  try{${"$"}wlock=[IO.File]::Open(${"$"}PSCommandPath+'.worker','CreateNew','Write','None')}catch{exit 0}
+            |}
             |${"$"}log=Join-Path ${"$"}env:TEMP 'pilot-restart-host.log'
             |function WL([string]${"$"}m){try{Add-Content -LiteralPath ${"$"}log -Value ((Get-Date -Format 's')+' '+${"$"}m) -EA 0}catch{}}
             |function RMF([string]${"$"}p){if(${"$"}p){Remove-Item -LiteralPath ${"$"}p -Force -EA 0}}
@@ -261,7 +267,7 @@ object AhpHostRestart {
             |    if(-not ${"$"}cp.HasExited){Stop-Process -Id ${"$"}cp.Id -Force -EA 0}
             |    Start-Sleep 1
             |  }
-            |}finally{RMF ${"$"}ReadyFile;RMF ${"$"}PSCommandPath}
+            |}finally{RMF ${"$"}ReadyFile;if(${"$"}wlock){${"$"}wlock.Close()};RMF (${"$"}PSCommandPath+'.worker');RMF ${"$"}PSCommandPath}
         """.trimMargin()
     }
 

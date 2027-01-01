@@ -578,6 +578,21 @@ class ContextTierAndSessionFilterTest {
     }
 
     @Test
+    fun liveTab_leavesSessionsOfAnOfflineHostToHistory() {
+        fun s(id: String, env: String) = SessionSummary(id = id, state = "idle", environmentId = env, ahpResourceUri = "ahp-session:/$id")
+        val envs = listOf(
+            io.github.rinceyuan.pilot.data.EnvironmentInfo(id = "on", kind = "user-local", status = "online"),
+            io.github.rinceyuan.pilot.data.EnvironmentInfo(id = "off", kind = "user-local", status = "offline")
+        )
+        val sessions = listOf(s("a", "on"), s("b", "off"))
+        val live = MainUiState(sessions = sessions, environments = envs, filter = SessionFilter.LIVE)
+        assertEquals(listOf("a"), live.filteredSessions.map { it.id })
+        assertEquals(listOf("b"), live.copy(filter = SessionFilter.HISTORY).filteredSessions.map { it.id })
+        // Host list not loaded yet: nothing is moved out of the live tab.
+        assertEquals(listOf("a", "b"), live.copy(environments = emptyList()).filteredSessions.map { it.id })
+    }
+
+    @Test
     fun pinnedSessionsSortBeforeAttention() {
         val sessions = listOf("p", "x", "done", "todo").map { SessionSummary(id = it) }
         val state = MainUiState(
@@ -762,12 +777,12 @@ class ContextTierAndSessionFilterTest {
 
     @Test
     fun markdownParagraphsAreSeparateBlocks_soAStreamingReplyReRendersOnlyItsTail() {
-        val blocks = parseMarkdownBlocks("one\nline two\n\n  \nthree\n```kt\ncode\n\nmore\n```\nfour")
+        val blocks = parseMarkdownBlocks("one\nline two\n\n  \n   indented\n   too\n```kt\ncode\n\nmore\n```\nfour")
         assertEquals(
             listOf(
                 MarkdownBlock.ProseBlock("one\nline two"),
                 MarkdownBlock.ParagraphGap,
-                MarkdownBlock.ProseBlock("three"),
+                MarkdownBlock.ProseBlock("   indented\n   too"),
                 MarkdownBlock.CodeBlock(code = "code\n\nmore", language = "kt"),
                 MarkdownBlock.ProseBlock("four")
             ),

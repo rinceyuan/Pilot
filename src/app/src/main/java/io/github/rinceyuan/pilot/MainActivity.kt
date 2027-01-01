@@ -45,7 +45,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (savedInstanceState == null) {
+        // Reopened from Recents the task re-delivers the intent it was started with: an old notification's session.
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
             captureSessionDeepLink(intent)
         }
 
@@ -152,6 +153,7 @@ class MainActivity : ComponentActivity() {
                         SessionListScreen(
                             state = uiState,
                             defaultDirectory = liveState.defaultDirectory,
+                            defaultDirectoryHostId = vm.liveHostId(),
                             remoteProjects = liveState.remoteProjects,
                             availableModels = liveState.availableModels,
                             hostActiveSessionUris = liveState.hostActiveSessionUris,

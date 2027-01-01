@@ -128,6 +128,8 @@ import java.time.Instant
 fun SessionListScreen(
     state: MainUiState,
     defaultDirectory: String,
+    /** Host [defaultDirectory] belongs to (the last connected one); it is not offered for another host. */
+    defaultDirectoryHostId: String? = null,
     remoteProjects: List<RemoteProjectInfo> = emptyList(),
     availableModels: List<ModelOption> = emptyList(),
     hostActiveSessionUris: Map<String, Set<String>> = emptyMap(),
@@ -236,6 +238,7 @@ fun SessionListScreen(
             onlineHosts = state.onlineHosts,
             initialHostId = state.selectedHostFilterId ?: state.onlineHosts.firstOrNull()?.id,
             initialDir = defaultDirectory,
+            initialDirHostId = defaultDirectoryHostId,
             initialMode = state.lastCreateSessionMode,
             remoteProjects = remoteProjects,
             availableModels = availableModels,
@@ -466,7 +469,7 @@ fun SessionListScreen(
         if (state.selectedHostFilterId.isNullOrBlank()) state.sessions
         else state.sessions.filter { it.environmentId == state.selectedHostFilterId }
     }
-    val liveCount = baseSessions.count { it.isLiveCapable && (it.state == "in_progress" || it.state == "idle") }
+    val liveCount = baseSessions.count(state::isLiveSession)
     val onlineHosts = state.onlineHosts
     var groupByProject by rememberSaveable { mutableStateOf(false) }
     val collapsedGroups = remember { mutableStateMapOf<String, Boolean>() }
@@ -934,10 +937,11 @@ fun SessionListScreen(
                             TextButton(onClick = { onToggleHostFilter(null) }) {
                                 Text("取消宿主机筛选并查看全部历史", color = GhColors.Primary)
                             }
-                        } else if (state.filter == SessionFilter.LIVE && state.sessions.isNotEmpty()) {
+                        } else if (state.filter == SessionFilter.LIVE && baseSessions.isNotEmpty()) {
                             Spacer(Modifier.height(12.dp))
                             TextButton(onClick = { onSelectFilter(SessionFilter.ALL) }) {
-                                Text("查看全部 (${state.sessions.size})", color = GhColors.Primary)
+                                // The ALL tab keeps the host filter: count what it will show.
+                                Text("查看全部 (${baseSessions.size})", color = GhColors.Primary)
                             }
                         }
                     }
@@ -1799,6 +1803,7 @@ private fun CreateSessionDialog(
     onlineHosts: List<EnvironmentInfo>,
     initialHostId: String?,
     initialDir: String,
+    initialDirHostId: String?,
     initialMode: String = "interactive",
     remoteProjects: List<RemoteProjectInfo>,
     availableModels: List<ModelOption>,
@@ -1847,7 +1852,15 @@ private fun CreateSessionDialog(
     val selectableModels = remember(availableModels) {
         filterSelectableCreateModels(availableModels)
     }
-    var dir by remember { mutableStateOf(normalizeRemotePath(initialDir)) }
+    // The live default directory is the last connected host's; another host starts from its own recent directory.
+    var dir by remember {
+        mutableStateOf(
+            normalizeRemotePath(
+                if (initialDirHostId == selectedHostId) initialDir
+                else recentDirectoriesForHost(selectedHostId).firstOrNull().orEmpty()
+            )
+        )
+    }
     var selectedMode by remember { mutableStateOf(initialMode) }
     var selectedModelId by remember { mutableStateOf<String?>(null) }
     var selectedEffort by remember { mutableStateOf<String?>(null) }
@@ -2007,7 +2020,7 @@ private fun CreateSessionDialog(
                                 onClearDirectory()
                             } else {
                                 showBrowser = true
-                                val hostDefault = if (selectedHostId == initialHostId) initialDir else ""
+                                val hostDefault = if (selectedHostId == initialDirHostId) initialDir else ""
                                 val selectedHost = onlineHosts.firstOrNull { it.id == selectedHostId }
                                 val isPosixHost = selectedHost?.platform?.lowercase()?.let {
                                     it.contains("linux") || it.contains("darwin") || it.contains("mac")
@@ -2913,9 +2926,7 @@ private fun AccountMenuBottomSheet(
             "v${info.versionName ?: "1.0"}"
         }.getOrDefault("v1.0")
     }
-    val liveCount = state.sessions.count {
-        it.isLiveCapable && (it.state == "in_progress" || it.state == "idle")
-    }
+    val liveCount = state.sessions.count(state::isLiveSession)
     val onlineHostCount = state.onlineHosts.size
 
     @Suppress("DEPRECATION")
