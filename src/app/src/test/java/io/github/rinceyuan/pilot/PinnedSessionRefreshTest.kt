@@ -599,6 +599,27 @@ class PinnedSessionRefreshTest {
     }
 
     @Test
+    fun aHostThatJustTimedOut_getsNoBackgroundCatchUps() = runBlocking {
+        val host = FakeAhpHost("slow-host")
+        val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))
+        try {
+            host.snapshotTurns += host.turn("t1", "first", "m1" to "reply 1")
+            withTimeout(15_000) { client.attachToSession("gh-token", host.env, host.sessionUri, "Chat") }
+            client.cacheCurrentSessionSnapshot()
+            client.unsubscribeCurrent()
+            delay(150L)
+            io.github.rinceyuan.pilot.network.noteHostSlow(host.env.id)
+            val reconnects = host.receivedMethods().count { it == "reconnect" }
+            assertNull(withTimeout(15_000) { client.prewarmPinnedSessionSnapshot("gh-token", host.env, host.sessionUri) })
+            assertEquals("the busy host is left alone", reconnects, host.receivedMethods().count { it == "reconnect" })
+        } finally {
+            runCatching { client.closeAllParkedConnections("test end") }
+            runCatching { client.closeSocketInternal() }
+            host.close()
+        }
+    }
+
+    @Test
     fun noPrewarmStartsWhileTheSessionIsBeingOpened() = runBlocking {
         val host = FakeAhpHost("opening")
         val client = AhpSessionClient(host.httpClient(), CmcApiClient(host.httpClient()))

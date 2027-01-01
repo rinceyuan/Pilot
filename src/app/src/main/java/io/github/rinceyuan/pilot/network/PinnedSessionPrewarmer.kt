@@ -175,6 +175,13 @@ internal suspend fun AhpSessionClient.prewarmPinnedSessionSnapshot(
                 return@withLock null
             }
         }
+        hostSlowAtMs[env.id]?.let { slowAt ->
+            val agoMs = System.currentTimeMillis() - slowAt
+            if (agoMs < HOST_SLOW_BACKOFF_MS) {
+                onDiagEvent?.invoke("PinnedPrewarm", "skipped $sessionUri: its host timed out ${agoMs / 1000}s ago")
+                return@withLock null
+            }
+        }
         // Run as a child the user's open can cancel (cancelPrewarmProbe) without cancelling the caller's loop.
         val probe = backfillScope.async { probePinnedSessionSnapshot(token, env, sessionUri) }
         prewarmProbeJobs[sessionUri] = probe
@@ -214,6 +221,21 @@ private const val PREWARM_AFTER_OPEN_MS = 30_000L
 private val prewarmFailedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
 private const val PREWARM_RETRY_AFTER_FAILURE_MS = 2 * 60_000L
+
+/**
+ * Hosts that recently left a request unanswered (「宿主机响应超时」), and when. Their background catch-ups wait: device,
+ * a busy host timed out three prewarms of two chats (14-27 s each) while the user's opens of it waited 20-41 s behind
+ * them. The user's own opens still go through.
+ */
+private val hostSlowAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+internal const val HOST_SLOW_BACKOFF_MS = 2 * 60_000L
+
+internal fun noteHostSlow(envId: String?) {
+    if (!envId.isNullOrBlank()) hostSlowAtMs[envId] = System.currentTimeMillis()
+}
+
+internal fun isHostTimeout(t: Throwable?): Boolean = t?.message?.contains("宿主机响应超时") == true
 
 private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
     token: String,
@@ -457,6 +479,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
     } catch (t: Throwable) {
         Log.d("PinnedPrewarm", "Prewarm skipped for $sessionUri: ${t.message}")
         prewarmFailedAtMs[sessionUri] = System.currentTimeMillis()
+        if (isHostTimeout(t)) noteHostSlow(env.id)
         if (t is RelayClosedException) {
             // The host cuts off this backlog: an open would wait for the same cut before its full subscribe.
             prewarmReplayDroppedAtMs[sessionUri] = System.currentTimeMillis()

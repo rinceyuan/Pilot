@@ -2557,6 +2557,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // The host restart loop retries on its own and shows its progress: no second retry schedule, and
                     // no toast per attempt (device: 7 「连接失败，正在自动重连」 in 2 min while the host came back up).
                     val restarting = hostRestartJob?.isActive == true
+                    if (io.github.rinceyuan.pilot.network.isHostTimeout(e)) {
+                        io.github.rinceyuan.pilot.network.noteHostSlow(session.environmentId)
+                    }
                     // Transient reconnect failure on a live session: keep retrying instead of downgrading to read-only
                     if (!restarting) maybeScheduleAutoReconnect(session, e.message)
                     if (!fromAutoReconnect && !restarting && !_uiState.value.isNetworkOffline) {
