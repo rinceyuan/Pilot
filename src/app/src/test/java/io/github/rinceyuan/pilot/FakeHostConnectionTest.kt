@@ -343,6 +343,21 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun aRejectionAfterTheSenderStoppedWaiting_stillGivesTheTextBack() {
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
+        val late = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        client.onLateSendRejected = { _, text, _ -> late.set(text) }
+        host.rejectActionTypes += "chat/turnStarted"
+        host.rejectionDelayMs = io.github.rinceyuan.pilot.network.HOST_VERDICT_WAIT_MS + 800L
+        val result = client.sendUserMessage("please run")
+        assertNull("no verdict within the wait", runBlocking { client.awaitUserMessageAck(result.pendingAck, timeoutMs = 2_000) })
+        val deadline = System.currentTimeMillis() + 5_000
+        while (late.get() == null && System.currentTimeMillis() < deadline) Thread.sleep(50)
+        assertEquals("please run", late.get())
+    }
+
+    @Test
     fun sendRejectedForExpiredAuth_reauthenticatesAndReturnsTextForResend() {
         attach()
         awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }

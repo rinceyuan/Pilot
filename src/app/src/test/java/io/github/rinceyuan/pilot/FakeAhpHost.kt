@@ -110,6 +110,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     /** Delay (ms) before answering a request, or null to answer at once. */
     @Volatile var answerDelay: ((method: String, params: JsonObject) -> Long?)? = null
     @Volatile var rejectionReason = "rejected by fake host"
+    /** Rejections of [rejectActionTypes] arrive this late (the sender may have stopped waiting for a verdict). */
+    @Volatile var rejectionDelayMs = 0L
     /** Rejects client dispatchActions of these action types instead of echoing them. */
     val rejectActionTypes = ConcurrentHashMap.newKeySet<String>()
     /** Answers the legacy cloud history request (`tasks/{id}/events`) by attempt number (1-based); null = 404. */
@@ -494,13 +496,17 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
             params["clientSeq"]?.let { put("clientSeq", it) }
         }
         if (type in rejectActionTypes) {
-            notify("dispatchAction", buildJsonObject {
-                put("channel", channel)
-                put("serverSeq", ++serverSeq)
-                put("action", action)
-                put("origin", origin)
-                put("rejectionReason", rejectionReason)
-            })
+            val reject = {
+                notify("dispatchAction", buildJsonObject {
+                    put("channel", channel)
+                    put("serverSeq", ++serverSeq)
+                    put("action", action)
+                    put("origin", origin)
+                    put("rejectionReason", rejectionReason)
+                })
+            }
+            val delayMs = rejectionDelayMs
+            if (delayMs > 0L) Thread { Thread.sleep(delayMs); reject() }.start() else reject()
             return
         }
         emit(channel, action, origin)

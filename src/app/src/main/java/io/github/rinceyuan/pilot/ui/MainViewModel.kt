@@ -478,6 +478,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val recentlyOpenedHostIds = ArrayDeque<String>()
     private val recentlyOpenedSessions = io.github.rinceyuan.pilot.network.RecentlyOpenedSessions()
     private val bandAlertCoalescer = io.github.rinceyuan.pilot.wear.BandAlertCoalescer()
+    // Declared before init: applyBandAlertSink (run from the constructor) clears it when band alerts are off.
+    private val pendingBandAlerts = java.util.concurrent.ConcurrentHashMap<String, PendingBandAlert>()
     private val wearBridge = io.github.rinceyuan.pilot.wear.WearBridge(
         context = application,
         scope = viewModelScope,
@@ -1098,6 +1100,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         ahpClient.onPendingMessageHandedOff = { id -> onPendingMessageHandedOff(id) }
+        ahpClient.onLateSendRejected = { sessionUri, text, reason ->
+            viewModelScope.launch {
+                val key = sessionUri?.removePrefix("ahp-session:/") ?: return@launch
+                _uiState.update { st ->
+                    val existing = st.draftFor(key)
+                    if (existing.contains(text)) return@update st
+                    st.copy(
+                        draftMessages = st.draftMessages + (key to if (existing.isBlank()) text else "$existing\n$text"),
+                        toastMessage = "$reason，消息已放回输入框"
+                    )
+                }
+            }
+        }
         ahpClient.onReauthFailed = {
             envKeysSuspect = true
             diagnosticsLog.record("AhpPerf", "reauth failed: host keys re-read before the next reconnect")
@@ -3028,7 +3043,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // already took, or whose removal never went out, still runs, and the copy would be sent a second time.
             val withdrawn = held.filter { !it.handedOff }.filter { msg ->
                 userCancelledPendingIds += msg.id
-                if (!key.isNullOrBlank()) withdrawnPendingTexts[msg.id] = key to msg.text
+                if (!key.isNullOrBlank()) withdrawnPendingTexts[msg.id] = key to pendingTextForComposer(msg.text)
                 val sent = runCatching { ahpClient.cancelPendingMessage(msg.id, kind = "steering") }.getOrDefault(false)
                 if (sent) {
                     viewModelScope.launch { delay(60_000L); withdrawnPendingTexts.remove(msg.id) }
@@ -4534,7 +4549,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val key = _uiState.value.activeSessionSummary?.id
             ?: liveState.value.sessionUri?.removePrefix("ahp-session:/")
             ?: return
-        withdrawnPendingTexts[id] = key to msg.text
+        withdrawnPendingTexts[id] = key to pendingTextForComposer(msg.text)
         viewModelScope.launch {
             // A refusal arrives within seconds; after that the withdrawal went through and the entry is not needed.
             delay(60_000L)
@@ -5471,7 +5486,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * and filled in ~6 s later (fillCrossHostAlertDetail); the band only ever got the generic one (device: every 已完成
      * went out 5-6 s before its text was filled), so it waits for the text, or sends the generic one after a while.
      */
-    private val pendingBandAlerts = java.util.concurrent.ConcurrentHashMap<String, PendingBandAlert>()
 
     /**
      * [kind] is the alert's SessionAttention name: a session can go from 待处理 to 已完成 while the first alert's text

@@ -299,6 +299,12 @@ class AhpSessionClient(
     @Volatile var onPendingMessageHandedOff: ((String) -> Unit)? = null
 
     /**
+     * The host refused one of our messages after its sender stopped waiting ([HOST_VERDICT_WAIT_MS]): the rollback
+     * took the message off screen while the composer stayed empty. (sessionUri, text, reason) to put it back.
+     */
+    @Volatile var onLateSendRejected: ((String?, String, String) -> Unit)? = null
+
+    /**
      * Invoked (on the socket thread) when the host rejected one of this client's optimistic actions whose local
      * effect cannot be undone from the action alone (tool approval, input answer, turn resume, steering); the
      * host's state is authoritative, so the chat is resynced.
@@ -3804,13 +3810,19 @@ class AhpSessionClient(
                 val rollback = seq?.let { synchronized(configRollbacks) { configRollbacks.remove(it) } }
                 if (rollback != null) undoRejectedConfig(rollback)
             }
-            if (awaitingSendIds.isNotEmpty()) {
-                val rejectedId = when (action["type"]?.jsonPrimitive?.contentOrNull) {
-                    "chat/turnStarted" -> action["turnId"]?.jsonPrimitive?.contentOrNull
-                    "chat/pendingMessageSet" -> action["id"]?.jsonPrimitive?.contentOrNull
-                    else -> null
+            val rejectedSendId = when (action["type"]?.jsonPrimitive?.contentOrNull) {
+                "chat/turnStarted" -> action["turnId"]?.jsonPrimitive?.contentOrNull
+                "chat/pendingMessageSet" -> action["id"]?.jsonPrimitive?.contentOrNull
+                else -> null
+            }
+            if (rejectedSendId != null) {
+                if (rejectedSendId in awaitingSendIds) {
+                    hostRejectedSends[rejectedSendId] = friendlyReason
+                } else if (channel == currentChatUri) {
+                    (action["message"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { onLateSendRejected?.invoke(currentSessionUri, it, friendlyReason) }
                 }
-                if (rejectedId != null && rejectedId in awaitingSendIds) hostRejectedSends[rejectedId] = friendlyReason
             }
             _state.update { s ->
                 s.copy(
