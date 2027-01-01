@@ -513,6 +513,24 @@ class AhpSessionClient(
         values.forEach { (env, v) -> if (now - v.second < REPLAY_DROP_MEMORY_MS) hostSeqResetAtMs[env] = v.second }
     }
 
+    /** The host's serverSeq when this client's current connection to it completed `initialize` (env id to seq). */
+    @Volatile internal var hostSeqAtInitialize: Pair<String, Long>? = null
+
+    /**
+     * A new connection's [hostSeq] below a cached snapshot's seq of the same host: the host process restarted since and
+     * counts from scratch. Its `reconnect` answers carry no serverSeq (device: no restart was ever detected from them),
+     * so a replay from the old seq came back empty and the turns since the restart were silently missing.
+     */
+    internal fun noteHostSeqAtConnect(envId: String, hostSeq: Long?) {
+        if (hostSeq == null || hostSeq <= 0L) return
+        hostSeqAtInitialize = envId to hostSeq
+        val stale = synchronized(sessionSnapshotCacheLock) {
+            sessionSnapshotCache.values.filter { it.envId == envId && it.lastServerSeq > hostSeq }.maxOfOrNull { it.lastServerSeq }
+        } ?: return
+        onDiagEvent?.invoke("AhpPerf", "host restart detected at connect env=$envId seq $stale -> $hostSeq")
+        invalidateHostSeqs(envId)
+    }
+
     /** [envId] restarted: no snapshot of it may resume from its old seq, in memory, on disk or loaded later. */
     internal fun invalidateHostSeqs(envId: String) {
         hostSeqResetAtMs[envId] = System.currentTimeMillis()

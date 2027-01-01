@@ -1460,6 +1460,26 @@ class FakeHostConnectionTest {
         assertEquals("ab", text(s, "t2-m"))
     }
 
+    @Test
+    fun hostRestartWhoseReplayCarriesNoSeq_isNoticedAtConnectAndTheChatReloads() {
+        host.reconnectOmitsServerSeq = true
+        host.forgetClientsOnRestart = true
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        attach(sessionUri = second.sessionUri)
+        awaitState("on session 2") { it.phase == ConnectionPhase.CONNECTED && text(it, "s2-m") == "second" }
+        host.restart()
+        awaitState("drop noticed") { it.phase == ConnectionPhase.ERROR || it.phase == ConnectionPhase.DISCONNECTED }
+        // The new process ran a turn (kept on disk, in the snapshot); its seqs start again from 1.
+        host.emit(host.chatUri, turnStarted("t2", "after restart"))
+        host.emit(host.chatUri, complete("t2"))
+        host.snapshotTurns += host.turn("t2", "after restart", "t2-m" to "new")
+        attach()
+        awaitState("session 1 reloaded") { st ->
+            st.phase == ConnectionPhase.CONNECTED && st.sessionUri == host.sessionUri && st.turns.any { it.id == "t2" }
+        }
+    }
+
     private fun historyOk() = okhttp3.mockwebserver.MockResponse().setResponseCode(200).setBody("{\"events\":[]}")
 
     @Test

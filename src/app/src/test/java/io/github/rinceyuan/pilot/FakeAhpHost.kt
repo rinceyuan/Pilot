@@ -71,6 +71,11 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
      * `reconnect` on a connection left unauthenticated that way reports its session and chat channels missing.
      */
     @Volatile var reconnectDropsAuth = false
+    /** Like the real host: `reconnect` answers carry no serverSeq (only their actions do). */
+    @Volatile var reconnectOmitsServerSeq = false
+    /** Like the real host: after [restart] a `reconnect` without `initialize` first is refused (-32008). */
+    @Volatile var forgetClientsOnRestart = false
+    @Volatile private var restarted = false
     /** `reconnect` answers that reported channels missing. */
     val missingAnswers = AtomicInteger(0)
     @Volatile var serverSeq = 100L
@@ -123,6 +128,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         var reconnectionToken = "rt-$connectionId-0"
         /** A `reconnect` dropped this connection's authentication and no authenticate followed yet. */
         @Volatile var authDropped = false
+        @Volatile var initialized = false
     }
 
     private val lock = Any()
@@ -291,6 +297,15 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         if (method == "unsubscribe") params["channel"]?.jsonPrimitive?.contentOrNull?.let { conn.subscribed -= it }
         if (id == null) return
         if (method == "authenticate" && !rejectAuthenticate) conn.authDropped = false
+        if (method == "initialize") conn.initialized = true
+        if (method == "reconnect" && forgetClientsOnRestart && restarted && !conn.initialized) {
+            sendRpc(conn, buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", id)
+                putJsonObject("error") { put("code", -32008); put("message", "no connection state to continue: this connection has not completed `initialize`") }
+            })
+            return
+        }
         if (method == "authenticate" && rejectAuthenticate) {
             sendRpc(conn, buildJsonObject {
                 put("jsonrpc", "2.0")
@@ -352,7 +367,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                 val unauthenticated = reconnectDropsAuth && conn.authDropped
                 if (reconnectDropsAuth) conn.authDropped = true
                 buildJsonObject {
-                    put("serverSeq", serverSeq)
+                    if (!reconnectOmitsServerSeq) put("serverSeq", serverSeq)
                     putJsonObject("_meta") {
                         putJsonObject("copilot.authChallenge") { put("challenge", "challenge-2") }
                     }
@@ -576,6 +591,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         synchronized(lock) {
             serverSeq = 0L
             actionLog.clear()
+            restarted = true
         }
     }
 

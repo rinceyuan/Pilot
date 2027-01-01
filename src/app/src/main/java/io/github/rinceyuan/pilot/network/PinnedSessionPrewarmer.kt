@@ -384,7 +384,11 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
         val missing = (result["missing"] as? JsonArray)
             ?.mapNotNull { it.jsonPrimitive.contentOrNull }
             .orEmpty()
-        val hostRestarted = probe.adoptHostSeqAfterReconnect(result, cached.lastServerSeq, env.id)
+        // A real host's replay answer carries no serverSeq; the probe's own handshake tells the host's current one.
+        val seqAtConnect = probe.hostSeqAtInitialize?.takeIf { !resumed && it.first == env.id }?.second
+        val restartedSinceCache = seqAtConnect != null && seqAtConnect < cached.lastServerSeq
+        if (restartedSinceCache) onDiagEvent?.invoke("AhpPerf", "host restart detected at connect env=${env.id} seq ${cached.lastServerSeq} -> $seqAtConnect")
+        val hostRestarted = probe.adoptHostSeqAfterReconnect(result, cached.lastServerSeq, env.id) || restartedSinceCache
         if (hostRestarted) {
             // Invalidate pre-restart seqs on the main client's cache too (preserving preview turns) so
             // later prewarms and attaches do not keep trying dead sequence numbers from the old host PID.

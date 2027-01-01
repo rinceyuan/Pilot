@@ -296,6 +296,7 @@ suspend fun AhpSessionClient.ensureConnected(
         }
         val initResult = rpcCall("initialize", initParams).jsonObject
         updateServerSeq(initResult["serverSeq"]?.jsonPrimitive?.longOrNull)
+        noteHostSeqAtConnect(env.id, initResult["serverSeq"]?.jsonPrimitive?.longOrNull)
         val initActiveSessions = (initResult["snapshots"] as? JsonArray)
             ?.firstOrNull { (it as? JsonObject)?.get("resource")?.jsonPrimitive?.contentOrNull == "ahp-root://" }
             ?.let { ((it as? JsonObject)?.get("state") as? JsonObject)?.get("activeSessions") as? JsonArray }
@@ -1927,16 +1928,18 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
     // the missed actions on top of the cached transcript before falling back to a full chat snapshot.
     // The authenticate inside ensureConnected cannot be skipped even though reconnect drops it again:
     // on an unauthenticated connection reconnect reports the session and chat channels as missing.
-    if (!canTryHotIncremental && !reloadFullHistory && !skipReplay && cachedTarget?.canIncrementalReplayFor(env.id) == true) {
-        val replayed = tryHotIncrementalReplay(token, env, cachedTarget, passiveWarning)
-        Log.i("AhpClient", "Cold-socket incremental replay for $sessionUri from seq=${cachedTarget.lastServerSeq}: $replayed")
+    // Read again: the handshake may just have found the host restarted and dropped the cached seq.
+    val coldTarget = if (cachedTarget != null) loadCachedSessionSnapshot(sessionUri) else null
+    if (!canTryHotIncremental && !reloadFullHistory && !skipReplay && coldTarget?.canIncrementalReplayFor(env.id) == true) {
+        val replayed = tryHotIncrementalReplay(token, env, coldTarget, passiveWarning)
+        Log.i("AhpClient", "Cold-socket incremental replay for $sessionUri from seq=${coldTarget.lastServerSeq}: $replayed")
         if (replayed) {
             noteReplayWentThrough(sessionUri, lastReplayBacklog)
             onDiagEvent?.invoke(
                 "AhpPerf",
                 "attach done session=$sessionUri path=coldIncremental connectMs=$connectMs totalMs=${System.currentTimeMillis() - attachStartMs} turns=${_state.value.turns.size} kb=${lastReplayChars / 1024}"
             )
-            ensureOversizedHistoryBackfill(token, sessionUri, cachedTarget.chatUri!!, historyTaskId)
+            ensureOversizedHistoryBackfill(token, sessionUri, coldTarget.chatUri!!, historyTaskId)
             return
         }
         // If tryHotIncrementalReplay closed a poisoned socket (e.g. reconnect timed out after bumping
