@@ -63,8 +63,13 @@ object WearProtocol {
         /** The band app is closing: stop treating it as open. */
         data object Bye : Incoming
         data class Open(val sid: String) : Incoming
-        data class Send(val sid: String, val text: String, val rid: String) : Incoming
-        data class Approve(val sid: String, val allow: Boolean, val rid: String) : Incoming
+        /**
+         * [qid]: the question the band showed when this was sent ("" none), so an answer never goes to one it did not
+         * show; null from a band app too old to say.
+         */
+        data class Send(val sid: String, val text: String, val rid: String, val qid: String? = null) : Incoming
+        /** [tid]: the tool the band showed for approval; null from a band app too old to say. */
+        data class Approve(val sid: String, val allow: Boolean, val rid: String, val tid: String? = null) : Incoming
         data class Stop(val sid: String, val rid: String) : Incoming
         /** Page [page] (0-based) of the session's full last reply. */
         data class ReplyPage(val sid: String, val page: Int) : Incoming
@@ -108,6 +113,9 @@ object WearProtocol {
         val more: Boolean = false,
         /** What the tool waiting for approval would do (command, path, …). */
         val approvalDetail: String? = null,
+        /** Ids of the tool waiting for approval and of the question shown; the band echoes them with its action. */
+        val approvalToolId: String? = null,
+        val questionId: String? = null,
         /** The running turn's current step and how long it has run. */
         val step: String? = null,
         val runningSeconds: Long? = null,
@@ -144,11 +152,13 @@ object WearProtocol {
             "open" -> sid.takeIf { it.isNotEmpty() }?.let { Incoming.Open(it) }
             "send" -> {
                 val text = str("text").take(MAX_SEND_CHARS)
-                if (sid.isEmpty() || text.isEmpty()) null else Incoming.Send(sid, text, rid)
+                val qid = if (obj.containsKey("qid")) str("qid") else null
+                if (sid.isEmpty() || text.isEmpty()) null else Incoming.Send(sid, text, rid, qid)
             }
             "approve" -> {
                 val allow = (obj["allow"] as? JsonPrimitive)?.booleanOrNull ?: return null
-                if (sid.isEmpty()) null else Incoming.Approve(sid, allow, rid)
+                val tid = if (obj.containsKey("tid")) str("tid") else null
+                if (sid.isEmpty()) null else Incoming.Approve(sid, allow, rid, tid)
             }
             "stop" -> if (sid.isEmpty()) null else Incoming.Stop(sid, rid)
             "page" -> {
@@ -196,7 +206,9 @@ object WearProtocol {
         d.attention?.let { put("attn", it) }
         put("snippet", clip(d.snippet, MAX_SNIPPET_CHARS, keepEnd = true, keepLines = true))
         d.approvalTool?.let { put("tool", clip(it, 24)) }
+        d.approvalToolId?.let { put("tid", it) }
         d.question?.let { put("q", clip(it, 80)) }
+        d.questionId?.let { put("qid", it) }
         put("phrases", buildJsonArray {
             d.phrases.filter { it.isNotBlank() }.take(MAX_PHRASES).forEach { add(JsonPrimitive(clip(it, MAX_PHRASE_CHARS))) }
         })

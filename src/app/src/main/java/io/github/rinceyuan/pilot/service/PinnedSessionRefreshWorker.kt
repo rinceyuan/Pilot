@@ -293,8 +293,10 @@ class PinnedSessionRefreshWorker(
             tokenStore.setLastPinnedBgRefreshAtMs(System.currentTimeMillis())
 
             if (pins.isEmpty()) {
-                tokenStore.savePinnedObservedStates(emptyMap())
-                tokenStore.savePendingPinnedAttention(emptyMap())
+                // Sessions pinned only on this phone keep their badge state (the path below carries them too).
+                val localPins = tokenStore.getLocalPinnedSessionIds()
+                tokenStore.savePinnedObservedStates(tokenStore.getPinnedObservedStates().filterKeys { it in localPins })
+                tokenStore.savePendingPinnedAttention(tokenStore.getPendingPinnedAttention().filterKeys { it in localPins })
                 PinnedSessionRefreshScheduler.cancel(applicationContext)
                 return Result.success()
             }

@@ -100,6 +100,8 @@ class WearBridge(
     }
 
     private val listener = OnMessageReceivedListener { _, bytes ->
+        // Band link turned off: a listener added by a connect still running then must not act on band commands.
+        if (!wanted) return@OnMessageReceivedListener
         val msg = WearProtocol.parse(bytes)
         sendFailures = 0
         _state.update { it.copy(lastHeardAtMs = System.currentTimeMillis()) }
@@ -183,6 +185,12 @@ class WearBridge(
                     runCatching { messageApi.removeListener(node.id) }
                     withTimeout(SDK_TIMEOUT_MS) { messageApi.addListener(node.id, listener).await() }
                 }
+                // stop() ran while this connect waited on Mi Fitness: it found no listener to remove.
+                if (!wanted) {
+                    runCatching { messageApi.removeListener(node.id) }
+                    _state.update { it.copy(listening = false) }
+                    return@withLock false
+                }
                 listenerNodeId = node.id
                 diag("band listener added node=${node.name} appInstalled=$appInstalled")
             }
@@ -243,6 +251,8 @@ class WearBridge(
         }
         listenerNodeId?.let { id -> runCatching { messageApi.removeListener(id) } }
         listenerNodeId = null
+        // notify() checks only nodeId: an alert already on its way would still buzz the band.
+        nodeId = null
         _state.update { it.copy(listening = false) }
     }
 

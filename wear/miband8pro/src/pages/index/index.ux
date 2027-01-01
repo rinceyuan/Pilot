@@ -260,6 +260,9 @@ export default {
     snippet: '',
     tool: '',
     question: '',
+    // Ids of the tool / question shown, sent back with 批准 / an answer: the phone may have moved on already.
+    toolId: '',
+    questionId: '',
     blocked: '',
     snippetLines: [],
     questionLines: [],
@@ -528,6 +531,8 @@ export default {
     this.snippet = ''
     this.tool = ''
     this.question = ''
+    this.toolId = ''
+    this.questionId = ''
     this.blocked = ''
     this.snippetLines = []
     this.questionLines = []
@@ -611,6 +616,8 @@ export default {
     this.tool = msg.tool || ''
     this.blocked = msg.blocked || ''
     this.question = msg.q || ''
+    this.toolId = msg.tool ? msg.tid || '' : ''
+    this.questionId = msg.q ? msg.qid || '' : ''
     this.snippetLines = wrap(this.snippet, SNIPPET_UNITS, MAX_SNIPPET_LINES, true)
     this.questionLines = wrap(this.question, LINE_UNITS, 6, false)
     this.blockedLines = wrap(this.blocked, LINE_UNITS, 3, false)
@@ -822,10 +829,10 @@ export default {
     }, REPLY_TIMEOUT_MS)
   },
   sendText(text) {
-    this.request({ t: 'send', text: text })
+    this.request({ t: 'send', text: text, qid: this.questionId })
   },
   approve(allow) {
-    this.request({ t: 'approve', allow: allow })
+    this.request({ t: 'approve', allow: allow, tid: this.toolId })
   },
   stop() {
     this.request({ t: 'stop' })

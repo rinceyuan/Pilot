@@ -1,8 +1,8 @@
 {
   "package": "io.github.rinceyuan.pilot",
   "name": "Pilot",
-  "versionName": "1.0.27",
-  "versionCode": 28,
+  "versionName": "1.0.28",
+  "versionCode": 29,
   "minPlatformVersion": 1000,
   "minAPILevel": 1,
   "icon": "/common/logo.png",

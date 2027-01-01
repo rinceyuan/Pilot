@@ -160,6 +160,16 @@ class CopilotIslandService : Service() {
         ensureChannel(this)
     }
 
+    /**
+     * The process was killed with the alert still in the shade: the tap started only this service and no ViewModel
+     * registered the handlers, so the approval or reply vanished with the alert and nothing said it was not sent.
+     * Created here, the ViewModel carries it out or posts its "未送达" notice.
+     */
+    private fun ensureActionHandlers() {
+        if (approvalActionHandler != null && directReplyHandler != null) return
+        (application as? io.github.rinceyuan.pilot.PilotApplication)?.mainViewModel(fromBackground = true)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
         val isNotificationAction = action == ACTION_APPROVE_TOOL ||
@@ -170,7 +180,7 @@ class CopilotIslandService : Service() {
             val toolCallId = intent.getStringExtra(EXTRA_TOOL_CALL_ID).orEmpty()
             val approved = action == ACTION_APPROVE_TOOL
             if (turnId.isNotBlank() && toolCallId.isNotBlank()) {
-                runCatching { approvalActionHandler?.invoke(turnId, toolCallId, approved) }
+                runCatching { ensureActionHandlers(); approvalActionHandler?.invoke(turnId, toolCallId, approved) }
             }
             cancelAttentionAlert(this, force = true)
         } else if (action == ACTION_DIRECT_REPLY) {
@@ -181,7 +191,7 @@ class CopilotIslandService : Service() {
                 .orEmpty()
             if (replyText.isNotBlank()) {
                 val requestId = intent.getStringExtra(EXTRA_INPUT_REQUEST_ID)
-                runCatching { directReplyHandler?.invoke(replyText, requestId) }
+                runCatching { ensureActionHandlers(); directReplyHandler?.invoke(replyText, requestId) }
             }
             cancelAttentionAlert(this, force = true)
         }

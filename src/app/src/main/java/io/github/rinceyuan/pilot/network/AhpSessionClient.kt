@@ -1641,6 +1641,11 @@ class AhpSessionClient(
                 }
             }
 
+            // OkHttp reports a server close only here and waits for ours before onClosed: answer it so the drop is seen.
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 val isCurrent = this@AhpSessionClient.webSocket === webSocket
                 val msg = "ws closed (current=$isCurrent): code=$code reason=$reason"
@@ -1835,6 +1840,10 @@ class AhpSessionClient(
                         }
                     }
                 }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
+
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     val isCurrent = this@AhpSessionClient.webSocket === webSocket
                     val msg = "ws closed (current=$isCurrent): code=$code reason=$reason"

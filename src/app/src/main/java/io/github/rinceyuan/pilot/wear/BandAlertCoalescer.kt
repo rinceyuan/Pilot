@@ -13,10 +13,13 @@ internal class BandAlertCoalescer(private val dedupMs: Long = 30_000L) {
     private val lastSentAt = HashMap<String, Long>()
     private val pending = ArrayList<Pair<String, String>>()
     private val pendingSids = ArrayList<String?>()
+    private val pendingKeys = ArrayList<String>()
 
-    /** The session the last drained notification was about; null for a batch of several (or unknown ones). */
-    var lastDrainedSid: String? = null
-        private set
+    /**
+     * One notification to send. [sid]: the session it is about, null for a batch of several (or unknown ones); taken
+     * from the batch itself, as a later drain could overwrite shared state before this one's send returned.
+     */
+    class Drained(val title: String, val body: String, val sid: String?, internal val keys: List<String>)
 
     /** QUEUED_FIRST: the caller schedules [drain] (the batch was empty). */
     @Synchronized
@@ -27,18 +30,26 @@ internal class BandAlertCoalescer(private val dedupMs: Long = 30_000L) {
         lastSentAt[key] = nowMs
         pending.add(title to body)
         pendingSids.add(sid)
+        pendingKeys.add(key)
         return if (pending.size == 1) Offer.QUEUED_FIRST else Offer.QUEUED
     }
 
-    /** The batch as one notification (title, body), or null when it is empty. */
+    /** The batch as one notification, or null when it is empty. */
     @Synchronized
-    fun drain(): Pair<String, String>? {
+    fun drain(): Drained? {
         if (pending.isEmpty()) return null
         val out = pending.singleOrNull() ?: ("${pending.size} 个会话有更新" to pending.joinToString("\n") { stripHost(it.first) })
-        lastDrainedSid = pendingSids.distinct().singleOrNull()
+        val drained = Drained(out.first, out.second, pendingSids.distinct().singleOrNull(), pendingKeys.toList())
         pending.clear()
         pendingSids.clear()
-        return out
+        pendingKeys.clear()
+        return drained
+    }
+
+    /** [drained] never reached the band: the same alerts offered again are not duplicates of it. */
+    @Synchronized
+    fun notSent(drained: Drained) {
+        drained.keys.forEach { lastSentAt.remove(it) }
     }
 
     private fun stripHost(title: String): String = title.replace(HOST_PREFIX, "")

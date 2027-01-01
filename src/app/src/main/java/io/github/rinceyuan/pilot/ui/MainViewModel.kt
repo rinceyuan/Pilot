@@ -2368,6 +2368,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             } catch (e: CancellationException) {
+                // Cancelled by screen-off sleep (not replaced by a newer refresh): the spinner stayed and the refresh
+                // button stayed disabled until some other path refreshed.
+                if (refreshJob === coroutineContext[kotlinx.coroutines.Job]) {
+                    _uiState.update { it.copy(isLoadingSessions = false) }
+                }
                 throw e
             } catch (e: Exception) {
                 _uiState.update {
@@ -3018,13 +3023,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "stop got no answer for turn=$turnId treatAsUnrecoverable=$treatAsUnrecoverable heldSteering=${held.size}"
             )
             // Steering sent while the host projector is wedged or idle is never read by the model.
-            held.forEach { msg ->
-                userCancelledPendingIds += msg.id
-                runCatching { ahpClient.cancelPendingMessage(msg.id, kind = "steering") }
-            }
             val key = _uiState.value.activeSessionSummary?.id ?: liveState.value.sessionUri?.removePrefix("ahp-session:/")
+            // Back in the composer only when it is really withdrawn (as withdrawPendingMessageToDraft): one the runtime
+            // already took, or whose removal never went out, still runs, and the copy would be sent a second time.
+            val withdrawn = held.filter { !it.handedOff }.filter { msg ->
+                userCancelledPendingIds += msg.id
+                if (!key.isNullOrBlank()) withdrawnPendingTexts[msg.id] = key to msg.text
+                val sent = runCatching { ahpClient.cancelPendingMessage(msg.id, kind = "steering") }.getOrDefault(false)
+                if (sent) {
+                    viewModelScope.launch { delay(60_000L); withdrawnPendingTexts.remove(msg.id) }
+                } else {
+                    withdrawnPendingTexts.remove(msg.id)
+                }
+                sent
+            }
             _uiState.update { st ->
-                val restored = held.joinToString("\n") { it.text }.trim()
+                val restored = withdrawn.joinToString("\n") { pendingTextForComposer(it.text) }.trim()
                 val updatedDrafts = if (restored.isNotEmpty() && !key.isNullOrBlank()) {
                     val existing = st.draftFor(key)
                     st.draftMessages + (key to if (existing.isBlank()) restored else "$existing\n$restored")
@@ -3046,13 +3060,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun restoreDroppedQueuedMessages(sessionUri: String?, removed: List<PendingChatMessage>) {
+        // Only turns started since (or the latest one): an earlier "继续" in the history matched a queued "继续" and
+        // the dropped message was lost without a word.
+        val turnsBefore = liveState.value.turns.mapTo(HashSet()) { it.id }
         viewModelScope.launch {
             // A host that consumes the queue after cancelling starts a turn with the same text; skip those.
             delay(2_000L)
             val now = liveState.value
             if (now.sessionUri != sessionUri) return@launch
+            val candidates = now.turns.filter { it.id !in turnsBefore } + listOfNotNull(now.turns.lastOrNull())
             val dropped = removed.filter { r ->
-                now.turns.none { io.github.rinceyuan.pilot.ui.chat.splitSystemNotices(it.userText).text.trim() == r.text.trim() } &&
+                candidates.none { io.github.rinceyuan.pilot.ui.chat.splitSystemNotices(it.userText).text.trim() == r.text.trim() } &&
                     now.pendingMessages.none { it.id == r.id }
             }
             if (dropped.isEmpty()) return@launch
@@ -3060,7 +3078,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ?: sessionUri?.removePrefix("ahp-session:/").orEmpty()
             if (key.isBlank()) return@launch
             Log.i(CONN_LOG_TAG, "restoring ${dropped.size} queued message(s) dropped by host after cancel")
-            val restored = dropped.joinToString("\n") { it.text }
+            val restored = dropped.joinToString("\n") { pendingTextForComposer(it.text) }
             _uiState.update { st ->
                 val existing = st.draftFor(key)
                 val merged = if (existing.isBlank()) restored else "$existing\n$restored"
@@ -4500,6 +4518,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ahpClient.dismissSteeringConsumedNotice()
     }
 
+    /**
+     * A pending message's text for the composer: before the host echoes it, it is the local display text whose
+     * " [图片×N]" label would otherwise be sent as words. The images themselves are not kept with it.
+     */
+    private fun pendingTextForComposer(text: String): String = text.replace(PENDING_IMAGE_LABEL, "").trimEnd()
+
     /** Takes a pending message back into the composer (e.g. a steering message the host will not read yet). */
     fun withdrawPendingMessageToDraft(id: String, kind: String) {
         val msg = liveState.value.pendingMessages.firstOrNull { it.id == id } ?: return
@@ -4521,11 +4545,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             withdrawnPendingTexts.remove(id)
             return
         }
+        val text = pendingTextForComposer(msg.text)
         _uiState.update { st ->
             val existing = st.draftFor(key)
             st.copy(
-                draftMessages = st.draftMessages + (key to if (existing.isBlank()) msg.text else "$existing\n${msg.text}"),
-                toastMessage = "已撤回到输入框"
+                draftMessages = st.draftMessages + (key to if (existing.isBlank()) text else "$existing\n$text"),
+                toastMessage = if (text != msg.text) "已撤回到输入框（图片需重新添加）" else "已撤回到输入框"
             )
         }
     }
@@ -5514,7 +5539,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
-        } else null
+        } else {
+            // Band alerts turned off: the ones still waiting for their text (12-30 s) must not go out anyway.
+            pendingBandAlerts.values.forEach { it.job.cancel() }
+            pendingBandAlerts.clear()
+            bandAlertCoalescer.drain()
+            null
+        }
     }
 
     private fun sendBandAlert(title: String, body: String, sessionId: String?, completed: Boolean) {
@@ -5537,11 +5568,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.QUEUED -> Unit
                 io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.QUEUED_FIRST -> viewModelScope.launch {
                     delay(BAND_ALERT_BATCH_MS)
-                    val (t, b) = bandAlertCoalescer.drain() ?: return@launch
-                    val result = wearBridge.notify(t, b)
+                    val drained = bandAlertCoalescer.drain() ?: return@launch
+                    // Turned off during the batch wait: nothing more goes to the band.
+                    if (!(tokenStore.wearBridgeEnabled && tokenStore.wearNotifyEnabled)) return@launch
+                    val t = drained.title
+                    val result = wearBridge.notify(t, drained.body)
                     // A band notification cannot open the band app (Mi Fitness shows it, the app is not told):
                     // opening Pilot on the band soon after goes straight to this session instead.
-                    if (result.isSuccess) bandAlertFocus = bandAlertCoalescer.lastDrainedSid?.let { it to System.currentTimeMillis() }
+                    if (result.isSuccess) {
+                        bandAlertFocus = drained.sid?.let { it to System.currentTimeMillis() }
+                    } else {
+                        bandAlertCoalescer.notSent(drained)
+                    }
                     diagnosticsLog.record("Wear", "notify \"${t.take(30)}\" -> ${result.exceptionOrNull()?.message ?: "ok"}")
                 }
             }
@@ -5850,6 +5888,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             approvalDetail = if (current) AhpParser.findPendingApprovalTool(live.turns)?.second?.let {
                 io.github.rinceyuan.pilot.wear.WearProtocol.toolDetail(it)
             } else null,
+            approvalToolId = if (current) AhpParser.findPendingApprovalTool(live.turns)?.second?.id else null,
+            questionId = input?.id,
             step = runningTurn?.let { io.github.rinceyuan.pilot.wear.WearProtocol.currentStep(it) },
             steps = runningTurn?.let { io.github.rinceyuan.pilot.wear.WearProtocol.recentSteps(it) }.orEmpty(),
             nextSid = next?.id,
@@ -5950,11 +5990,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     pushWearUpdate(force = true)
                 }
                 is io.github.rinceyuan.pilot.wear.WearProtocol.Incoming.Send -> {
-                    val (ok, text) = wearSend(msg.sid, msg.text)
+                    val (ok, text) = wearSend(msg.sid, msg.text, msg.qid)
                     reply(msg.rid, ok, text)
                 }
                 is io.github.rinceyuan.pilot.wear.WearProtocol.Incoming.Approve -> {
-                    val (ok, text) = wearApprove(msg.sid, msg.allow)
+                    val (ok, text) = wearApprove(msg.sid, msg.allow, msg.tid)
                     reply(msg.rid, ok, text)
                 }
                 is io.github.rinceyuan.pilot.wear.WearProtocol.Incoming.Stop -> {
@@ -5974,13 +6014,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun wearSend(sid: String, text: String): Pair<Boolean, String> {
+    /**
+     * [qid] (band 1.0.28+): the question the band showed, "" none. The band's view lags the phone by seconds (pushes are
+     * throttled, Bluetooth adds more): a tap on 继续 then answered a question that had just come up, unseen.
+     */
+    private fun wearSend(sid: String, text: String, qid: String? = null): Pair<Boolean, String> {
         val session = wearSession(sid) ?: return false to "找不到会话"
         wearBlockedReason(sid)?.let { return false to it }
         if (!session.isLiveCapable) return false to "会话不在线"
         val live = liveState.value
         if (isWearSessionCurrent(session) && live.phase == ConnectionPhase.CONNECTED && !ahpSuspendedForScreenOff) {
-            wearPendingInput()?.let { request ->
+            val pending = wearPendingInput()
+            if (qid != null && qid != pending?.id.orEmpty()) {
+                return false to if (pending != null) "有新的问题，请先看一下" else "问题已在别处回答"
+            }
+            pending?.let { request ->
                 // A question is waiting: answer it (a chat message would queue behind the blocked turn). The band's
                 // buttons carry option labels clipped to MAX_PHRASE_CHARS: map them back to the full label.
                 val label = request.questions.singleOrNull()?.options?.firstOrNull {
@@ -5996,6 +6044,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (attachments.isNotEmpty()) _uiState.update { it.copy(pendingImages = attachments) }
             return if (sent) true to "已发送" else false to "发送失败"
         }
+        // An answer to a question cannot wait for the connection: sent later it would be a chat message.
+        if (!qid.isNullOrEmpty()) return false to "会话未连接，请稍候"
         if (_uiState.value.deferredSend != null) return false to "已有一条消息等待发送"
         ensureWearSessionLive(session)
         _uiState.update { it.copy(deferredSend = DeferredSend(session.id, session.ahpResourceUri, text, steer = false)) }
@@ -6003,12 +6053,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return true to "连接后自动发送"
     }
 
-    private fun wearApprove(sid: String, allow: Boolean): Pair<Boolean, String> {
+    /** [tid] (band 1.0.28+): the tool the band showed; another one now waiting is not approved unseen. */
+    private fun wearApprove(sid: String, allow: Boolean, tid: String? = null): Pair<Boolean, String> {
         val session = wearSession(sid) ?: return false to "找不到会话"
         wearBlockedReason(sid)?.let { return false to it }
         val live = liveState.value
         if (!isWearSessionCurrent(session) || live.phase != ConnectionPhase.CONNECTED) return false to "会话未连接，请稍候"
         val (turnId, tool) = AhpParser.findPendingApprovalTool(live.turns) ?: return false to "没有待批准的操作"
+        if (tid != null && tid != tool.id) return false to "待批准的操作已变化，请重看"
         if (tool.status != ToolCallStatus.PENDING_CONFIRMATION) return false to "请在手机上确认"
         return if (confirmToolCall(turnId, tool.id, allow)) true to (if (allow) "已批准" else "已拒绝") else false to "发送失败"
     }
@@ -6888,6 +6940,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val BAND_DONE_REPEAT_MS = 2 * 60_000L
         /** How long a band notification waits for its text (filled ~6 s after the alert: 3 s settle + a catch-up). */
         private const val BAND_ALERT_TEXT_WAIT_MS = 12_000L
+        private val PENDING_IMAGE_LABEL = Regex(""" \[图片×\d+]$""")
         /** Screen-off keep-alive: checked every minute, a host renewed after 12 min idle (it forgets at ~20). */
         private const val HOST_KEEPALIVE_CHECK_MS = 60_000L
         private const val HOST_KEEPALIVE_AFTER_IDLE_MS = 12 * 60_000L

@@ -33,6 +33,14 @@ class WearProtocolTest {
     }
 
     @Test
+    fun parse_keepsTheShownToolAndQuestion_apartFromAnOldBandThatSendsNone() {
+        assertEquals(Incoming.Approve("s1", true, "r1", tid = "tc-1"), parse("""{"t":"approve","sid":"s1","allow":true,"rid":"r1","tid":"tc-1"}"""))
+        // A 1.0.28 band showing no question sends qid "" (so a question that just came up is not answered unseen).
+        assertEquals(Incoming.Send("s1", "继续", "r2", qid = ""), parse("""{"t":"send","sid":"s1","text":"继续","rid":"r2","qid":""}"""))
+        assertEquals(null, (parse("""{"t":"send","sid":"s1","text":"继续","rid":"r2"}""") as Incoming.Send).qid)
+    }
+
+    @Test
     fun parse_rejectsIncompleteOrUnknownMessages() {
         assertNull(parse("not json"))
         assertNull(parse("""{"t":"send","sid":"s1","text":"  "}"""))

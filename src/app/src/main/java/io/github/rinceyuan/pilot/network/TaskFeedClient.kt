@@ -178,6 +178,12 @@ class TaskFeedClient(
                     parseFeedFrame(text)?.let { ev -> _events.tryEmit(ev) }
                 }
 
+                // OkHttp reports a server close only here and waits for ours: without it onClosed never came and the
+                // feed sat on a dead socket reporting connected until the ping timed out (~90 s of lost events).
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
+
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     if (activeSocket === webSocket) activeSocket = null
                     finish()
