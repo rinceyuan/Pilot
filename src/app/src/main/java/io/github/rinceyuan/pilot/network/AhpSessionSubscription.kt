@@ -1903,6 +1903,14 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
             ensureOversizedHistoryBackfill(token, sessionUri, cachedTarget.chatUri!!, historyTaskId)
             return
         }
+        // The subscribe that follows on this socket is not among the fast-reconnect steps: the card kept showing
+        // "申请快速重连" (device: 4 s) or "补齐增量状态" (5 s) while it ran. A closed socket gets the full-connect steps.
+        if (webSocket != null && connectedEnvId == env.id) {
+            _state.update { s ->
+                if (s.connectionProgress.steps.any { it.label == "订阅会话状态" }) s
+                else s.copy(connectionProgress = buildHotSwitchProgress(env.shortHostName).copy(startedAtMs = s.connectionProgress.startedAtMs))
+            }
+        }
     }
 
     val connectStartMs = System.currentTimeMillis()

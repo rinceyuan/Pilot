@@ -1560,6 +1560,29 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun hotReplayGivingUp_showsTheSubscribeStepsThatFollow() {
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        attach(sessionUri = second.sessionUri)
+        awaitState("on session 2") { it.phase == ConnectionPhase.CONNECTED && text(it, "s2-m") == "second" }
+        host.reconnectMode = "missingChat"
+        val shown = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val watcher = Thread {
+            while (!Thread.currentThread().isInterrupted) {
+                client.state.value.connectionProgress.steps
+                    .firstOrNull { it.state == io.github.rinceyuan.pilot.data.ConnectStepState.ACTIVE }
+                    ?.let { if (shown.lastOrNull() != it.label) shown += it.label }
+                try { Thread.sleep(2) } catch (_: InterruptedException) { break }
+            }
+        }.apply { start() }
+        attach()
+        awaitState("back on session 1") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        watcher.interrupt()
+        watcher.join()
+        assertTrue("steps shown: $shown", "订阅会话状态" in shown)
+    }
+
+    @Test
     fun lightweightChatWithoutCloudHistory_subscribesWithoutAFutileBypassReconnect() {
         client.seedOversizedChatUris(listOf(host.chatUri))
         client.seedHistoryUnavailableChatUris(listOf(host.chatUri))
