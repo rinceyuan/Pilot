@@ -389,6 +389,34 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun coldReturnToAHost_showsTheCatchUpStepWhileReplaying() {
+        client.maxParkedConnections = 0
+        val hostB = FakeAhpHost("b").also { extraHosts += it }
+        hostB.snapshotTurns += hostB.turn("b1", "on b", "b1-m" to "from b")
+        attach()
+        awaitState("on A") { it.phase == ConnectionPhase.CONNECTED && it.turns.isNotEmpty() }
+        attach(hostB)
+        awaitState("on B") { it.phase == ConnectionPhase.CONNECTED && text(it, "b1-m") == "from b" }
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, complete("t2"))
+        // The host forgot A's client (idle too long): no fast reconnect, a new socket with the full handshake.
+        client.reconnectTickets.remove(host.env.id)
+        var activeAtReplay: String? = null
+        host.beforeAnswer = { method, _ ->
+            if (method == "reconnect") {
+                activeAtReplay = client.state.value.connectionProgress.activeStep?.label
+            }
+            false
+        }
+        attach()
+        awaitState("back on A") { st ->
+            st.phase == ConnectionPhase.CONNECTED && st.sessionUri == host.sessionUri && st.turns.any { it.id == "t2" }
+        }
+        assertTrue("replayed incrementally", host.receivedMethods().contains("reconnect"))
+        assertEquals("补齐增量状态", activeAtReplay)
+    }
+
+    @Test
     fun hostSwitch_parksSocketAndCatchesUpOnReturn() {
         val hostB = FakeAhpHost("b").also { extraHosts += it }
         hostB.snapshotTurns += hostB.turn("b1", "on b", "b1-m" to "from b")

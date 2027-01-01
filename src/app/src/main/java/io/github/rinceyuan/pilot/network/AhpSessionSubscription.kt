@@ -202,6 +202,16 @@ internal const val CATCH_UP_HINT_MIN_BACKLOG = 1_000L
 
 internal const val REAUTH_TIMEOUT_MS = 25_000L
 
+/** Adds [item] right before the step [before] unless the card already lists it (advanceStep ignores unlisted labels). */
+internal fun AhpSessionClient.insertStepBefore(before: String, item: ConnectStepItem) {
+    _state.update { s ->
+        val steps = s.connectionProgress.steps
+        val idx = steps.indexOfFirst { it.label == before }
+        if (idx < 0 || steps.any { it.label == item.label }) s
+        else s.copy(connectionProgress = s.connectionProgress.copy(steps = steps.toMutableList().apply { add(idx, item) }))
+    }
+}
+
 internal fun AhpSessionClient.advanceStep(label: String, detail: String? = null) {
     _state.update { s ->
         val idx = s.connectionProgress.steps.indexOfFirst { it.label == label }
@@ -1931,6 +1941,9 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
     // Read again: the handshake may just have found the host restarted and dropped the cached seq.
     val coldTarget = if (cachedTarget != null) loadCachedSessionSnapshot(sessionUri) else null
     if (!canTryHotIncremental && !reloadFullHistory && !skipReplay && coldTarget?.canIncrementalReplayFor(env.id) == true) {
+        // The full-connect card has no catch-up step: the replay and its slow-host hints showed as the HPKE step
+        // throughout (device: a cold replay still read "完成端到端加密认证" after authenticate had returned).
+        insertStepBefore("订阅会话状态", ConnectStepItem("补齐增量状态", "同步断线期间的新消息"))
         val replayed = tryHotIncrementalReplay(token, env, coldTarget, passiveWarning)
         Log.i("AhpClient", "Cold-socket incremental replay for $sessionUri from seq=${coldTarget.lastServerSeq}: $replayed")
         if (replayed) {
