@@ -207,7 +207,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                 .equals("internal", ignoreCase = true)
             val attachmentLabels = extractAttachmentLabels(msgObj?.get("attachments") as? JsonArray)
             // A chat has at most one running turn: one still marked active here missed its end action.
-            val turns = turns.map { if (it.isActive && it.id != id) it.copy(isActive = false) else it }
+            val turns = turns.map { if (it.isActive && it.id != id) endedWithoutItsAction(it) else it }
             val existingIdx = turns.indexOfFirst { it.id == id }
             if (existingIdx >= 0) {
                 turns.toMutableList().apply {
@@ -646,10 +646,10 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
             // Earlier turns still marked active missed their own end action (only one turn runs at a time).
             val endedIdx = if (turnId != null) turns.indexOfFirst { it.id == turnId } else -1
             val turns = when {
-                endedIdx > 0 -> turns.mapIndexed { i, t -> if (i < endedIdx && t.isActive) t.copy(isActive = false) else t }
+                endedIdx > 0 -> turns.mapIndexed { i, t -> if (i < endedIdx && t.isActive) endedWithoutItsAction(t) else t }
                 // The host ended a turn this list holds under another id (or not at all): only one turn runs, so
                 // the one still running here is that turn. A later action of a really running one revives it.
-                endedIdx < 0 && turnId != null -> turns.map { if (it.isActive && it.state == null) it.copy(isActive = false) else it }
+                endedIdx < 0 && turnId != null -> turns.map { if (it.isActive && it.state == null) endedWithoutItsAction(it) else it }
                 else -> turns
             }
 
@@ -996,7 +996,10 @@ fun AhpParser.mergeDeltaBypassTurns(
     }
     val firstLive = liveNewTurns.first()
     val lastHist = historicalTurns.last()
+    // Only a cloud turn the live list does not hold itself: folding a new live turn into one it has (a turn joined
+    // mid-way, no text yet) renamed that turn, and it vanished with its own later actions.
     val canFoldIntoLastHist = firstLive.userText.isBlank() &&
+        lastHist.id !in liveById &&
         lastHist.userText.isNotBlank() &&
         lastHist.parts.none { it is ChatPart.ToolCall && isTaskCompleteTool(it) }
     if (!canFoldIntoLastHist) {
@@ -1046,3 +1049,20 @@ private fun updateTurn(
  * A turn whose end is unknown (no state, e.g. its running flag was only cleared locally) runs again.
  */
 private fun ChatTurn.runsOnUpdate(): Boolean = isActive || state == null
+
+/**
+ * A turn that ended without its own end action (only one runs at a time). Its tools still waiting are settled like a
+ * cancelled turn's: left pending, an approval of a dead turn stayed on screen, and approving it was refused.
+ */
+internal fun endedWithoutItsAction(turn: ChatTurn): ChatTurn = turn.copy(
+    isActive = false,
+    parts = turn.parts.map { part ->
+        if (part is ChatPart.ToolCall && (
+                part.status == ToolCallStatus.RUNNING ||
+                part.status == ToolCallStatus.PENDING_CONFIRMATION ||
+                part.status == ToolCallStatus.PENDING_RESULT_CONFIRMATION ||
+                part.status == ToolCallStatus.AUTH_REQUIRED
+            )
+        ) part.copy(status = ToolCallStatus.CANCELLED) else part
+    }
+)

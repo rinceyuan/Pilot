@@ -596,6 +596,35 @@ class ContextTierAndSessionFilterTest {
     }
 
     @Test
+    fun aLiveTurnWithoutTextIsNotFoldedIntoAHistoryTurnTheLiveListHolds() {
+        val a = ChatTurn(id = "A", userText = "a")
+        val b = ChatTurn(id = "B", userText = "", isActive = true)
+        val merged = AhpParser.mergeDeltaBypassTurns(listOf(a), listOf(a, b), preReconnectTurnIds = emptySet())
+        assertEquals(listOf("A", "B"), merged.map { it.id })
+    }
+
+    @Test
+    fun anApprovalOfATurnThatEndedWithoutItsActionIsNoLongerPending() {
+        fun obj(vararg kv: Pair<String, Any>) = kotlinx.serialization.json.buildJsonObject {
+            kv.forEach { (k, v) ->
+                when (v) {
+                    is String -> put(k, kotlinx.serialization.json.JsonPrimitive(v))
+                    is kotlinx.serialization.json.JsonObject -> put(k, v)
+                }
+            }
+        }
+        val actions = listOf(
+            obj("type" to "chat/turnStarted", "turnId" to "A", "message" to obj("text" to "go")),
+            obj("type" to "chat/toolCallStart", "turnId" to "A", "toolCallId" to "c1", "toolName" to "bash"),
+            obj("type" to "chat/toolCallReady", "turnId" to "A", "toolCallId" to "c1", "confirmationTitle" to "Run bash?"),
+            // A's turnCancelled was missed (cancelled on the PC during a replay gap).
+            obj("type" to "chat/turnStarted", "turnId" to "B", "message" to obj("text" to "next"))
+        )
+        val turns = actions.fold(emptyList<ChatTurn>()) { acc, a -> AhpParser.reduceAction(acc, a) }
+        assertEquals(null, AhpParser.findPendingApprovalTool(turns))
+    }
+
+    @Test
     fun historyBackfillFillsModelTheLiveTurnLacks() {
         val live = ChatTurn(id = "t1", userText = "a", durationMs = 157_000L)
         val cloud = ChatTurn(id = "t1", userText = "a", modelId = "m1", modelReasoningEffort = "high", durationMs = 1L)

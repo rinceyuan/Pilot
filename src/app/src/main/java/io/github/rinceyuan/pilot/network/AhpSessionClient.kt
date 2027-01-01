@@ -198,7 +198,14 @@ class AhpSessionClient(
     private val lingering = ConcurrentHashMap<String, Lingering>()
     private val lingerTimer by lazy { java.util.Timer("ahp-linger", true) }
     /** An optimistic session/configChanged (by clientSeq) and the value it replaced, to undo a rejection. */
-    internal class ConfigRollback(val key: String, val value: String, val previous: String, val previousEffective: String)
+    internal class ConfigRollback(
+        val key: String,
+        val value: String,
+        val previous: String,
+        val previousEffective: String,
+        /** The session it was changed on: rollbacks outlive a switch to another chat on the same socket. */
+        val sessionUri: String? = null
+    )
     internal val configRollbacks = LinkedHashMap<Long, ConfigRollback>()
     /** Rejected config values (key to value to the value it had replaced), to skip them when undoing a later one. */
     private val rejectedConfigValues = HashMap<String, LinkedHashMap<String, String>>()
@@ -218,6 +225,8 @@ class AhpSessionClient(
                 rb.previous
             }
             _state.update { s ->
+                // Refused after a switch: undone on the chat now open, it showed the other chat's previous value.
+                if (rb.sessionUri != null && s.sessionUri != rb.sessionUri) return@update s
                 when (rb.key) {
                     // Only while this request's value is still shown: a later change (ours or another client's) stays.
                     "mode" -> if (s.sessionMode == rb.value) s.copy(sessionMode = target) else s

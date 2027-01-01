@@ -1331,7 +1331,8 @@ fun AhpSessionClient.updateSessionConfig(key: String, value: String): Boolean {
             key = key,
             value = value,
             previous = if (key == "mode") before.sessionMode else before.approvalMode,
-            previousEffective = before.effectiveApprovalMode
+            previousEffective = before.effectiveApprovalMode,
+            sessionUri = before.sessionUri
         )
         while (configRollbacks.size > 8) configRollbacks.remove(configRollbacks.keys.first())
         _state.update { s ->

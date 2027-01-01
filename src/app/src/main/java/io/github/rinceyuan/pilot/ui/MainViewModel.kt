@@ -509,6 +509,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var attachJob: Job? = null
     private var autoReconnectJob: Job? = null
     private var hostRestartJob: Job? = null
+    /** The session [hostRestartJob] recovers; opening another one ends the restart (see openSession). */
+    private var hostRestartSessionId: String? = null
     private var probeJob: Job? = null
     private var isOpeningSession = false
     private var lastMarkedReadKey: String? = null
@@ -2499,6 +2501,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (pendingNewSessionModel?.sessionUri != session.ahpResourceUri) pendingNewSessionModel = null
         forgetPendingAlert(session.id)
         CopilotIslandService.cancelCrossHostSessionAlert(getApplication(), session.id, force = true)
+        // Another chat opened during a host restart: the restart job would close its socket and hold back its
+        // auto-reconnect (and keep its banner on it). The restart job reopens only its own session.
+        if (hostRestartJob?.isActive == true && hostRestartSessionId != session.id) {
+            hostRestartJob?.cancel()
+            hostRestartJob = null
+            _uiState.update { if (it.hostRestartStatus != null) it.copy(hostRestartStatus = null) else it }
+        }
         if (!fromAutoReconnect) {
             autoReconnectJob?.cancel()
             autoReconnectAttempts = 0
@@ -3345,7 +3354,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         diagnosticsLog.record("ChatPerf", "hostRestart start host=$hostId ($hostName) session=$sessionId")
         _uiState.update { it.copy(hostRestartStatus = "正在通知宿主机「$hostName」重启…") }
 
+        hostRestartSessionId = session.id
         hostRestartJob = viewModelScope.launch {
+            // Switched away meanwhile: prepareForHostRestart would close the socket of the chat now open.
+            fun stillOnRestartedSession() =
+                _uiState.value.screen == AppScreen.CHAT && _uiState.value.activeSessionSummary?.id == session.id
             try {
                 val dispatchResult = ahpClient.triggerHostRestartViaTerminal(
                     targetSessionId = sessionId,
@@ -3367,12 +3380,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 while (System.currentTimeMillis() < dropDeadline && liveState.value.phase == ConnectionPhase.CONNECTED) {
                     delay(300L)
                 }
+                if (!stillOnRestartedSession()) {
+                    _uiState.update { it.copy(hostRestartStatus = null) }
+                    return@launch
+                }
                 ahpClient.prepareForHostRestart(live.sessionUri ?: "ahp-session:/$sessionId", hostId)
                 delay(3_000L)
 
                 var recovered = false
                 for (attempt in 1..14) {
-                    if (_uiState.value.screen != AppScreen.CHAT || _uiState.value.activeSessionSummary?.id != session.id) {
+                    if (!stillOnRestartedSession()) {
+                        // Left in place, the restart banner stayed on the list or the next chat.
+                        _uiState.update { it.copy(hostRestartStatus = null) }
                         return@launch
                     }
                     _uiState.update {
@@ -3402,7 +3421,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             break
                         }
                         // Host may still be finishing startup or session catalog hydration; reset and retry.
-                        ahpClient.prepareForHostRestart("ahp-session:/$sessionId", hostId)
+                        if (stillOnRestartedSession()) ahpClient.prepareForHostRestart("ahp-session:/$sessionId", hostId)
                     }
                     delay(2_500L)
                 }
@@ -5149,7 +5168,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         syncPinnedBackgroundSchedule()
         val pinChange = PinChange(pinned = !wasPinned)
         pendingPinChanges[taskId] = pinChange
+        // A quick pin + unpin ran both requests at once: the pin's follow-up pinTask (archived task) could land after
+        // the unpin, and the pin came back at the next refresh. One task's requests now go out in order.
+        val taskLock = pinTaskLocks.getOrPut(taskId) { kotlinx.coroutines.sync.Mutex() }
         viewModelScope.launch {
+            taskLock.withLock {
+            fun superseded() = pendingPinChanges[taskId] !== pinChange
             try {
                 if (wasPinned) {
                     api.unpinTask(token, taskId)
@@ -5162,6 +5186,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // Device: the pin call succeeded, yet the next refresh dropped it: the task was archived while its
                 // session kept running on the host, and the pin list leaves archived tasks out. Pinning means the
                 // user wants it, so restore the task; only a deleted one falls back to a local pin.
+                if (superseded()) return@withLock
                 val toast = if (wasPinned) "已取消置顶" else when (keepPinnedTaskListed(token, taskId, session.id)) {
                     PinKept.RESTORED -> "已置顶（云端任务原已归档，已恢复为正常）"
                     PinKept.LOCAL -> "已置顶（云端任务已删除，改为本机置顶）"
@@ -5172,6 +5197,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 pendingPinChanges.remove(taskId, pinChange)
                 throw e
             } catch (e: Exception) {
+                // A newer toggle decides the state now: rolling this one back would undo it.
+                if (superseded()) return@withLock
                 pendingPinChanges.remove(taskId, pinChange)
                 // Rollback on failure
                 _uiState.update { st ->
@@ -5182,8 +5209,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 persistPinnedBaselineAndAttention(rolledBack.sessions, rolledBack.attentionSessions)
                 syncPinnedBackgroundSchedule()
             }
+            }
         }
     }
+
+    private val pinTaskLocks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
 
     private enum class PinKept { SERVER, RESTORED, LOCAL }
 

@@ -1849,9 +1849,18 @@ private fun CreateSessionDialog(
     }
     var dir by remember { mutableStateOf(normalizeRemotePath(initialDir)) }
     var selectedMode by remember { mutableStateOf(initialMode) }
-    var selectedModelId by remember(selectableModels) { mutableStateOf<String?>(null) }
+    var selectedModelId by remember { mutableStateOf<String?>(null) }
     var selectedEffort by remember { mutableStateOf<String?>(null) }
     var selectedContextTier by remember { mutableStateOf<String?>(null) }
+    // A refreshed model list kept the pick (keyed on the list, it fell back to the default while the effort and tier
+    // chosen for it stayed); only a model no longer offered resets all three together.
+    LaunchedEffect(selectableModels) {
+        if (selectedModelId != null && selectableModels.none { it.id == selectedModelId }) {
+            selectedModelId = null
+            selectedEffort = null
+            selectedContextTier = null
+        }
+    }
     var showBrowser by remember { mutableStateOf(false) }
     var useWorktree by remember { mutableStateOf(false) }
     var checkoutBranch by remember { mutableStateOf<String?>(null) }

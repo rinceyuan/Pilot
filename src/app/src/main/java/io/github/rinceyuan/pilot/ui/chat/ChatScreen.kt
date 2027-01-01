@@ -281,7 +281,8 @@ fun ChatScreen(
     val waitingOnBackgroundLabel = backgroundWaitLabel
     var showQuickPhrasesDialog by remember { mutableStateOf(false) }
     var showSessionSwitcherSheet by remember { mutableStateOf(false) }
-    var sendAsSteering by remember(steerByDefault) { mutableStateOf(steerByDefault) }
+    // Per chat: switching between two running chats kept the last one's steer / queue choice.
+    var sendAsSteering by remember(sheetSessionKey, steerByDefault) { mutableStateOf(steerByDefault) }
     val haptic = LocalHapticFeedback.current
     // Bumped on every successful send so the transcript re-attaches to the bottom and shows the new message
     var sendTick by remember { mutableIntStateOf(0) }
@@ -349,7 +350,8 @@ fun ChatScreen(
         if (hiddenCount > 0) {
             val toAdd = minOf(loadStep, hiddenCount)
             val remainingAfter = hiddenCount - toAdd
-            pendingAnchorIndex = if (remainingAfter > 0 || hasRemoteOlder) toAdd + 1 else toAdd
+            // The header row stays whenever it shows (hasOlderHeader), cloud history pending included.
+            pendingAnchorIndex = if (remainingAfter > 0 || hasRemoteOlder || cloudHistoryPending) toAdd + 1 else toAdd
             visibleCount += toAdd
         } else if (hasRemoteOlder && !liveState.isLoadingOlderTurns) {
             visibleCount += 20
@@ -1128,7 +1130,7 @@ fun ChatScreen(
                                     if (displayIdx >= 0) {
                                         val nextVisible = (totalTurns - displayIdx).coerceAtLeast(visibleCount)
                                         val nextHidden = (totalTurns - nextVisible).coerceAtLeast(0)
-                                        val nextHasOlderHeader = nextHidden > 0 || hasRemoteOlder || liveState.historyBackfillMissing || liveState.cloudHistoryOnDemand
+                                        val nextHasOlderHeader = nextHidden > 0 || hasRemoteOlder || cloudHistoryPending
                                         visibleCount = nextVisible
                                         pendingAnchorIndex = if (nextHasOlderHeader) 1 else 0
                                     } else {
