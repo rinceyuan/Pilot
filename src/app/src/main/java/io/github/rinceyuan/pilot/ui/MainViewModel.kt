@@ -623,7 +623,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     private fun reconcileSessionAttention(
         updatedSessions: List<SessionSummary>,
-        environments: List<EnvironmentInfo>
+        environments: List<EnvironmentInfo>,
+        source: String
     ) {
         val st = _uiState.value
         val foreground = isAppInForeground
@@ -633,8 +634,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val nextAttention: Map<String, SessionAttention>
         val cancelIds: List<String>
         val toPost: List<PendingCrossHostAlert>
+        val flips = mutableListOf<String>()
 
         synchronized(attentionLock) {
+            val statesBefore = HashMap(lastObservedSessionStates)
             nextAttention = computeSessionAttentionUpdates(
                 previousStates = lastObservedSessionStates,
                 updatedSessions = updatedSessions,
@@ -643,6 +646,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             for (s in updatedSessions) {
                 lastObservedSessionStates[s.id] = s.state
+            }
+            // Which source flipped which session (device: one session alerted 3 times in 12 s, cause unknown).
+            for (sid in currentAttention.keys + nextAttention.keys) {
+                if (currentAttention[sid] == nextAttention[sid]) continue
+                flips += "${sid.take(8)} ${currentAttention[sid]}->${nextAttention[sid]} (state ${statesBefore[sid]}->${lastObservedSessionStates[sid]})"
             }
             cancelIds = currentAttention.keys.filter { it !in nextAttention }
             val shouldPostOsAlert = !foreground || activeChatSessionId != null
@@ -670,6 +678,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (nextAttention != currentAttention) {
             _uiState.update { it.copy(attentionSessions = nextAttention) }
         }
+        if (flips.isNotEmpty()) diagnosticsLog.record("Attention", "via $source: ${flips.joinToString("; ")}")
         persistPinnedBaselineAndAttention(updatedSessions, nextAttention)
 
         val appCtx = getApplication<Application>()
@@ -1219,7 +1228,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         .forEach { feedSessionPatches[it.id] = FeedSessionPatch(newState, newUpdatedAt, nowMs) }
                     feedSessionPatches.entries.removeIf { nowMs - it.value.atMs > 10 * 60_000L }
                 }
-                reconcileSessionAttention(latestSessions, latestEnvs)
+                reconcileSessionAttention(latestSessions, latestEnvs, "feed")
                 // Screen off: still post attention notifications above, but skip REST dashboard refreshes
                 if (!isScreenInteractive || !checkScreenInteractive()) return@collect
                 if (ev.archivedAt.isNullOrBlank()) {
@@ -2120,7 +2129,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         sessionsError = null
                     )
                 }
-                reconcileSessionAttention(mergedInitial, envs)
+                reconcileSessionAttention(mergedInitial, envs, "refresh")
                 syncPinnedBackgroundSchedule()
                 restoreLocallyPinnedTasksOnce(token)
                 if (isAppInForeground && checkScreenInteractive() && !ahpSuspendedForScreenOff) {
