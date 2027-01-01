@@ -57,7 +57,7 @@ suspend fun AhpSessionClient.refreshCreditsAndAutoTiers() = coroutineScope {
         runCatchingActive { copilotSessionOperation(sessionUri, "getSessionQuota") }
             .onFailure { Log.w("AhpClient", "getSessionQuota unavailable: ${it.message}") }
             .getOrNull()
-            ?.also { if (io.github.rinceyuan.pilot.BuildConfig.DEBUG) Log.d("AhpClient", "getSessionQuota keys=${(it as? JsonObject)?.keys}") }
+            ?.also { if (io.github.rinceyuan.pilot.BuildConfig.DEV_TOOLS) Log.d("AhpClient", "getSessionQuota keys=${(it as? JsonObject)?.keys}") }
             ?.let(AhpExtrasParser::parseSessionQuota)
     }
     val usage = usageJob.await()

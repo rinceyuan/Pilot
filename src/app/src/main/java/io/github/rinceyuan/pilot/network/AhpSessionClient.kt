@@ -2972,7 +2972,7 @@ class AhpSessionClient(
                 val firstChunkAfter = firstChunkAtMs.takeIf { it >= sentAtMs }?.let { it - sentAtMs } ?: -1L
                 val perfMsg = "rpc $method ms=$elapsedMs firstChunkAfter=${firstChunkAfter}ms"
                 onDiagEvent?.invoke("AhpPerf", perfMsg)
-                if (io.github.rinceyuan.pilot.BuildConfig.DEBUG) {
+                if (io.github.rinceyuan.pilot.BuildConfig.DEV_TOOLS) {
                     Log.d("AhpTiming", perfMsg)
                 }
             }
@@ -3233,7 +3233,7 @@ class AhpSessionClient(
                 val chunkSpanMs = System.currentTimeMillis() - firstChunkAtMs
                 val chunkMsg = "chunked total=$total span=${chunkSpanMs}ms"
                 onDiagEvent?.invoke("AhpPerf", chunkMsg)
-                if (io.github.rinceyuan.pilot.BuildConfig.DEBUG) {
+                if (io.github.rinceyuan.pilot.BuildConfig.DEV_TOOLS) {
                     Log.d("AhpTiming", chunkMsg)
                 }
                 if (assembled.containsKey("kind")) handleEnvelope(assembled)
@@ -3802,7 +3802,7 @@ class AhpSessionClient(
                 "session/workingDirectoryReplaced"
             )
         ) {
-            if (io.github.rinceyuan.pilot.BuildConfig.DEBUG) {
+            if (io.github.rinceyuan.pilot.BuildConfig.DEV_TOOLS) {
                 // metaChanged re-sends the whole checkpoint list each time; its key names are enough to follow it.
                 val detail = if (actionType == "session/metaChanged") {
                     "_meta=${(action["_meta"] as? JsonObject)?.keys}"

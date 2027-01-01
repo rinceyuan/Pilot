@@ -12,7 +12,8 @@ import java.time.format.DateTimeFormatter
  * Release-safe, strictly bounded, privacy-redacted connection diagnostics ring log.
  *
  * Stores structured network/lifecycle/connection events under `noBackupFilesDir/diag/` so users can
- * export a `.log` file from Release builds without needing `adb` or `BuildConfig.DEBUG`.
+ * export a `.log` file from Release builds without needing `adb`. Builds with [BuildConfig.DEV_TOOLS] keep it in
+ * `<external files>/diag/` instead, readable over adb without `run-as` (lite is not debuggable).
  * Never records chat contents or prompts, and strips tokens/secrets before writing and on export.
  */
 class ConnectionDiagnosticsLog internal constructor(
@@ -107,7 +108,24 @@ class ConnectionDiagnosticsLog internal constructor(
 
         fun create(context: Context): ConnectionDiagnosticsLog {
             val appCtx = context.applicationContext
-            return ConnectionDiagnosticsLog(File(appCtx.noBackupFilesDir, DIR_NAME))
+            val internal = File(appCtx.noBackupFilesDir, DIR_NAME)
+            val external = if (BuildConfig.DEV_TOOLS) appCtx.getExternalFilesDir(DIR_NAME) else null
+            if (external != null) moveLogFiles(internal, external)
+            return ConnectionDiagnosticsLog(external ?: internal)
+        }
+
+        /** Carries the log over once when it moves to [to] (e.g. the first start of a build with DEV_TOOLS). */
+        internal fun moveLogFiles(from: File, to: File) {
+            for (name in listOf(ARCHIVED_FILE, CURRENT_FILE)) {
+                val old = File(from, name)
+                if (!old.isFile) continue
+                runCatching {
+                    to.mkdirs()
+                    val target = File(to, name)
+                    if (!target.exists()) old.copyTo(target)
+                    old.delete()
+                }
+            }
         }
 
         internal fun redactSensitive(input: String): String {

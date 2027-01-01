@@ -33,7 +33,7 @@ private const val MAX_TERMINAL_CHARS = 200_000
 /** Routes actions for terminal / automation channels. Returns true when the action was consumed. */
 internal fun AhpSessionClient.handleExtraChannelAction(channel: String, action: JsonObject, serverSeq: Long? = null): Boolean {
     val type = action["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
-    if (io.github.rinceyuan.pilot.BuildConfig.DEBUG &&
+    if (io.github.rinceyuan.pilot.BuildConfig.DEV_TOOLS &&
         (channel.startsWith("ahp-terminal:") || channel.startsWith("ahp-automation") || type == "root/terminalsChanged")
     ) {
         // Terminal payloads are shell I/O and must not land in the exportable diagnostic log.

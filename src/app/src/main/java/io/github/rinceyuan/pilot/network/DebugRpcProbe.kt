@@ -13,7 +13,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 
 /**
- * Debug-build-only probe for discovering host RPC shapes against the live Copilot CLI host:
+ * Debug/lite-only (BuildConfig.DEV_TOOLS) probe for discovering host RPC shapes against the live Copilot CLI host:
  *
  *   adb shell am broadcast -a io.github.rinceyuan.pilot.DEBUG_RPC --es method getSessionUsage \
  *       --es params '{"channel":"$SESSION"}' [--ez notify true]
@@ -42,7 +42,7 @@ internal object DebugRpcProbe {
     private var savedToken: () -> String? = { null }
 
     fun register(context: Context, scope: CoroutineScope, client: AhpSessionClient, token: () -> String? = { null }) {
-        if (!BuildConfig.DEBUG) return
+        if (!BuildConfig.DEV_TOOLS) return
         savedToken = token
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context, intent: Intent) {

@@ -8,7 +8,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Debug builds only: streams this process's own logcat into rolling files so connection problems can be
+ * Debug and lite builds only (BuildConfig.DEV_TOOLS): streams this process's own logcat into rolling files so connection problems can be
  * inspected after the fact, even when the device logcat buffer was cleared or rotated.
  *
  * Files: `<external files>/logs/pilot.log` (+ `.1`, `.2`). Pull with
@@ -20,7 +20,7 @@ object DebugLogRecorder {
     private val started = AtomicBoolean(false)
 
     fun startIfDebug(context: Context) {
-        if (!BuildConfig.DEBUG || !started.compareAndSet(false, true)) return
+        if (!BuildConfig.DEV_TOOLS || !started.compareAndSet(false, true)) return
         val dir = File(context.getExternalFilesDir(null) ?: context.filesDir, "logs").apply { mkdirs() }
         Thread({ record(dir) }, "pilot-log-recorder").apply {
             isDaemon = true

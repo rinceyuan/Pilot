@@ -1999,7 +1999,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshDashboard(forceHostDiscovery: Boolean = false) {
         val token = tokenStore.token ?: return
-        if (io.github.rinceyuan.pilot.BuildConfig.DEBUG) {
+        if (io.github.rinceyuan.pilot.BuildConfig.DEV_TOOLS) {
             val caller = Throwable().stackTrace.drop(1)
                 .firstOrNull { !it.methodName.startsWith("refreshDashboard") }
                 ?.let { "${it.methodName}:${it.lineNumber}" }

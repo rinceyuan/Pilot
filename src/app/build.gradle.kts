@@ -32,6 +32,8 @@ android {
         targetSdk = 36
         versionCode = 13
         versionName = "1.0.7"
+        // Developer tools (persistent logcat recorder, adb RPC probe, verbose logs, adb-readable diag log).
+        buildConfigField("boolean", "DEV_TOOLS", "false")
     }
 
     signingConfigs {
@@ -66,10 +68,17 @@ android {
                 "proguard-release.pro"
             )
         }
-        // Debug (debuggable, debug-signed, installs over a debug build keeping its data) shrunk by R8:
-        // ~3 MB instead of ~35 MB, for installs over slow links such as the remote adb tunnel.
+        debug {
+            buildConfigField("boolean", "DEV_TOOLS", "true")
+        }
+        // Debug-signed (installs over a debug build keeping its data) and shrunk by R8: ~3 MB instead of ~35 MB, for
+        // installs over slow links such as the remote adb tunnel. Not debuggable: ART then compiles it ahead of time
+        // and uses the baseline profile (a debuggable app ran its UI partly in the interpreter). It keeps the developer
+        // tools and is profileable from the shell (src/lite/AndroidManifest.xml).
         create("lite") {
             initWith(getByName("debug"))
+            isDebuggable = false
+            buildConfigField("boolean", "DEV_TOOLS", "true")
             isMinifyEnabled = true
             isShrinkResources = true
             matchingFallbacks += "debug"

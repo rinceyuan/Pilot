@@ -40,6 +40,25 @@ class ConnectionDiagnosticsLogTest {
     }
 
     @Test
+    fun moveLogFiles_carriesTheLogOverOnceAndLeavesOtherFiles() {
+        val from = tempFolder.newFolder("internal")
+        val to = java.io.File(tempFolder.root, "external")
+        java.io.File(from, "pilot-diag.log").writeText("old current\n")
+        java.io.File(from, "pilot-diag.log.1").writeText("old archived\n")
+        java.io.File(from, "dns_cache.txt").writeText("dns")
+        ConnectionDiagnosticsLog.moveLogFiles(from, to)
+        val log = ConnectionDiagnosticsLog(to)
+        assertTrue(log.exportText("v", 1, "d").contains("old archived\nold current\n"))
+        assertFalse(java.io.File(from, "pilot-diag.log").exists())
+        assertTrue("other files stay", java.io.File(from, "dns_cache.txt").exists())
+
+        // A later leftover never overwrites the moved log.
+        java.io.File(from, "pilot-diag.log").writeText("stale\n")
+        ConnectionDiagnosticsLog.moveLogFiles(from, to)
+        assertFalse(log.exportText("v", 1, "d").contains("stale"))
+    }
+
+    @Test
     fun recordRotateExportAndClear_enforcesBoundedSizeAndPreservesOrder() {
         val dir = tempFolder.newFolder("diag")
         var step = 0L
