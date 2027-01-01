@@ -927,4 +927,17 @@ class ContextTierAndSessionFilterTest {
 
         assertNull(AhpHostRestart.parseMarkerOutcome("\u001B[2Jnormal shell prompt> "))
     }
+
+    @Test
+    fun completedAlert_waitsUntilTheSessionStaysFinished() {
+        val attention = mapOf(
+            "queued" to SessionAttention.COMPLETED,
+            "asks" to SessionAttention.NEEDS_ATTENTION,
+            "older" to SessionAttention.COMPLETED
+        )
+        val changedAt = mapOf("queued" to 10_000L, "asks" to 10_000L)
+        val settling = io.github.rinceyuan.pilot.data.settledAttention(attention, changedAt, nowMs = 10_500L)
+        assertEquals(mapOf("asks" to SessionAttention.NEEDS_ATTENTION, "older" to SessionAttention.COMPLETED), settling)
+        assertEquals(attention, io.github.rinceyuan.pilot.data.settledAttention(attention, changedAt, nowMs = 15_000L))
+    }
 }

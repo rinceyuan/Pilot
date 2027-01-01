@@ -40,6 +40,8 @@ import io.github.rinceyuan.pilot.data.answerInputRequestFromText
 import io.github.rinceyuan.pilot.data.applyDisposedSessionState
 import io.github.rinceyuan.pilot.data.inputRequestReplyHint
 import io.github.rinceyuan.pilot.data.computeSessionAttentionUpdates
+import io.github.rinceyuan.pilot.data.COMPLETED_ALERT_SETTLE_MS
+import io.github.rinceyuan.pilot.data.settledAttention
 import io.github.rinceyuan.pilot.data.enrichSessionTitles
 import io.github.rinceyuan.pilot.data.isPlaceholderSessionTitle
 import io.github.rinceyuan.pilot.data.newlyTriggeredAttention
@@ -648,8 +650,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 lastObservedSessionStates[s.id] = s.state
             }
             // Which source flipped which session (device: one session alerted 3 times in 12 s, cause unknown).
+            val changedAt = System.currentTimeMillis()
             for (sid in currentAttention.keys + nextAttention.keys) {
                 if (currentAttention[sid] == nextAttention[sid]) continue
+                attentionChangedAtMs[sid] = changedAt
                 flips += "${sid.take(8)} ${currentAttention[sid]}->${nextAttention[sid]} (state ${statesBefore[sid]}->${lastObservedSessionStates[sid]})"
             }
             cancelIds = currentAttention.keys.filter { it !in nextAttention }
@@ -683,21 +687,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val appCtx = getApplication<Application>()
         for (prevId in cancelIds) {
+            pendingCompletedAlerts.remove(prevId)?.cancel()
             CopilotIslandService.cancelCrossHostSessionAlert(appCtx, prevId)
             // It ran again: its next alert is a new outcome and needs its own text, even within the dedup window.
             alertDetailStartedAt.keys.removeIf { it.startsWith("$prevId:") }
         }
-        for (alert in toPost) {
-            CopilotIslandService.notifyCrossHostSessionAttention(
-                context = appCtx,
-                sessionId = alert.sessionId,
-                hostName = alert.hostName,
-                sessionTitle = alert.sessionTitle,
-                attention = alert.attention
-            )
-            fillCrossHostAlertDetail(alert)
+        toPost.filter { it.attention != SessionAttention.COMPLETED }.forEach(::postCrossHostAlert)
+        // Completions alert (notification, band) only once they have settled; the band also needs this call-back when no
+        // notification is due (app on screen), since nothing else may change in the meantime.
+        val newlyCompleted = newlyTriggeredAttention(currentAttention, nextAttention)
+            .filter { it.second == SessionAttention.COMPLETED }.map { it.first }
+        for (sid in newlyCompleted) {
+            val osAlert = toPost.firstOrNull { it.sessionId == sid }
+            val since = attentionChangedAtMs[sid]
+            pendingCompletedAlerts.remove(sid)?.cancel()
+            pendingCompletedAlerts[sid] = viewModelScope.launch {
+                delay(COMPLETED_ALERT_SETTLE_MS)
+                pendingCompletedAlerts.remove(sid)
+                if (_uiState.value.attentionSessions[sid] != SessionAttention.COMPLETED || attentionChangedAtMs[sid] != since) {
+                    diagnosticsLog.record("Attention", "completed alert dropped ${sid.take(8)}: it ran again within ${COMPLETED_ALERT_SETTLE_MS / 1000}s")
+                    return@launch
+                }
+                osAlert?.let(::postCrossHostAlert)
+                if (wearBridge.bandActive()) sendWearAlerts()
+            }
         }
     }
+
+    private fun postCrossHostAlert(alert: PendingCrossHostAlert) {
+        CopilotIslandService.notifyCrossHostSessionAttention(
+            context = getApplication<Application>(),
+            sessionId = alert.sessionId,
+            hostName = alert.hostName,
+            sessionTitle = alert.sessionTitle,
+            attention = alert.attention
+        )
+        fillCrossHostAlertDetail(alert)
+    }
+
+    /** When each session's attention last changed (see [COMPLETED_ALERT_SETTLE_MS]). */
+    private val attentionChangedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** Completed alerts waiting for their session to stay finished. */
+    private val pendingCompletedAlerts = java.util.concurrent.ConcurrentHashMap<String, Job>()
 
     /** One small catch-up of a session at a time, for alert texts (they also run while the screen is off). */
     private val alertDetailMutex = kotlinx.coroutines.sync.Mutex()
@@ -5572,9 +5604,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     private suspend fun sendWearAlerts() {
         val st = _uiState.value
-        val now = st.attentionSessions
+        val all = st.attentionSessions
         val seen = wearAlertSeen
-        wearAlertSeen = now
+        val now = settledAttention(all, attentionChangedAtMs, System.currentTimeMillis())
+        // A completion not settled yet stays as last told: it alerts once settled (the settle job calls back), or never
+        // if the session runs again meanwhile.
+        wearAlertSeen = now + all.keys.filter { it !in now }.mapNotNull { sid -> seen?.get(sid)?.let { sid to it } }
         if (seen == null) return
         val changed = now.filter { (sid, att) -> seen[sid] != att && sid != bandViewingSid }
         // A burst (e.g. after reconnecting) gives one buzz for the most urgent change, not one per session.

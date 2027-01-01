@@ -259,6 +259,23 @@ fun computeSessionAttentionUpdates(
 }
 
 /**
+ * A turn ending with the next one already queued leaves its session idle for under a second (device: idle, then
+ * in_progress 0.5 s later), and alerting that buzzed the band, notified and caught the session up for nothing. A
+ * completed alert therefore waits until the session has stayed finished this long.
+ */
+const val COMPLETED_ALERT_SETTLE_MS = 5_000L
+
+/** [attention] without the completions that changed less than [settleMs] ago (their alerts wait); others pass at once. */
+fun settledAttention(
+    attention: Map<String, SessionAttention>,
+    changedAtMs: Map<String, Long>,
+    nowMs: Long,
+    settleMs: Long = COMPLETED_ALERT_SETTLE_MS
+): Map<String, SessionAttention> = attention.filter { (sid, level) ->
+    level != SessionAttention.COMPLETED || nowMs - (changedAtMs[sid] ?: 0L) >= settleMs
+}
+
+/**
  * Returns sessions whose attention level newly appeared or escalated (e.g. `null -> COMPLETED`,
  * `null -> NEEDS_ATTENTION`, or `COMPLETED -> NEEDS_ATTENTION`), used to trigger OS notifications
  * exactly once per transition.
