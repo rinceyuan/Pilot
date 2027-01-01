@@ -175,6 +175,7 @@ class ResilientDnsTest {
         assertTrue(CmcApiClient.isTransientRetryableIoException(ConnectException("refused")))
         assertTrue(CmcApiClient.isTransientRetryableIoException(EOFException("eof")))
         assertFalse(CmcApiClient.isTransientRetryableIoException(SSLHandshakeException("cert")))
+        assertTrue(CmcApiClient.isTransientRetryableIoException(SSLHandshakeException("connection closed")))
         assertFalse(CmcApiClient.isTransientRetryableIoException(IOException("generic")))
         assertTrue(CmcApiClient.isTransientRetryableIoException(IOException("Required SETTINGS preface not received")))
         assertTrue(CmcApiClient.isTransientRetryableIoException(java.net.SocketException("Connection reset")))

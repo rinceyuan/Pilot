@@ -947,6 +947,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (!mayHaveSome) {
                         diagnosticsLog.record("AhpPerf", "background status skipped session=$uri (no hint, idle)")
                     } else {
+                        // Never skipped on device (0 of 132): which condition asks decides what to relax next.
+                        diagnosticsLog.record(
+                            "AhpPerf",
+                            "background status asked session=$uri hint=${live.backgroundTaskHintCount} " +
+                                "running=${live.activeTurnId != null} mode=${live.sessionMode} hadSome=$hadSome"
+                        )
                         runCatchingActive { ahpClient.fetchBackgroundAndAutopilotStatus() }
                         val after = liveState.value
                         if (after.sessionUri == uri) {

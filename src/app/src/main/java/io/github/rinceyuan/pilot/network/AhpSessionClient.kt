@@ -2737,6 +2737,12 @@ class AhpSessionClient(
         ) return
         _state.update { it.copy(hostActiveSessionUris = it.hostActiveSessionUris - envId) }
         backfillScope.launch {
+            // Sent alongside the catch-up of the chat being opened on this socket, it slowed that catch-up (device:
+            // reconnect p50 1.31 s with it, 0.96 s without). The attach does not use the list, so it waits.
+            kotlinx.coroutines.withTimeoutOrNull(20_000L) {
+                _state.first { it.phase != ConnectionPhase.CONNECTING }
+            }
+            if (connectedEnvId != envId) return@launch
             val resp = runCatchingActive { listSessionsShared(envId, timeoutMs = 10_000) }.getOrNull() ?: return@launch
             if (connectedEnvId != envId) return@launch
             hostActiveSessionsReadAtMs[envId] = System.currentTimeMillis()

@@ -620,6 +620,9 @@ class CmcApiClient(
                 // received") are transient too; certificate failures are not.
                 e is java.net.SocketException ||
                 e is okhttp3.internal.http2.StreamResetException ||
+                // The peer dropping the TLS handshake (not a certificate failure): device logs show it right after
+                // the app resumed, each failing a dashboard / prewarm request after 5 s although a retry succeeds.
+                (e is javax.net.ssl.SSLHandshakeException && e.message.orEmpty().contains("connection closed", ignoreCase = true)) ||
                 e.message.orEmpty().let { it.contains("SETTINGS preface") || it.contains("unexpected end of stream") }
 
         internal fun reduceAhpHistoryRecord(
