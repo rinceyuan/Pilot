@@ -482,6 +482,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Declared before init: applyBandAlertSink (run from the constructor) clears it when band alerts are off.
     private val pendingBandAlerts = java.util.concurrent.ConcurrentHashMap<String, PendingBandAlert>()
     private var observedStatesSaveJob: Job? = null
+    /** When each session's last "已完成" band notification went out (before init: the band sink is set from it). */
+    private val bandDoneNotifiedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val wearBridge = io.github.rinceyuan.pilot.wear.WearBridge(
         context = application,
         scope = viewModelScope,
@@ -1257,8 +1259,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     lastObservedSessionStates.putAll(tokenStore.getObservedSessionStates())
                     lastObservedSessionStates.putAll(tokenStore.getPinnedObservedStates())
                 }
-                // Badges of sessions not pinned survived no restart; the worker's pinned ones are the latest.
-                val pendingPinnedAttention = tokenStore.getAttentionSnapshot() + tokenStore.getPendingPinnedAttention()
+                // Badges of sessions not pinned survived no restart. The worker's data decides for every session it
+                // tracks: one it dropped (running again, archived) must not come back from this older snapshot, where a
+                // stale 已完成 would also block that session's next completion alert.
+                val workerTracked = tokenStore.getPinnedObservedStates().keys
+                val pendingPinnedAttention = tokenStore.getAttentionSnapshot().filterKeys { it !in workerTracked } +
+                    tokenStore.getPendingPinnedAttention()
                 _uiState.update {
                     it.copy(
                         screen = AppScreen.SESSIONS,
@@ -3593,6 +3599,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         val bgAttention = if (bgWorkerRanWhileAway) tokenStore.getPendingPinnedAttention() else emptyMap()
+        val bgTracked = if (bgWorkerRanWhileAway) tokenStore.getPinnedObservedStates().keys else emptySet()
         val activeChatId = if (_uiState.value.screen == AppScreen.CHAT) _uiState.value.activeSessionSummary?.id else null
         if (bgAttention.isNotEmpty() || lastBgAt != _uiState.value.lastPinnedBgRefreshAtMs) {
             _uiState.update { cur ->
@@ -3604,6 +3611,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         merged[sid] = level
                     }
                 }
+                // One the worker dropped meanwhile (running again, archived): kept, a stale 已完成 blocked that
+                // session's next completion alert.
+                for (sid in bgTracked) if (sid !in bgAttention) merged.remove(sid)
                 cur.copy(attentionSessions = merged, lastPinnedBgRefreshAtMs = lastBgAt)
             }
         }
@@ -5495,8 +5505,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** When each session's last "已完成" band notification went out. */
-    private val bandDoneNotifiedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /** The session of the last band notification and when it was sent; see [WearProtocol.listMessage]'s focus. */
     @Volatile private var bandAlertFocus: Pair<String, Long>? = null
