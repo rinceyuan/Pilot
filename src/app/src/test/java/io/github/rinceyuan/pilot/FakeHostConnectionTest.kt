@@ -1580,6 +1580,20 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun screenOffAfterAnUnansweredReconnect_doesNotResumeThatConnection() {
+        attach()
+        awaitState("on 1") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }
+        // As rpcCallOnce marks a socket whose reconnect got no answer (the host may have dropped its auth).
+        client.authLostSocket = client.webSocket
+        client.authLostAwpsConnectionId = client.awpsConnectionId
+        // Not parked, so locking keeps its AWPS session: resuming it would bring back the same host connection.
+        client.suspendForScreenOff()
+        attach(forceReconnect = true)
+        awaitState("back") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        assertEquals("not resumed", 0, host.resumeCount.get())
+    }
+
+    @Test
     fun lightweightChatWithoutCloudHistory_subscribesWithoutAFutileBypassReconnect() {
         client.seedOversizedChatUris(listOf(host.chatUri))
         client.seedHistoryUnavailableChatUris(listOf(host.chatUri))

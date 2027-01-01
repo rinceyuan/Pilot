@@ -831,6 +831,12 @@ class AhpSessionClient(
      */
     @Volatile internal var authLostSocket: WebSocket? = null
 
+    /**
+     * The AWPS connection of [authLostSocket]: a reliable-session resume (screen off, network drop, send timeout) brings
+     * back that same unauthenticated host connection under a new socket, so it is not resumed either.
+     */
+    @Volatile internal var authLostAwpsConnectionId: String? = null
+
     /** Closes the current socket if [authLostSocket]; the caller then connects afresh (fast reconnect or handshake). */
     internal fun dropSocketIfAuthLost(): Boolean {
         val ws = webSocket ?: return false
@@ -1684,6 +1690,7 @@ class AhpSessionClient(
             !lastWsBaseUrl.isNullOrBlank() &&
             !lastWsSubprotocol.isNullOrBlank() &&
             !lastToHostGroup.isNullOrBlank() &&
+            awpsConnectionId != authLostAwpsConnectionId &&
             awpsResumeWindowOpen()
 
     /**
@@ -1705,6 +1712,13 @@ class AhpSessionClient(
             onDiagEvent?.invoke("AhpPerf", "awps resume skipped: session lost ${(System.currentTimeMillis() - awpsSessionLostAtMs) / 1000}s ago")
             awpsConnectionId = null
             awpsReconnectionToken = null
+            return@withLock false
+        }
+        if (connId == authLostAwpsConnectionId) {
+            onDiagEvent?.invoke("AhpPerf", "awps resume skipped: an unanswered reconnect may have dropped its auth")
+            awpsConnectionId = null
+            awpsReconnectionToken = null
+            authLostAwpsConnectionId = null
             return@withLock false
         }
 
@@ -3003,10 +3017,16 @@ class AhpSessionClient(
             // still have reached the host (local timeout), leaves the generation unauthenticated: callers then
             // close the socket, so the queue is failed rather than delivered.
             if (method == "authenticate") {
-                if (succeeded && authLostSocket === ws) authLostSocket = null
+                if (succeeded && authLostSocket === ws) {
+                    authLostSocket = null
+                    authLostAwpsConnectionId = null
+                }
                 closeAuthGap(deliver = succeeded)
             } else if (method == "reconnect") {
-                if (!deferred.isCompleted) authLostSocket = ws
+                if (!deferred.isCompleted) {
+                    authLostSocket = ws
+                    authLostAwpsConnectionId = awpsConnectionId
+                }
                 onReconnectReturned(succeeded)
             }
         }

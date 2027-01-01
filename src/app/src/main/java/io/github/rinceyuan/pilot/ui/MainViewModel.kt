@@ -701,21 +701,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val osAlert = toPost.firstOrNull { it.sessionId == sid }
             val since = attentionChangedAtMs[sid]
             pendingCompletedAlerts.remove(sid)?.cancel()
+            // Off screen the CPU may sleep through the wait (its clock stops): the alert then came only at the next wake.
+            val wake = if (!foreground) acquireAlertSettleWakeLock() else null
             pendingCompletedAlerts[sid] = viewModelScope.launch {
-                delay(COMPLETED_ALERT_SETTLE_MS)
-                pendingCompletedAlerts.remove(sid)
-                if (_uiState.value.attentionSessions[sid] != SessionAttention.COMPLETED || attentionChangedAtMs[sid] != since) {
-                    diagnosticsLog.record(
-                        "Attention",
-                        "completed alert dropped ${sid.take(8)}: now ${_uiState.value.attentionSessions[sid]} within ${COMPLETED_ALERT_SETTLE_MS / 1000}s (running again or read)"
-                    )
-                    return@launch
+                try {
+                    delay(COMPLETED_ALERT_SETTLE_MS)
+                    pendingCompletedAlerts.remove(sid)
+                    if (_uiState.value.attentionSessions[sid] != SessionAttention.COMPLETED || attentionChangedAtMs[sid] != since) {
+                        diagnosticsLog.record(
+                            "Attention",
+                            "completed alert dropped ${sid.take(8)}: now ${_uiState.value.attentionSessions[sid]} within ${COMPLETED_ALERT_SETTLE_MS / 1000}s (running again or read)"
+                        )
+                        return@launch
+                    }
+                    osAlert?.let(::postCrossHostAlert)
+                    if (wearBridge.bandActive()) sendWearAlerts()
+                } finally {
+                    runCatching { if (wake?.isHeld == true) wake.release() }
                 }
-                osAlert?.let(::postCrossHostAlert)
-                if (wearBridge.bandActive()) sendWearAlerts()
             }
         }
     }
+
+    private fun acquireAlertSettleWakeLock(): android.os.PowerManager.WakeLock? = runCatching {
+        val pm = getApplication<Application>().getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
+        pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "pilot:alertSettle").apply {
+            setReferenceCounted(false)
+            acquire(COMPLETED_ALERT_SETTLE_MS + 3_000L)
+        }
+    }.getOrNull()
 
     private fun postCrossHostAlert(alert: PendingCrossHostAlert) {
         CopilotIslandService.notifyCrossHostSessionAttention(
