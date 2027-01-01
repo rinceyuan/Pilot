@@ -189,9 +189,12 @@ class PinnedSessionRefreshTest {
             previousSnapshotSessions = emptyList(),
             previousPendingAttention = mapOf(
                 "s1" to SessionAttention.COMPLETED,
-                "local-pin" to SessionAttention.NEEDS_ATTENTION
-            )
+                "local-pin" to SessionAttention.NEEDS_ATTENTION,
+                "archived-elsewhere" to SessionAttention.NEEDS_ATTENTION
+            ),
+            stillPinnedIds = setOf("s1", "local-pin")
         )
+        // A session gone from the list or the pins loses its entry (and the worker cancels its alert).
         assertEquals(mapOf("local-pin" to SessionAttention.NEEDS_ATTENTION), outcome.updatedPendingAttention)
     }
 

@@ -88,7 +88,9 @@ internal fun evaluatePinnedBackgroundRefresh(
     pinnedSessions: List<SessionSummary>,
     previousObservedStates: Map<String, String>,
     previousSnapshotSessions: List<SessionSummary>,
-    previousPendingAttention: Map<String, SessionAttention>
+    previousPendingAttention: Map<String, SessionAttention>,
+    /** Sessions still listed and pinned (in the cloud or on this phone) that this check may not have evaluated. */
+    stillPinnedIds: Set<String> = emptySet()
 ): PinnedBackgroundRefreshOutcome {
     val pinnedIds = pinnedSessions.mapTo(HashSet()) { it.id }
     val snapshotStatesById = previousSnapshotSessions.associate { it.id to it.state }
@@ -118,7 +120,8 @@ internal fun evaluatePinnedBackgroundRefresh(
     }
     // Sessions this check did not evaluate (pinned only on this phone, or past the background cap) keep their entry:
     // dropped, the app's alert for them was cancelled and its badge lost although nothing about them was known.
-    val carried = previousPendingAttention.filterKeys { it !in pinnedIds }
+    // One no longer listed or pinned (archived or deleted elsewhere, unpinned) is gone and its alert with it.
+    val carried = previousPendingAttention.filterKeys { it !in pinnedIds && it in stillPinnedIds }
     return PinnedBackgroundRefreshOutcome(
         updatedObservedStates = updatedStates,
         updatedPendingAttention = carried + nextAttention,
@@ -307,7 +310,13 @@ class PinnedSessionRefreshWorker(
                 pinnedSessions = pinnedSessions,
                 previousObservedStates = tokenStore.getPinnedObservedStates(),
                 previousSnapshotSessions = prevSnapshot?.sessions.orEmpty(),
-                previousPendingAttention = tokenStore.getPendingPinnedAttention()
+                previousPendingAttention = tokenStore.getPendingPinnedAttention(),
+                stillPinnedIds = selectPinnedSessions(
+                    sessions = mergedForSnapshot,
+                    pinnedTaskIds = pins,
+                    localPinnedSessionIds = tokenStore.getLocalPinnedSessionIds(),
+                    maxCount = Int.MAX_VALUE
+                ).mapTo(HashSet()) { it.id }
             )
             val previousPending = tokenStore.getPendingPinnedAttention()
             tokenStore.savePinnedObservedStates(outcome.updatedObservedStates)

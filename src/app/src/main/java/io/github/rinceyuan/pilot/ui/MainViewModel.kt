@@ -2514,7 +2514,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else if (fromAutoReconnect) {
                     maybeScheduleAutoReconnect(session, "宿主机暂不可达")
                 } else {
-                    val msg = "该会话既无在线宿主机也无历史任务 ID"
+                    // Device: a host went offline and each tap on its chat said only this, six taps in 12 s; it came
+                    // back a minute later and the chat reconnected by itself. Say that.
+                    val offlineHost = session.environmentId?.takeIf { session.isLiveCapable }
+                        ?.let { id -> envs.firstOrNull { it.id == id } }
+                    val msg = if (offlineHost != null) {
+                        "宿主机「${offlineHost.shortHostName}」已离线，上线后会自动重连（可先查看缓存的对话）"
+                    } else "该会话既无在线宿主机也无历史任务 ID"
                     ahpClient.failSessionTransition(msg)
                     _uiState.update { it.copy(toastMessage = msg) }
                 }
