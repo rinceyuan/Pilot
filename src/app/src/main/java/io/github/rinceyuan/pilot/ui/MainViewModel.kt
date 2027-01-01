@@ -702,7 +702,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val since = attentionChangedAtMs[sid]
             pendingCompletedAlerts.remove(sid)?.cancel()
             // Off screen the CPU may sleep through the wait (its clock stops): the alert then came only at the next wake.
-            val wake = if (!foreground) acquireAlertSettleWakeLock() else null
+            val wake = if (!foreground) acquireAlertWakeLock("pilot:alertSettle", COMPLETED_ALERT_SETTLE_MS + 3_000L) else null
             pendingCompletedAlerts[sid] = viewModelScope.launch {
                 try {
                     delay(COMPLETED_ALERT_SETTLE_MS)
@@ -723,11 +723,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun acquireAlertSettleWakeLock(): android.os.PowerManager.WakeLock? = runCatching {
+    private fun acquireAlertWakeLock(tag: String, timeoutMs: Long): android.os.PowerManager.WakeLock? = runCatching {
         val pm = getApplication<Application>().getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
-        pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "pilot:alertSettle").apply {
+        pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, tag).apply {
             setReferenceCounted(false)
-            acquire(COMPLETED_ALERT_SETTLE_MS + 3_000L)
+            acquire(timeoutMs)
         }
     }.getOrNull()
 
@@ -768,11 +768,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         alertDetailStartedAt[key] = now
         val fillKey = "${alert.sessionId}:${alert.attention.name}"
         alertFillsInFlight += fillKey
+        // The band alert waits for this text; off screen the CPU could sleep through the wait and the catch-up.
+        val wake = if (!isAppInForeground) acquireAlertWakeLock("pilot:alertText", ALERT_DETAIL_WAKE_MS) else null
         viewModelScope.launch {
             var filled = false
             try {
                 filled = fillCrossHostAlertDetailNow(alert, now)
             } finally {
+                runCatching { if (wake?.isHeld == true) wake.release() }
                 alertFillsInFlight -= fillKey
                 if (!filled) releasePendingBandAlert(alert.sessionId, alert.attention.name)
             }
@@ -801,7 +804,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 diagnosticsLog.record("Attention", "alert text skipped ${alert.sessionId.take(8)}: catching it up is too heavy")
                 return false
             }
-            delay(ALERT_DETAIL_SETTLE_MS)
+            // A completion is posted only after staying idle COMPLETED_ALERT_SETTLE_MS: waiting again just delayed the
+            // band alert (device: text 14-20 s after the session went idle, 8 s of it waiting).
+            if (alert.attention != SessionAttention.COMPLETED) delay(ALERT_DETAIL_SETTLE_MS)
         }
         val st = _uiState.value
         val session = st.sessions.firstOrNull { it.id == alert.sessionId } ?: return giveUp("left the list")
@@ -6835,6 +6840,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val WEAR_LAST_LINE_REREAD_MS = 60_000L
         private const val ALERT_DETAIL_DEDUP_MS = 30_000L
         private const val ALERT_DETAIL_SETTLE_MS = 3_000L
+        private const val ALERT_DETAIL_WAKE_MS = 45_000L
         /** Cards that get a last-sentence line (the list is newest first). */
         private const val SESSION_LAST_LINES_MAX = 40
         /** The band app pings every 2 minutes while it is open. */
