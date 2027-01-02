@@ -48,7 +48,7 @@ No port forwarding, reverse tunnels, or public IPs required. Pilot connects dire
 
 ### 4. Android Native Notifications & Live Updates
 * **Android 16/17 Live Updates & HyperOS Super Island**: Foreground keep-alive service surfaces live execution status, approval prompts, and context usage.
-* **Lock-Screen & Notification Actions**: High-priority approval alerts include native **Allow / Deny** buttons; interactive prompts attach Android `RemoteInput` **Direct Reply** so you can answer without opening the app.
+* **Lock-Screen & Notification Actions**: High-priority approval alerts include native **Allow / Deny** buttons; interactive prompts attach Android `RemoteInput` **Direct Reply** so you can answer without opening the app. While that chat is open in the app, these alerts go quietly to the notification shade (no heads-up banner or sound).
 * **Adaptive Portrait/Landscape Layout & Haptics**: Split-pane landscape composer and `LocalHapticFeedback` tactile cues on key control actions.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed protocol handshake and reconnect internals.

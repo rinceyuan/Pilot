@@ -1669,6 +1669,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val pendingInputReq = AhpParser.findPendingInputRequest(live.turns)
                 val sessionAlert = live.inputNeededAlerts.firstOrNull()
                 val titleForAlert = live.sessionTitle.ifBlank { activeSession.displayTitle }
+                // The chat it is about is on screen: posted without popping up or sounding (the user asked).
+                val alertOnScreen = isAppInForeground && _uiState.value.screen == AppScreen.CHAT
                 when {
                     pendingApprovalPair != null -> {
                         val (turnIdForAlert, pendingTool) = pendingApprovalPair
@@ -1676,6 +1678,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         CopilotIslandService.notifyAttentionNeeded(
                             context = getApplication(),
                             sessionId = activeSession.id,
+                            quiet = alertOnScreen,
                             alertKey = "tool:${pendingTool.id}:${pendingTool.status}",
                             title = "需要远程审批 · $titleForAlert",
                             body = pendingTool.confirmationTitle.ifBlank { pendingTool.displayName },
@@ -1688,6 +1691,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         CopilotIslandService.notifyAttentionNeeded(
                             context = getApplication(),
                             sessionId = activeSession.id,
+                            quiet = alertOnScreen,
                             alertKey = "auth:${authTool.id}",
                             title = "需要完成工具授权 · $titleForAlert",
                             body = authTool.authDescription.ifBlank { "${authTool.displayName} 需要二次授权认证" }
@@ -1698,6 +1702,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         CopilotIslandService.notifyAttentionNeeded(
                             context = getApplication(),
                             sessionId = activeSession.id,
+                            quiet = alertOnScreen,
                             alertKey = "input:${pendingInputReq.id}",
                             title = "Copilot 正在等你回答 · $titleForAlert",
                             body = pendingInputReq.message.ifBlank {
@@ -1712,6 +1717,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         CopilotIslandService.notifyAttentionNeeded(
                             context = getApplication(),
                             sessionId = activeSession.id,
+                            quiet = alertOnScreen,
                             alertKey = "alert:${sessionAlert.id}",
                             title = "需要远程介入 · $titleForAlert",
                             body = sessionAlert.message.ifBlank { sessionAlert.title.ifBlank { "电脑端 Copilot 正在等待你的确认" } },

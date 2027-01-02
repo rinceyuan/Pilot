@@ -283,6 +283,7 @@ class CopilotIslandService : Service() {
     companion object {
         private const val CHANNEL_ID = "copilot_live_island"
         private const val ALERT_CHANNEL_ID = "copilot_attention_alert"
+        private const val ALERT_QUIET_CHANNEL_ID = "copilot_attention_alert_on_screen"
         private const val CROSS_HOST_DONE_CHANNEL_ID = "copilot_cross_host_done"
         private const val NOTIFICATION_ID = 1001
         private const val ALERT_NOTIFICATION_ID = 1002
@@ -465,7 +466,9 @@ class CopilotIslandService : Service() {
             allowDirectReply: Boolean = false,
             replyPlaceholder: String = "快捷回复 Copilot…",
             replyRequestId: String? = null,
-            sessionId: String? = null
+            sessionId: String? = null,
+            /** Its chat is on screen: shown in the shade only, with no heads-up banner or sound. */
+            quiet: Boolean = false
         ) {
             if (alertKey == lastAttentionAlertKey && hasPostedAttentionAlert) return
             lastAttentionAlertKey = alertKey
@@ -482,7 +485,7 @@ class CopilotIslandService : Service() {
                 launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val builder = Notification.Builder(appCtx, ALERT_CHANNEL_ID)
+            val builder = Notification.Builder(appCtx, if (quiet) ALERT_QUIET_CHANNEL_ID else ALERT_CHANNEL_ID)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle(title)
                 .setContentText(body)
@@ -790,6 +793,18 @@ class CopilotIslandService : Service() {
 
         private fun ensureAlertChannel(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java)
+            if (nm.getNotificationChannel(ALERT_QUIET_CHANNEL_ID) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        ALERT_QUIET_CHANNEL_ID,
+                        "Copilot 审批与提问（正在查看该对话时）",
+                        NotificationManager.IMPORTANCE_LOW
+                    ).apply {
+                        description = "正在 App 里查看该对话时，审批与提问只放进通知栏，不弹横幅、不响铃"
+                        setShowBadge(false)
+                    }
+                )
+            }
             if (nm.getNotificationChannel(ALERT_CHANNEL_ID) != null) return
             val channel = NotificationChannel(
                 ALERT_CHANNEL_ID,
