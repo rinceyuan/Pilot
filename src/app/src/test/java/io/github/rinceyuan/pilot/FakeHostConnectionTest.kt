@@ -1867,6 +1867,53 @@ class FakeHostConnectionTest {
         awaitState("running again") { it.activeTurnId == "ended-meanwhile" }
     }
 
+    // Fast resume from the older cached seq must start from the cached turns, not the newer ones on screen.
+    @Test
+    fun fastResumeOntoNewerTurnsOfTheSameSession_doesNotApplyActionsTwice() {
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
+        host.emit(host.chatUri, turnStarted("t2", "go"))
+        host.emit(host.chatUri, part("t2", "t2-m", "a"))
+        awaitState("a") { text(it, "t2-m") == "a" }
+        client.cacheCurrentSessionSnapshot()
+        assertTrue(client.getCachedSessionSnapshot(host.sessionUri)!!.lastServerSeq > 0L)
+        host.emit(host.chatUri, delta("t2", "t2-m", "b"))
+        host.emit(host.chatUri, delta("t2", "t2-m", "c"))
+        awaitState("abc") { text(it, "t2-m") == "abc" }
+        // Another host's connection (e.g. Automations) resets lastSubscription: the save on leaving keeps the older cache.
+        val hostB = FakeAhpHost("b").also { extraHosts += it }
+        routeTo = hostB
+        runBlocking { withTimeout(15_000) { client.ensureConnected("gh-token", hostB.env) } }
+        client.cacheCurrentSessionSnapshot()
+        // Screen-off sleep closes every socket; the chat stays on screen.
+        client.closeAllParkedConnections("sleep")
+        client.closeSocketInternal()
+        assertEquals(host.sessionUri, client.state.value.sessionUri)
+        val reconnects = host.receivedMethods().count { it == "reconnect" }
+        attach()
+        val s = awaitState("back") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        assertEquals("fast resume used", reconnects + 1, host.receivedMethods().count { it == "reconnect" })
+        assertEquals("abc", text(s, "t2-m"))
+    }
+
+    // The bypass's reconnect moves the seq past session actions it discards when it falls back to chat/subscribe.
+    @Test
+    fun lightweightBypassFallingBackToSubscribe_keepsSessionUpdatesFromItsReconnect() {
+        client.seedOversizedChatUris(listOf(host.chatUri))
+        // The session changes after its snapshot; the change arrives with the bypass's reconnect.
+        host.emitBeforeReconnectAnswer = host.sessionUri to buildJsonObject {
+            put("type", "session/titleChanged"); put("title", "Renamed meanwhile")
+        }
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED && text(it, "t1-m") == "hi there" }
+        val methods = host.received.map { "${it.str("method")} ${(it["params"] as? JsonObject)?.str("channel")}" }
+        val reconnectAt = methods.indexOf("reconnect ahp-root://")
+        assertTrue("the bypass ran", reconnectAt >= 0)
+        assertTrue("then fell back to chat/subscribe", methods.lastIndexOf("subscribe ${host.chatUri}") > reconnectAt)
+        Thread.sleep(300)
+        assertEquals("Renamed meanwhile", client.state.value.sessionTitle)
+    }
+
     private suspend fun AhpSessionClient.ensureConnectedForTest() = ensureConnected("gh-token", host.env)
 
     @Suppress("unused")

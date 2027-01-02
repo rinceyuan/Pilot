@@ -109,6 +109,8 @@ const SLOW_WAIT_MS = 10000
 const HELLO_TRIES = 10
 // `open` is answered with the session within ~0.1 s; ask again if it got lost.
 const OPEN_WAIT_MS = 3000
+const PAGE_WAIT_MS = 8000
+const LIST_RESEND_MS = 5000
 const OPEN_TRIES = 4
 const REPLY_TIMEOUT_MS = 20000
 // Text wrapping in font-size units (see charUnits): 272 px of reply text at 20 px (13.6 units; 13 keeps the margin the
@@ -318,7 +320,11 @@ export default {
         atTop: true,
         pullY: -1,
         pullArmed: false,
-        pullTimer: null
+        pullTimer: null,
+        // The reader's page asked for (its reply may be lost, or an older one arrive late) and its timeout.
+        pendingPage: -1,
+        pageTimer: null,
+        listResentAt: 0
       })
     )
   },
@@ -359,6 +365,7 @@ export default {
     this.clearWait()
     this.clearOpen()
     this.clearReplyTimer()
+    this.clearPageTimer()
     if (rt.scrollTimer) clearTimeout(rt.scrollTimer)
     if (rt.pullTimer) clearTimeout(rt.pullTimer)
     if (rt.saveTimer) clearTimeout(rt.saveTimer)
@@ -406,6 +413,11 @@ export default {
     } else if (msg.t === 'session') {
       if (msg.sid === this.sid) this.showDetail(msg)
       else if (!this.sid && !this.connected) send({ t: 'hello', v: 1, ver: VERSION })
+      else if (!this.sid && Date.now() - rt.listResentAt > LIST_RESEND_MS) {
+        // Back on the list but the phone still pushes a session: the list request sent on leaving it was lost.
+        rt.listResentAt = Date.now()
+        send({ t: 'list', v: 1 })
+      }
     } else if (msg.t === 'alert') {
       if (msg.sid !== this.sid) this.showAlert(msg)
     } else if (msg.t === 'result') {
@@ -794,12 +806,31 @@ export default {
     this.requestPage(next)
   },
   requestPage(page) {
+    const rt = this.rt()
     attach((msg) => this.onMessage(msg))
+    rt.pendingPage = page
+    this.clearPageTimer()
+    // A lost reply left the reader on 加载中… for good.
+    rt.pageTimer = setTimeout(() => {
+      rt.pageTimer = null
+      if (this.reading && rt.pendingPage === page) this.pageInfo = this.readerHead('加载失败，请重试')
+    }, PAGE_WAIT_MS)
     send({ t: 'page', v: 1, sid: this.sid, page: page }, (ok) => {
       if (!ok && this.reading) this.pageInfo = this.readerHead('加载失败，请重试')
     })
   },
+  clearPageTimer() {
+    const rt = this.rt()
+    if (rt.pageTimer) clearTimeout(rt.pageTimer)
+    rt.pageTimer = null
+  },
   showPage(msg) {
+    const rt = this.rt()
+    // A late reply to an earlier tap must not replace the page asked for since (the phone clamps a page past the end).
+    const page = msg.page || 0
+    if (rt.pendingPage >= 0 && page !== rt.pendingPage && rt.pendingPage < (msg.pages || 0)) return
+    this.clearPageTimer()
+    rt.pendingPage = -1
     this.page = msg.page || 0
     this.pages = msg.pages || 0
     this.pageLines = wrap(msg.text || '', SNIPPET_UNITS, 200, false)

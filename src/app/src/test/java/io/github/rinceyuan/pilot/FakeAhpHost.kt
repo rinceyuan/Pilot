@@ -43,7 +43,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     val server = MockWebServer()
 
     /** A host session and its chat; [turns] is the chat snapshot (AHP wire shape). */
-    class Session(val sessionUri: String, val chatUri: String, val title: String) {
+    class Session(val sessionUri: String, val chatUri: String, @Volatile var title: String) {
         val turns = CopyOnWriteArrayList<JsonObject>()
         /** Turns older than the snapshot window, served by `fetchTurns` (delivered as `chat/turnsLoaded`). */
         val olderTurns = CopyOnWriteArrayList<JsonObject>()
@@ -527,6 +527,10 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
 
     /** Host-originated action on [channel] (e.g. streamed reply), delivered with the next serverSeq. */
     fun emit(channel: String, action: JsonObject, origin: JsonObject? = null) {
+        // Like the real host, its own state follows what it announces (later snapshots carry the new title).
+        if (action["type"]?.jsonPrimitive?.contentOrNull == "session/titleChanged") {
+            sessions[channel]?.title = action["title"]?.jsonPrimitive?.contentOrNull ?: sessions[channel]!!.title
+        }
         val seq = synchronized(lock) { ++serverSeq }
         val params = buildJsonObject {
             put("channel", channel)

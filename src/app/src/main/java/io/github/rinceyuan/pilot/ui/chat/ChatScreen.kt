@@ -1345,25 +1345,13 @@ fun ChatScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    val landscapeInputState = rememberTextFieldState(initialText = inputText)
-                                    val latestInputText by rememberUpdatedState(inputText)
-                                    val latestOnInputTextChange by rememberUpdatedState(onInputTextChange)
-                                    LaunchedEffect(inputText) {
-                                        if (landscapeInputState.text.toString() != inputText) {
-                                            landscapeInputState.setTextAndPlaceCursorAtEnd(inputText)
-                                        }
-                                    }
-                                    LaunchedEffect(landscapeInputState) {
-                                        snapshotFlow { landscapeInputState.text.toString() }.collect { current ->
-                                            if (current != latestInputText) {
-                                                latestOnInputTextChange(current)
-                                            }
-                                        }
-                                    }
+                                    // Value-based like the portrait composer: a separate TextFieldState synced both ways with the draft wrote
+                                    // an older draft back over fast typing, paste or IME commits (a lost character, the cursor jumping to the end).
                                     BasicTextField(
-                                        state = landscapeInputState,
+                                        value = inputText,
+                                        onValueChange = onInputTextChange,
                                         enabled = canEditInput,
-                                        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 3),
+                                        maxLines = 3,
                                         textStyle = TextStyle(
                                             color = GhColors.TextPrimary,
                                             fontSize = 13.sp,

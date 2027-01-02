@@ -6193,7 +6193,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun pushWearUpdate(force: Boolean = false, focus: String? = null) {
         val sid = bandViewingSid
-        val detail = sid?.let { wearDetail(it) }
+        // A session the phone does not know (ended, deleted, or the list not loaded yet) is said so: answered with the
+        // list instead, the band kept asking and then showed 手机未响应 although the phone had answered.
+        val detail = sid?.let { wearDetail(it) } ?: sid?.let {
+            io.github.rinceyuan.pilot.wear.WearProtocol.Detail(
+                sid = it, title = "", host = null, live = false, connecting = false, running = false, attention = null,
+                snippet = "", approvalTool = null, phrases = emptyList(),
+                blockedReason = "手机上找不到这个会话（可能已结束），请右滑返回"
+            )
+        }
         val bytes = detail?.let { io.github.rinceyuan.pilot.wear.WearProtocol.detailMessage(it) }
         val payload = bytes ?: io.github.rinceyuan.pilot.wear.WearProtocol.listMessage(wearListItems(), focus)
         val key = payload.decodeToString()

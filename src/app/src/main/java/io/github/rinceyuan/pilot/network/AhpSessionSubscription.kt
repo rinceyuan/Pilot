@@ -1867,10 +1867,14 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
                 if (webSocket != null && otherHost != null && otherHost != env.id && !parkCurrentSocket()) closeSocketInternal()
             }
         }
+        val sameAsPrevious = previous?.envId == env.id && previous.sessionUri == sessionUri
         // Restore cached turns first if the UI currently has no turns for this session,
-        // so L1/L2 delta replay actions apply cleanly on top of the cached transcript.
+        // so L1/L2 delta replay actions apply cleanly on top of the cached transcript. A resume from the cache's seq
+        // (not the previous subscription's) needs exactly the cached turns as its base: the screen may show newer
+        // ones (the cache kept an older trusted copy), and replaying onto them applied actions twice.
         if (cachedBeforeUnsub != null && cachedBeforeUnsub.turns.isNotEmpty() &&
-            (_state.value.sessionUri != sessionUri || _state.value.turns.isEmpty())
+            (_state.value.sessionUri != sessionUri || _state.value.turns.isEmpty() ||
+                (!sameAsPrevious && _state.value.turns != cachedBeforeUnsub.turns))
         ) {
             _state.update { prev ->
                 prev.withRestoredSnapshot(
@@ -1884,7 +1888,6 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
         // The old connection (and lastSeenServerSeq) belong to the previous subscription. For another cached
         // session AWPS resume would stay subscribed to the old channels, and resuming from the old session's seq
         // would skip this session's actions since its snapshot.
-        val sameAsPrevious = previous?.envId == env.id && previous.sessionUri == sessionUri
         if (sameAsPrevious && tryAwpsNativeResume(env, sessionUri, resumeChatUri)) {
             onDiagEvent?.invoke(
                 "AhpPerf",
@@ -2064,25 +2067,27 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
         }
         val sessionSnapObj = sessionSnapResp["snapshot"] as? JsonObject
         updateServerSeq(sessionSnapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull)
-        val sessionState = sessionSnapObj?.get("state") as? JsonObject
+        var sessionState = sessionSnapObj?.get("state") as? JsonObject
             ?: throw IllegalStateException("订阅会话未返回快照")
 
         val sessionMetaKeys = (sessionState["_meta"] as? JsonObject)?.keys?.joinToString(",").orEmpty()
         Log.d("AhpClient", "sessionSnap keys=${sessionState.keys} _meta=[$sessionMetaKeys] activity=${sessionState["activity"]}")
 
         currentSessionUri = sessionUri
-        val title = io.github.rinceyuan.pilot.data.resolveBestSessionTitle(
-            sessionState["title"]?.jsonPrimitive?.contentOrNull,
+        fun titleOf(state: JsonObject) = io.github.rinceyuan.pilot.data.resolveBestSessionTitle(
+            state["title"]?.jsonPrimitive?.contentOrNull,
             fallbackTitle
         )
-        val cwd = AhpParser.normalizeRemoteDirectoryPath(
-            ((sessionState["_meta"] as? JsonObject)?.get("copilot.context") as? JsonObject)
+        fun cwdOf(state: JsonObject) = AhpParser.normalizeRemoteDirectoryPath(
+            ((state["_meta"] as? JsonObject)?.get("copilot.context") as? JsonObject)
                 ?.get("cwd")?.jsonPrimitive?.contentOrNull
-                ?: (sessionState["workingDirectories"] as? JsonArray)?.firstOrNull()?.jsonPrimitive?.contentOrNull
+                ?: (state["workingDirectories"] as? JsonArray)?.firstOrNull()?.jsonPrimitive?.contentOrNull
         ).orEmpty()
-        val parsedMeta = AhpParser.parseSessionMeta(sessionState)
-        val initialChangesets = AhpParser.parseChangesetDescriptors(sessionState["changesets"] as? JsonArray)
-        val initialActiveClients = AhpParser.parseActiveClients(sessionState["activeClients"] as? JsonArray)
+        var title = titleOf(sessionState)
+        var cwd = cwdOf(sessionState)
+        var parsedMeta = AhpParser.parseSessionMeta(sessionState)
+        var initialChangesets = AhpParser.parseChangesetDescriptors(sessionState["changesets"] as? JsonArray)
+        var initialActiveClients = AhpParser.parseActiveClients(sessionState["activeClients"] as? JsonArray)
         Log.d("AhpClient", "sessionSnap changesets=${sessionState["changesets"]?.toString()?.take(400)}")
 
         val chats = sessionState["chats"] as? JsonArray
@@ -2090,7 +2095,7 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
             ?: throw IllegalStateException("会话中没有可用的 chat 通道")
 
         advanceStep("同步对话记录", "拉取最近对话快照...")
-        val sessionFromSeq = sessionSnapObj["fromSeq"]?.jsonPrimitive?.longOrNull ?: lastSeenServerSeq.get()
+        var sessionFromSeq = sessionSnapObj["fromSeq"]?.jsonPrimitive?.longOrNull ?: lastSeenServerSeq.get()
         val proactivelyHeavy = isProactivelyHeavySession(
             usageInfo = parsedMeta.usageInfo,
             checkpointCount = parsedMeta.checkpoints.size,
@@ -2134,7 +2139,7 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
                 return
             }
             // If direct delta bypass closed the socket (e.g. non-replay after host restart),
-            // restore an authenticated socket and re-subscribe sessionUri before trying chat/subscribe.
+            // restore an authenticated socket before trying chat/subscribe.
             if (webSocket == null || connectedEnvId != env.id) {
                 ensureConnected(
                     token = token,
@@ -2143,12 +2148,24 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
                     keepConnectingPhase = true,
                     preserveProgressStep = true
                 )
-                // Not swallowed: the chat subscribe below would still end CONNECTED with the session channel
-                // unsubscribed and currentSessionUri null (title, pending messages, active clients all dropped).
-                val resnap = rpcCall("subscribe", buildJsonObject { put("channel", sessionUri) }, timeoutMs = SESSION_SUBSCRIBE_TIMEOUT_MS, maxWhileStreamingMs = CHAT_SUBSCRIBE_MAX_STREAMING_MS).jsonObject
-                updateServerSeq((resnap["snapshot"] as? JsonObject)?.get("fromSeq")?.jsonPrimitive?.longOrNull)
-                currentSessionUri = sessionUri
             }
+            // Re-subscribed either way, and its state used: the bypass's reconnect moved the seq past session actions
+            // it then discarded (kept socket), and the first snapshot predates them (a rename meanwhile was lost).
+            // Not swallowed: the chat subscribe below would still end CONNECTED with the session channel
+            // unsubscribed and currentSessionUri null (title, pending messages, active clients all dropped).
+            val resnap = rpcCall("subscribe", buildJsonObject { put("channel", sessionUri) }, timeoutMs = SESSION_SUBSCRIBE_TIMEOUT_MS, maxWhileStreamingMs = CHAT_SUBSCRIBE_MAX_STREAMING_MS).jsonObject
+            val resnapObj = resnap["snapshot"] as? JsonObject
+            updateServerSeq(resnapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull)
+            resnapObj?.get("fromSeq")?.jsonPrimitive?.longOrNull?.let { sessionFromSeq = it }
+            (resnapObj?.get("state") as? JsonObject)?.let { fresh ->
+                sessionState = fresh
+                title = titleOf(fresh)
+                cwd = cwdOf(fresh)
+                parsedMeta = AhpParser.parseSessionMeta(fresh)
+                initialChangesets = AhpParser.parseChangesetDescriptors(fresh["changesets"] as? JsonArray)
+                initialActiveClients = AhpParser.parseActiveClients(fresh["activeClients"] as? JsonArray)
+            }
+            currentSessionUri = sessionUri
         }
         subscribeGate = openReplayGate(setOf(sessionUri, chatUri))
         val chatSnapResp: JsonObject = try {
