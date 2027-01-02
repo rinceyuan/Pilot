@@ -268,6 +268,8 @@ fun AhpSessionClient.sendUserMessage(
         }
     } else {
         // Optimistically add turn so UI feels instant
+        optimisticTurnIds += msgId
+        if (optimisticTurnIds.size > 64) optimisticTurnIds.clear()
         _state.update { state ->
             state.copy(
                 errorMessage = null,

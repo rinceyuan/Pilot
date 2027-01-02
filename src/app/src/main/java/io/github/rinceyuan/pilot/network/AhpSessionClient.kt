@@ -3634,9 +3634,20 @@ class AhpSessionClient(
         return AhpParser.reduceActionsBatch(current, segment)
     }
 
+    /** Turns this phone added optimistically on sending, until the host's start of each is applied. */
+    internal val optimisticTurnIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     private fun applyChatActionsBatch(batch: List<Pair<JsonObject, JsonObject>>) {
         if (batch.isEmpty()) return
-        val actions = batch.map { it.second }
+        val echoed = HashSet<String>()
+        val actions = batch.map { (_, a) ->
+            val id = if (optimisticTurnIds.isEmpty() || a["type"]?.jsonPrimitive?.contentOrNull != "chat/turnStarted") null
+            else a["turnId"]?.jsonPrimitive?.contentOrNull?.takeIf { it in optimisticTurnIds }
+            if (id == null) a else {
+                echoed += id
+                JsonObject(a + (OPTIMISTIC_ECHO_MARK to JsonPrimitive(true)))
+            }
+        }
         if (awaitingSendIds.isNotEmpty()) {
             noteHostSeenIds(actions.mapNotNull { a ->
                 when (a["type"]?.jsonPrimitive?.contentOrNull) {
@@ -3851,6 +3862,7 @@ class AhpSessionClient(
                 val seq = params["serverSeq"]?.jsonPrimitive?.longOrNull
                 if (applied) updateServerSeq(seq) else noteDroppedChatAction(params["channel"]?.jsonPrimitive?.contentOrNull, seq)
             }
+            if (applied && echoed.isNotEmpty()) optimisticTurnIds.removeAll(echoed)
         }
     }
 

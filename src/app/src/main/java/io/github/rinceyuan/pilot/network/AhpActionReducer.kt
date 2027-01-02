@@ -215,6 +215,12 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
             val existingIdx = turns.indexOfFirst { it.id == id }
             if (existingIdx >= 0) {
                 turns.toMutableList().apply {
+                    // The echo of the phone's own send: the host starts it now, after every turn it sent before, so
+                    // host turns that arrived since it was shown at the end (they ran before it reached the host)
+                    // go ahead of it (fuzzed: the user's message listed before a turn that ran earlier).
+                    val moved = action[OPTIMISTIC_ECHO_MARK] != null && existingIdx < lastIndex
+                    if (moved) add(removeAt(existingIdx))
+                    val existingIdx = if (moved) lastIndex else existingIdx
                     this[existingIdx] = this[existingIdx].copy(
                         isActive = true,
                         state = null,
@@ -1111,6 +1117,9 @@ private fun settledIfTurnEnded(turn: ChatTurn, status: ToolCallStatus): ToolCall
  * A turn that ended without its own end action (only one runs at a time). Its tools still waiting are settled like a
  * cancelled turn's: left pending, an approval of a dead turn stayed on screen, and approving it was refused.
  */
+/** Local mark (never sent) on the host's `chat/turnStarted` echo of a turn this phone showed optimistically. */
+internal const val OPTIMISTIC_ECHO_MARK = "_pilotOptimisticEcho"
+
 internal fun endedWithoutItsAction(turn: ChatTurn): ChatTurn = turn.copy(
     isActive = false,
     parts = turn.parts.map { part ->

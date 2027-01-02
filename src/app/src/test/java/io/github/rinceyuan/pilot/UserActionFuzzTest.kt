@@ -397,13 +397,13 @@ class UserActionFuzzTest {
 
         /**
          * "[transcript]", or the tag of a known bug still open when it explains the difference:
-         * - turn-order: the same turns in another order (see bug_sendRacingAHostTurn_keepsTheOptimisticTurnOutOfOrder).
+         * - turn-order: the same turns in another order (fixed, see sendRacingAHostTurn_isListedAfterIt).
          * (lost-echo, an accepted send's echo acked and then dropped as the socket closed, is fixed: frames and the
          * socket's close take one lock in AhpSessionClient.)
          */
         fun classifyTranscript(got: ChatView, want: ChatView): String {
             fun sorted(v: ChatView) = v.copy(turns = v.turns.sortedBy { it.id })
-            return if (sorted(got) == sorted(want)) "[known:turn-order]" else "[transcript]"
+            return if (sorted(got) == sorted(want)) "[transcript:order]" else "[transcript]"
         }
         fun checkActions(finals: Map<Int, LiveSessionState>): List<String> {
             val problems = mutableListOf<String>()
@@ -727,9 +727,8 @@ class UserActionFuzzTest {
      * the sent turn does not move it: the phone lists the user's message before a turn that ran before it, until a
      * snapshot reloads the chat.
      */
-    @Ignore("BUG: an optimistic turn stays ahead of a host turn that ran before it")
     @Test
-    fun bug_sendRacingAHostTurn_keepsTheOptimisticTurnOutOfOrder() = Rig().use { rig ->
+    fun sendRacingAHostTurn_isListedAfterIt() = Rig().use { rig ->
         val host = rig.host
         rig.attach(host.sessionUri)
         rig.awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
