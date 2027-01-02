@@ -1048,6 +1048,9 @@ class AhpSessionClient(
             return
         }
         replayed.forEach { handleActionParams(it, bypassReplayGate = true) }
+        // Live actions that came in while the replay was pending and that it already holds (up to its last seq): the
+        // live stream and the replay overlap, and applied again they duplicated streamed text (fuzzed).
+        val replayedUpTo = replayed.maxOfOrNull { it["serverSeq"]?.jsonPrimitive?.longOrNull ?: 0L } ?: 0L
         while (true) {
             val batch = synchronized(replayGateLock) {
                 if (token != replayGateToken) return
@@ -1057,7 +1060,10 @@ class AhpSessionClient(
                 }
                 replayGateQueue.toList().also { replayGateQueue.clear() }
             }
-            batch.forEach { if (keepHeld(it)) handleActionParams(it, bypassReplayGate = true) }
+            batch.forEach { held ->
+                val seq = held["serverSeq"]?.jsonPrimitive?.longOrNull
+                if ((seq == null || seq > replayedUpTo) && keepHeld(held)) handleActionParams(held, bypassReplayGate = true)
+            }
         }
     }
 
@@ -1621,6 +1627,9 @@ class AhpSessionClient(
         ws.send(frame)
     }
 
+    /** Guards applying chat actions together with the seq that counts them (see applyChatActionsBatch). */
+    private val seqStateLock = Any()
+
     internal fun updateServerSeq(seq: Long?) {
         if (seq != null && seq > 0L) {
             lastSeenServerSeq.accumulateAndGet(seq) { prev, next -> maxOf(prev, next) }
@@ -1998,7 +2007,8 @@ class AhpSessionClient(
 
 
     fun cacheCurrentSessionSnapshot() {
-        val s = _state.value
+        // Turns and seq as one pair (see applyChatActionsBatch).
+        val (s, seenSeq) = synchronized(seqStateLock) { _state.value to lastSeenServerSeq.get() }
         val uri = s.sessionUri?.takeIf { it.isNotBlank() } ?: return
         if (s.phase == ConnectionPhase.READ_ONLY_HISTORY) return
         if (s.turns.isEmpty() && s.phase != ConnectionPhase.CONNECTED) return
@@ -2047,7 +2057,7 @@ class AhpSessionClient(
             changesets = s.changesets,
             mcpServers = s.mcpServers,
             isOversizedWithoutHistory = s.isOversizedWithoutHistory,
-            lastServerSeq = if (seqTrusted) lastSeenServerSeq.get() else 0L
+            lastServerSeq = if (seqTrusted) seenSeq else 0L
         )
         synchronized(sessionSnapshotCacheLock) {
             sessionSnapshotCache[uri] = snapshot
@@ -3374,7 +3384,6 @@ class AhpSessionClient(
                         // "running" forever.
                         channel !in replayGateChannels
                     ) {
-                        updateServerSeq(params["serverSeq"]?.jsonPrimitive?.longOrNull)
                         AhpParser.releaseAcceptedClientSeq(
                             params = params,
                             localClientId = currentClientId,
@@ -3534,174 +3543,182 @@ class AhpSessionClient(
             }
         }
         val channel = batch.first().first["channel"]?.jsonPrimitive?.contentOrNull
-        _state.update { s ->
-            // Callers check currentChatUri on the socket thread; a session switch can restore another chat's turns
-            // before this update runs, and the action then landed in that chat. The state's own chat decides.
-            if (channel != null && s.chatUri != null && s.chatUri != channel) return@update s
-            var nextTurns = reduceTurnsInOrder(s.turns, if (silentlyEndedTurnIds.isEmpty()) actions else actions.map(::asCompletionIfSilentlyEnded))
-                .stampMissingModel(
-                    turnIds = actions.mapNotNullTo(HashSet()) { a ->
-                        a["turnId"]?.jsonPrimitive?.contentOrNull?.takeIf {
-                            a["type"]?.jsonPrimitive?.contentOrNull in TURN_BOUNDARY_ACTIONS
-                        }
-                    },
-                    modelId = s.selectedModelId,
-                    effort = s.selectedReasoningEffort,
-                    contextTier = s.selectedContextTier,
-                    providerId = s.selectedProviderId
-                )
-            var nextStuckTurnId = s.stuckTurnId
-            var nextUnrecoverableStuckTurnId = s.unrecoverableStuckTurnId
-            var nextPending = s.pendingMessages
-            var shouldClearStaleError = false
-            var nextActivity = s.activityStatus
-            var nextCompaction = s.compaction
-            var nextUsage = s.usageInfo
-            var nextBgWork = s.backgroundWork
-            var nextTitle = s.sessionTitle
-            var nextRemoteDraft = s.remoteDraftText
-            var nextTurnsNextCursor = s.turnsNextCursor
-            var nextLoadingOlderTurns = s.isLoadingOlderTurns
-            var nextChangesets = s.changesets
-            var nextModelId = s.selectedModelId
-            var nextEffort = s.selectedReasoningEffort
-            var nextContextTier = s.selectedContextTier
-            var nextProviderId = s.selectedProviderId
-            var nextAutoTier = s.selectedAutoTier
-
-            for ((params, action) in batch) {
-                val actionType = action["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                nextPending = AhpParser.reducePendingMessages(nextPending, action)
-                if (!isPassiveConnection &&
-                    s.phase == ConnectionPhase.CONNECTED &&
-                    actionType in STALE_ERROR_CLEARING_ACTIONS
-                ) {
-                    shouldClearStaleError = true
-                }
-                when (actionType) {
-                    "chat/turnComplete", "chat/turnCancelled", "chat/turnError", "chat/error" -> {
-                        val endedId = action["turnId"]?.jsonPrimitive?.contentOrNull
-                        if (endedId != null) {
-                            hostRefusedActiveTurnIds.remove(endedId)
-                            cancelAttemptedTurnIds.remove(endedId)
-                            unrecoverableStuckTurnIds.remove(endedId)
-                            s.sessionUri?.let { uri -> unrecoverableStuckTurnBySession.remove(uri, endedId) }
-                            if (nextStuckTurnId == endedId) nextStuckTurnId = null
-                            if (nextUnrecoverableStuckTurnId == endedId) nextUnrecoverableStuckTurnId = null
-                        }
-                    }
-                    "chat/turnStarted" -> {
-                        // A brand-new turn started cleanly on this session: any previous zombie turn has settled.
-                        val startedId = action["turnId"]?.jsonPrimitive?.contentOrNull
-                        if (startedId != null && startedId != nextUnrecoverableStuckTurnId) {
-                            val prevZombie = nextUnrecoverableStuckTurnId
-                                ?: s.sessionUri?.let { unrecoverableStuckTurnBySession[it] }
-                            if (prevZombie != null && prevZombie != startedId) {
-                                unrecoverableStuckTurnIds.remove(prevZombie)
-                                hostRefusedActiveTurnIds.remove(prevZombie)
-                                cancelAttemptedTurnIds.remove(prevZombie)
+        // The seq counts an action as seen only once it is in the state, under the lock cacheCurrentSessionSnapshot
+        // reads both with: recorded first (or for an action then dropped), a snapshot or reconnect taken in between
+        // skipped it for good (fuzzed: one streamed chunk lost on leaving or re-opening the chat mid-reply).
+        var applied = false
+        synchronized(seqStateLock) {
+            _state.update { s ->
+                // Callers check currentChatUri on the socket thread; a session switch can restore another chat's turns
+                // before this update runs, and the action then landed in that chat. The state's own chat decides.
+                if (channel != null && s.chatUri != null && s.chatUri != channel) return@update s.also { applied = false }
+                applied = true
+                var nextTurns = reduceTurnsInOrder(s.turns, if (silentlyEndedTurnIds.isEmpty()) actions else actions.map(::asCompletionIfSilentlyEnded))
+                    .stampMissingModel(
+                        turnIds = actions.mapNotNullTo(HashSet()) { a ->
+                            a["turnId"]?.jsonPrimitive?.contentOrNull?.takeIf {
+                                a["type"]?.jsonPrimitive?.contentOrNull in TURN_BOUNDARY_ACTIONS
                             }
-                            s.sessionUri?.let { unrecoverableStuckTurnBySession.remove(it) }
-                            nextUnrecoverableStuckTurnId = null
-                            if (nextStuckTurnId != startedId) nextStuckTurnId = null
+                        },
+                        modelId = s.selectedModelId,
+                        effort = s.selectedReasoningEffort,
+                        contextTier = s.selectedContextTier,
+                        providerId = s.selectedProviderId
+                    )
+                var nextStuckTurnId = s.stuckTurnId
+                var nextUnrecoverableStuckTurnId = s.unrecoverableStuckTurnId
+                var nextPending = s.pendingMessages
+                var shouldClearStaleError = false
+                var nextActivity = s.activityStatus
+                var nextCompaction = s.compaction
+                var nextUsage = s.usageInfo
+                var nextBgWork = s.backgroundWork
+                var nextTitle = s.sessionTitle
+                var nextRemoteDraft = s.remoteDraftText
+                var nextTurnsNextCursor = s.turnsNextCursor
+                var nextLoadingOlderTurns = s.isLoadingOlderTurns
+                var nextChangesets = s.changesets
+                var nextModelId = s.selectedModelId
+                var nextEffort = s.selectedReasoningEffort
+                var nextContextTier = s.selectedContextTier
+                var nextProviderId = s.selectedProviderId
+                var nextAutoTier = s.selectedAutoTier
+
+                for ((params, action) in batch) {
+                    val actionType = action["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    nextPending = AhpParser.reducePendingMessages(nextPending, action)
+                    if (!isPassiveConnection &&
+                        s.phase == ConnectionPhase.CONNECTED &&
+                        actionType in STALE_ERROR_CLEARING_ACTIONS
+                    ) {
+                        shouldClearStaleError = true
+                    }
+                    when (actionType) {
+                        "chat/turnComplete", "chat/turnCancelled", "chat/turnError", "chat/error" -> {
+                            val endedId = action["turnId"]?.jsonPrimitive?.contentOrNull
+                            if (endedId != null) {
+                                hostRefusedActiveTurnIds.remove(endedId)
+                                cancelAttemptedTurnIds.remove(endedId)
+                                unrecoverableStuckTurnIds.remove(endedId)
+                                s.sessionUri?.let { uri -> unrecoverableStuckTurnBySession.remove(uri, endedId) }
+                                if (nextStuckTurnId == endedId) nextStuckTurnId = null
+                                if (nextUnrecoverableStuckTurnId == endedId) nextUnrecoverableStuckTurnId = null
+                            }
                         }
-                        val modelObj = (action["message"] as? JsonObject)?.get("model") as? JsonObject
-                        val turnModelId = modelObj?.get("id")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                        if (turnModelId != null && !s.modelSelectionPinnedByUser) {
-                            val cfg = modelObj["config"] as? JsonObject
-                            nextModelId = turnModelId
-                            nextEffort = cfg?.get("reasoningEffort")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                            nextContextTier = cfg?.get("contextTier")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                            nextProviderId = cfg?.get("providerId")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                            nextAutoTier = cfg?.get("autoTier")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                        "chat/turnStarted" -> {
+                            // A brand-new turn started cleanly on this session: any previous zombie turn has settled.
+                            val startedId = action["turnId"]?.jsonPrimitive?.contentOrNull
+                            if (startedId != null && startedId != nextUnrecoverableStuckTurnId) {
+                                val prevZombie = nextUnrecoverableStuckTurnId
+                                    ?: s.sessionUri?.let { unrecoverableStuckTurnBySession[it] }
+                                if (prevZombie != null && prevZombie != startedId) {
+                                    unrecoverableStuckTurnIds.remove(prevZombie)
+                                    hostRefusedActiveTurnIds.remove(prevZombie)
+                                    cancelAttemptedTurnIds.remove(prevZombie)
+                                }
+                                s.sessionUri?.let { unrecoverableStuckTurnBySession.remove(it) }
+                                nextUnrecoverableStuckTurnId = null
+                                if (nextStuckTurnId != startedId) nextStuckTurnId = null
+                            }
+                            val modelObj = (action["message"] as? JsonObject)?.get("model") as? JsonObject
+                            val turnModelId = modelObj?.get("id")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                            if (turnModelId != null && !s.modelSelectionPinnedByUser) {
+                                val cfg = modelObj["config"] as? JsonObject
+                                nextModelId = turnModelId
+                                nextEffort = cfg?.get("reasoningEffort")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                                nextContextTier = cfg?.get("contextTier")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                                nextProviderId = cfg?.get("providerId")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                                nextAutoTier = cfg?.get("autoTier")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                            }
                         }
-                    }
-                    "chat/turnsLoaded" -> {
-                        // The loaded turns themselves were merged in order by reduceTurnsInOrder.
-                        nextTurnsNextCursor = action["turnsNextCursor"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
-                        nextLoadingOlderTurns = false
-                    }
-                    "chat/changesetsChanged" -> {
-                        val chatDescs = AhpParser.parseChangesetDescriptors(action["changesets"] as? JsonArray)
-                        chatChangesetDescriptors = chatDescs
-                        nextChangesets = AhpParser.mergeChangesetDescriptors(sessionChangesetDescriptors, chatDescs)
-                    }
-                    "chat/usage" -> {
-                        val uObj = (action["usage"] as? JsonObject) ?: (action["usageInfo"] as? JsonObject) ?: action
-                        AhpParser.parseUsageInfo(uObj)?.let { nextUsage = it }
-                    }
-                    "chat/backgroundWorkSet" -> {
-                        val workObj = (action["work"] as? JsonObject) ?: action
-                        AhpParser.parseBackgroundWorkItem(workObj)?.let { item ->
-                            nextBgWork = nextBgWork.filterNot { it.id == item.id } + item
+                        "chat/turnsLoaded" -> {
+                            // The loaded turns themselves were merged in order by reduceTurnsInOrder.
+                            nextTurnsNextCursor = action["turnsNextCursor"]?.jsonPrimitive?.contentOrNull?.ifBlank { null }
+                            nextLoadingOlderTurns = false
                         }
-                    }
-                    "chat/backgroundWorkRemoved" -> {
-                        val removeId = action["workId"]?.jsonPrimitive?.contentOrNull
-                            ?: action["id"]?.jsonPrimitive?.contentOrNull
-                            ?: (action["work"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull
-                        if (!removeId.isNullOrBlank()) {
-                            nextBgWork = nextBgWork.filterNot { it.id == removeId }
+                        "chat/changesetsChanged" -> {
+                            val chatDescs = AhpParser.parseChangesetDescriptors(action["changesets"] as? JsonArray)
+                            chatChangesetDescriptors = chatDescs
+                            nextChangesets = AhpParser.mergeChangesetDescriptors(sessionChangesetDescriptors, chatDescs)
                         }
-                    }
-                    "chat/activityChanged" -> {
-                        val (label, compactingSignal) = AhpParser.parseActivitySignal(action["activity"])
-                        nextActivity = label
-                        nextCompaction = when (compactingSignal) {
-                            true -> nextCompaction.copy(
-                                isCompacting = true,
-                                detail = label.ifBlank { nextCompaction.detail },
-                                summaryNotice = null
-                            )
-                            false -> if (nextCompaction.isCompacting) {
-                                nextCompaction.copy(
-                                    isCompacting = false,
-                                    detail = "",
-                                    summaryNotice = nextCompaction.summaryNotice ?: "已完成对话压缩"
+                        "chat/usage" -> {
+                            val uObj = (action["usage"] as? JsonObject) ?: (action["usageInfo"] as? JsonObject) ?: action
+                            AhpParser.parseUsageInfo(uObj)?.let { nextUsage = it }
+                        }
+                        "chat/backgroundWorkSet" -> {
+                            val workObj = (action["work"] as? JsonObject) ?: action
+                            AhpParser.parseBackgroundWorkItem(workObj)?.let { item ->
+                                nextBgWork = nextBgWork.filterNot { it.id == item.id } + item
+                            }
+                        }
+                        "chat/backgroundWorkRemoved" -> {
+                            val removeId = action["workId"]?.jsonPrimitive?.contentOrNull
+                                ?: action["id"]?.jsonPrimitive?.contentOrNull
+                                ?: (action["work"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull
+                            if (!removeId.isNullOrBlank()) {
+                                nextBgWork = nextBgWork.filterNot { it.id == removeId }
+                            }
+                        }
+                        "chat/activityChanged" -> {
+                            val (label, compactingSignal) = AhpParser.parseActivitySignal(action["activity"])
+                            nextActivity = label
+                            nextCompaction = when (compactingSignal) {
+                                true -> nextCompaction.copy(
+                                    isCompacting = true,
+                                    detail = label.ifBlank { nextCompaction.detail },
+                                    summaryNotice = null
                                 )
-                            } else nextCompaction
-                            null -> nextCompaction
+                                false -> if (nextCompaction.isCompacting) {
+                                    nextCompaction.copy(
+                                        isCompacting = false,
+                                        detail = "",
+                                        summaryNotice = nextCompaction.summaryNotice ?: "已完成对话压缩"
+                                    )
+                                } else nextCompaction
+                                null -> nextCompaction
+                            }
                         }
-                    }
-                    "chat/draftChanged" -> {
-                        val originClientId = (params["origin"] as? JsonObject)?.get("clientId")?.jsonPrimitive?.contentOrNull
-                        if (originClientId.isNullOrBlank() || originClientId != currentClientId) {
-                            val draftText = AhpParser.parseChatDraftText(action)
-                            nextRemoteDraft = draftText?.takeIf { it.isNotBlank() }
+                        "chat/draftChanged" -> {
+                            val originClientId = (params["origin"] as? JsonObject)?.get("clientId")?.jsonPrimitive?.contentOrNull
+                            if (originClientId.isNullOrBlank() || originClientId != currentClientId) {
+                                val draftText = AhpParser.parseChatDraftText(action)
+                                nextRemoteDraft = draftText?.takeIf { it.isNotBlank() }
+                            }
                         }
-                    }
-                    "chat/titleChanged" -> {
-                        val chatTitle = action["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                        if (
-                            io.github.rinceyuan.pilot.data.isPlaceholderSessionTitle(nextTitle) &&
-                            !io.github.rinceyuan.pilot.data.isPlaceholderSessionTitle(chatTitle)
-                        ) {
-                            nextTitle = chatTitle
+                        "chat/titleChanged" -> {
+                            val chatTitle = action["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                            if (
+                                io.github.rinceyuan.pilot.data.isPlaceholderSessionTitle(nextTitle) &&
+                                !io.github.rinceyuan.pilot.data.isPlaceholderSessionTitle(chatTitle)
+                            ) {
+                                nextTitle = chatTitle
+                            }
                         }
                     }
                 }
+                s.copy(
+                    sessionTitle = nextTitle,
+                    turns = nextTurns,
+                    turnsNextCursor = nextTurnsNextCursor,
+                    isLoadingOlderTurns = nextLoadingOlderTurns,
+                    pendingMessages = nextPending,
+                    activityStatus = nextActivity,
+                    compaction = nextCompaction,
+                    usageInfo = nextUsage,
+                    backgroundWork = nextBgWork,
+                    remoteDraftText = nextRemoteDraft,
+                    changesets = nextChangesets,
+                    selectedModelId = nextModelId,
+                    selectedReasoningEffort = nextEffort,
+                    selectedContextTier = nextContextTier,
+                    selectedProviderId = nextProviderId,
+                    selectedAutoTier = nextAutoTier,
+                    stuckTurnId = nextStuckTurnId,
+                    unrecoverableStuckTurnId = nextUnrecoverableStuckTurnId,
+                    errorMessage = if (shouldClearStaleError) null else s.errorMessage
+                )
             }
-            s.copy(
-                sessionTitle = nextTitle,
-                turns = nextTurns,
-                turnsNextCursor = nextTurnsNextCursor,
-                isLoadingOlderTurns = nextLoadingOlderTurns,
-                pendingMessages = nextPending,
-                activityStatus = nextActivity,
-                compaction = nextCompaction,
-                usageInfo = nextUsage,
-                backgroundWork = nextBgWork,
-                remoteDraftText = nextRemoteDraft,
-                changesets = nextChangesets,
-                selectedModelId = nextModelId,
-                selectedReasoningEffort = nextEffort,
-                selectedContextTier = nextContextTier,
-                selectedProviderId = nextProviderId,
-                selectedAutoTier = nextAutoTier,
-                stuckTurnId = nextStuckTurnId,
-                unrecoverableStuckTurnId = nextUnrecoverableStuckTurnId,
-                errorMessage = if (shouldClearStaleError) null else s.errorMessage
-            )
+            if (applied) batch.forEach { (params, _) -> updateServerSeq(params["serverSeq"]?.jsonPrimitive?.longOrNull) }
         }
     }
 
@@ -3735,10 +3752,15 @@ class AhpSessionClient(
                 }
             }
         }
-        updateServerSeq(params["serverSeq"]?.jsonPrimitive?.longOrNull)
-        val channel = params["channel"]?.jsonPrimitive?.contentOrNull ?: return
-        val action = params["action"] as? JsonObject ?: return
+        val channel = params["channel"]?.jsonPrimitive?.contentOrNull
         val rejectionReason = params["rejectionReason"]?.jsonPrimitive?.contentOrNull
+        // A chat action counts once applied (applyChatActionsBatch); one dropped (another chat, or the socket closing
+        // as it came in) must not move the seq past it.
+        if (!rejectionReason.isNullOrBlank() || channel == null || !channel.startsWith("ahp-chat:")) {
+            updateServerSeq(params["serverSeq"]?.jsonPrimitive?.longOrNull)
+        }
+        channel ?: return
+        val action = params["action"] as? JsonObject ?: return
         if (rejectionReason.isNullOrBlank()) observeChatAction(channel, action)
 
         if (!rejectionReason.isNullOrBlank()) {

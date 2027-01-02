@@ -2787,6 +2787,10 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
         }
     }
 
+    // Held from here: a live action applied after the check below but before the gate opened was replayed again
+    // (fuzzed: streamed deltas shown twice when re-opening the chat mid-reply).
+    val heldFromHere = openReplayGate(setOf(cached.sessionUri, chatUri))
+    var gateToken: Long? = heldFromHere
     // Replay starts at the cached seq, so the base turns must be exactly the cached ones.
     _state.update { prev ->
         if (prev.sessionUri == cached.sessionUri && prev.turns == cached.turns) prev
@@ -2797,10 +2801,8 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
         )
     }
 
-    var gateToken: Long? = null
     return try {
         advanceStep("补齐增量状态", "增量同步离线期间变更...")
-        gateToken = openReplayGate(setOf(cached.sessionUri, chatUri))
         val reconnectParams = buildJsonObject {
             put("channel", "ahp-root://")
             put("clientId", activeClientId)
@@ -2868,7 +2870,7 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
 
         val actions = if (appliedSnapshot) null else result["actions"] as? JsonArray
         releaseReplayGate(
-            gateToken,
+            heldFromHere,
             actions?.mapNotNull { it as? JsonObject }.orEmpty(),
             keepHeld = if (appliedSnapshot) heldAfterReconnectSnapshots(result) else { _ -> true }
         )

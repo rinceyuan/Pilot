@@ -47,6 +47,79 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         val turns = CopyOnWriteArrayList<JsonObject>()
         /** Turns older than the snapshot window, served by `fetchTurns` (delivered as `chat/turnsLoaded`). */
         val olderTurns = CopyOnWriteArrayList<JsonObject>()
+        /** With [trackChatState]: turns the host ran after [turns], kept up to date by the emitted chat actions. */
+        val tracked = ArrayList<TrackedTurn>()
+    }
+
+    /** A host-side turn rebuilt from emitted actions (see [trackChatState]). */
+    class TrackedTurn(val id: String, val user: String) {
+        val parts = LinkedHashMap<String, TrackedPart>()
+        var ended = false
+    }
+
+    /** kind is "markdown" or "toolCall"; [status] only applies to tool calls. */
+    class TrackedPart(val kind: String, val text: StringBuilder = StringBuilder(), var status: String = "running")
+
+    /**
+     * Emitted chat actions (turnStarted, responsePart, delta, toolCallStart/Complete, turnComplete) update the chat's
+     * state, so snapshots served afterwards (subscribe, snapshot reconnects) carry them like the real host's. Actions,
+     * their delivery and snapshot answers are then serialized on one lock, as on the single-threaded real host: a
+     * snapshot's fromSeq never lags an action it already contains.
+     */
+    @Volatile var trackChatState = false
+
+    /** Readable log of connections, subscriptions, reconnect answers and action deliveries (for investigating). */
+    val trace = CopyOnWriteArrayList<String>()
+    private fun trace(line: String) { trace += line }
+
+    /** Consistent copy of a chat's tracked turns (host ground truth). */
+    fun trackedTurns(chatUri: String): List<TrackedTurn> = synchronized(lock) {
+        val s = sessions.values.firstOrNull { it.chatUri == chatUri } ?: return emptyList()
+        s.tracked.map { t ->
+            TrackedTurn(t.id, t.user).also { c ->
+                c.ended = t.ended
+                t.parts.forEach { (k, p) -> c.parts[k] = TrackedPart(p.kind, StringBuilder(p.text), p.status) }
+            }
+        }
+    }
+
+    private fun applyTracked(channel: String, action: JsonObject) {
+        if (!trackChatState) return
+        val s = sessions.values.firstOrNull { it.chatUri == channel } ?: return
+        fun str(k: String) = action[k]?.jsonPrimitive?.contentOrNull
+        val turn = str("turnId")?.let { id -> s.tracked.firstOrNull { it.id == id } }
+        when (str("type")) {
+            "chat/turnStarted" -> if (turn == null) {
+                s.tracked.forEach { it.ended = true }
+                s.tracked += TrackedTurn(str("turnId")!!, (action["message"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty())
+            }
+            "chat/responsePart" -> {
+                val p = action["part"] as? JsonObject ?: return
+                val id = p["id"]?.jsonPrimitive?.contentOrNull ?: return
+                turn?.parts?.put(id, TrackedPart("markdown", StringBuilder(p["content"]?.jsonPrimitive?.contentOrNull.orEmpty())))
+            }
+            "chat/delta" -> turn?.parts?.get(str("partId"))?.text?.append(str("content").orEmpty())
+            "chat/toolCallStart" -> turn?.parts?.getOrPut(str("toolCallId")!!) { TrackedPart("toolCall") }
+            "chat/toolCallComplete" -> turn?.parts?.get(str("toolCallId"))?.status = "completed"
+            "chat/turnComplete" -> turn?.let { t ->
+                t.ended = true
+                t.parts.values.filter { it.kind == "toolCall" && it.status == "running" }.forEach { it.status = "completed" }
+            }
+        }
+    }
+
+    private fun trackedJson(t: TrackedTurn) = buildJsonObject {
+        put("id", t.id)
+        if (t.ended) put("state", "complete")
+        putJsonObject("message") { put("text", t.user) }
+        putJsonArray("responseParts") {
+            for ((id, p) in t.parts) add(buildJsonObject {
+                put("kind", p.kind)
+                put("id", id)
+                if (p.kind == "markdown") put("content", p.text.toString())
+                else putJsonObject("toolCall") { put("toolCallId", id); put("toolName", "bash"); put("status", p.status) }
+            })
+        }
     }
 
     val sessions = ConcurrentHashMap<String, Session>()
@@ -133,6 +206,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         val subscribed = ConcurrentHashMap.newKeySet<String>()
         var nextSeq = 1L
         val unacked = TreeMap<Long, String>()
+        /** Every frame relayed on this connection, for [resendRecentOnCurrent]. */
+        val sent = ArrayList<String>()
         var reconnectionToken = "rt-$connectionId-0"
         /** A `reconnect` dropped this connection's authentication and no authenticate followed yet. */
         @Volatile var authDropped = false
@@ -239,6 +314,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                     put("connectionId", conn.connectionId)
                     put("reconnectionToken", conn.reconnectionToken)
                 }.toString())
+                trace("open ${conn.connectionId}${if (resumed) " resumed, redelivering ${conn.unacked.size}" else ""}")
                 // Reliable protocol: everything the client has not acked is redelivered after a resume.
                 if (resumed) conn.unacked.values.forEach { webSocket.send(it) }
             }
@@ -277,6 +353,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = detach(webSocket)
 
         private fun detach(webSocket: WebSocket) = synchronized(lock) {
+            if (conn.socket === webSocket) trace("closed ${conn.connectionId}")
             if (conn.socket === webSocket) conn.socket = null
         }
     }
@@ -289,11 +366,20 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     }
 
     private fun handleRpc(conn: Conn, rpc: JsonObject) {
+        if (trackChatState) synchronized(lock) { handleRpcLocked(conn, rpc) } else handleRpcLocked(conn, rpc)
+    }
+
+    private fun handleRpcLocked(conn: Conn, rpc: JsonObject) {
         received += rpc
         if (hostDown) return
         val method = rpc["method"]?.jsonPrimitive?.contentOrNull ?: return
         val params = rpc["params"] as? JsonObject ?: JsonObject(emptyMap())
         val id = rpc["id"]?.jsonPrimitive?.intOrNull
+        if (method != "dispatchAction" && method != "ping") {
+            val detail = if (method == "reconnect") "last=${params["lastSeenServerSeq"]} subs=${params["subscriptions"]} mode=$reconnectMode"
+                else params["channel"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            trace("${conn.connectionId} <- $method $detail (hostSeq=$serverSeq)")
+        }
         // The host registers a subscription before it builds the snapshot, so later actions reach the client.
         if (method == "subscribe") params["channel"]?.jsonPrimitive?.contentOrNull?.let { conn.subscribed += it }
         if (beforeAnswer?.invoke(method, params) == true) return
@@ -447,6 +533,13 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
             }
             else -> buildJsonObject {}
         }
+        if (method == "reconnect" && result is JsonObject) {
+            val seqs = (result["actions"] as? JsonArray)?.map { (it as JsonObject)["serverSeq"] }
+            trace("${conn.connectionId} -> reconnect ${result["type"]} actions=$seqs missing=${result["missing"]}")
+        }
+        if (method == "subscribe" && result is JsonObject) {
+            trace("${conn.connectionId} -> subscribe fromSeq=${(result["snapshot"] as? JsonObject)?.get("fromSeq")}")
+        }
         val answer = buildJsonObject {
             put("jsonrpc", "2.0")
             put("id", id)
@@ -491,7 +584,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                 putJsonObject("snapshot") {
                     put("fromSeq", serverSeq - chatFromSeqLag)
                     putJsonObject("state") {
-                        put("turns", JsonArray(byChat.turns.toList()))
+                        put("turns", JsonArray(byChat.turns.toList() + byChat.tracked.filter { it.ended }.map(::trackedJson)))
+                        byChat.tracked.firstOrNull { !it.ended }?.let { put("activeTurn", trackedJson(it)) }
                         if (byChat.olderTurns.isNotEmpty()) put("turnsNextCursor", "older-1")
                     }
                 }
@@ -531,7 +625,11 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         if (action["type"]?.jsonPrimitive?.contentOrNull == "session/titleChanged") {
             sessions[channel]?.title = action["title"]?.jsonPrimitive?.contentOrNull ?: sessions[channel]!!.title
         }
-        val seq = synchronized(lock) { ++serverSeq }
+        if (trackChatState) synchronized(lock) { emitLocked(channel, action, origin) } else emitLocked(channel, action, origin)
+    }
+
+    private fun emitLocked(channel: String, action: JsonObject, origin: JsonObject?) {
+        val seq = synchronized(lock) { applyTracked(channel, action); ++serverSeq }
         val params = buildJsonObject {
             put("channel", channel)
             put("serverSeq", seq)
@@ -539,14 +637,21 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
             if (origin != null) put("origin", origin)
         }
         actionLog += params
-        if (current?.subscribed?.contains(channel) == true) notify("dispatchAction", params)
+        val live = current?.subscribed?.contains(channel) == true
+        trace("emit #$seq ${channel.substringAfterLast('/')} ${action["type"]?.jsonPrimitive?.contentOrNull} ${action["partId"] ?: action["toolCallId"] ?: (action["part"] as? JsonObject)?.get("id") ?: action["turnId"]}" +
+            if (live) " -> ${current?.connectionId}${if (current?.socket == null) " (no socket)" else ""}" else " (not subscribed)")
+        if (live) notify("dispatchAction", params)
     }
 
     /** Several host actions in one AHP batch envelope. */
     fun emitBatch(channel: String, actions: List<JsonObject>) {
+        if (trackChatState) synchronized(lock) { emitBatchLocked(channel, actions) } else emitBatchLocked(channel, actions)
+    }
+
+    private fun emitBatchLocked(channel: String, actions: List<JsonObject>) {
         val items = buildJsonArray {
             for (a in actions) {
-                val seq = synchronized(lock) { ++serverSeq }
+                val seq = synchronized(lock) { applyTracked(channel, a); ++serverSeq }
                 add(buildJsonObject {
                     put("kind", "message")
                     putJsonObject("data") {
@@ -561,6 +666,10 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                 })
             }
         }
+        // Like the real host, a tracking host only streams to connections subscribed to the chat.
+        val live = current?.subscribed?.contains(channel) == true
+        trace("emitBatch ${actions.size} on ${channel.substringAfterLast('/')} up to #$serverSeq${if (live) " -> ${current?.connectionId}" else " (not subscribed)"}")
+        if (trackChatState && !live) return
         relay(current ?: return, buildJsonObject { put("kind", "batch"); put("items", items) })
     }
 
@@ -599,12 +708,19 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         }.toString()
         conn.unacked[seq] = frame
         sentFrames += frame
+        conn.sent += frame
         conn.socket?.send(frame)
     }
 
     /** Sends the last [count] delivered frames again with their original sequence ids (relay redelivery). */
     fun resendRecent(count: Int) = synchronized(lock) {
         sentFrames.takeLast(count).forEach { current?.socket?.send(it) }
+    }
+
+    /** Like [resendRecent], limited to frames the current connection carried (a relay never mixes connections). */
+    fun resendRecentOnCurrent(count: Int) = synchronized(lock) {
+        val conn = current ?: return
+        conn.sent.takeLast(count).forEach { conn.socket?.send(it) }
     }
 
     /**
