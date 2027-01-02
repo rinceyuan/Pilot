@@ -84,7 +84,8 @@ fun AhpParser.reducePendingMessages(
             val steering = current.filter { it.kind == "steering" }
             val queued = current.filter { it.kind != "steering" }
             val byId = queued.associateBy { it.id }
-            val reordered = order.mapNotNull { byId[it] }
+            // A repeated id in the order would list that message twice.
+            val reordered = order.distinct().mapNotNull { byId[it] }
             val remaining = queued.filterNot { it.id in order }
             steering + reordered + remaining
         }
@@ -840,13 +841,24 @@ private fun alignHistoricalTurnIds(hist: List<ChatTurn>, live: List<ChatTurn>): 
     val liveIds = live.mapTo(HashSet()) { it.id }
     val candidates = live.filterTo(ArrayList()) { it.id !in histIds && it.startedAt?.let(::parseTurnInstant) != null }
     if (candidates.isEmpty()) return hist
+    // Turns both lists hold split them into gaps in the same order: a copy lies in the same gap on both sides.
+    var shared = 0
+    val liveGap = live.associate { t -> t.id to shared.also { if (t.id in histIds) shared++ } }
+    shared = 0
+    val histGap = hist.associate { t -> t.id to shared.also { if (t.id in liveIds) shared++ } }
     return hist.map { h ->
         if (h.id in liveIds) return@map h
         val at = h.startedAt?.let(::parseTurnInstant) ?: return@map h
-        val match = candidates.firstOrNull { l ->
-            sameUserText(l.userText, h.userText) &&
-                kotlin.math.abs(java.time.Duration.between(parseTurnInstant(l.startedAt!!)!!, at).toMillis()) <= TURN_ALIGN_SLACK_MS
-        } ?: return@map h
+        // One turn runs at a time: a live turn started after this cloud turn had ended is the next prompt (e.g. the
+        // same 继续 sent again), not its copy; taken for one, the earlier turn was dropped and saved so.
+        val endedAt = h.durationMs?.let { at.plusMillis(it + TURN_ALIGN_END_SKEW_MS) }
+        val match = candidates.filter { l ->
+            val lAt = parseTurnInstant(l.startedAt!!)!!
+            sameUserText(l.userText, h.userText) && liveGap[l.id] == histGap[h.id] &&
+                (endedAt == null || !lAt.isAfter(endedAt)) &&
+                kotlin.math.abs(java.time.Duration.between(lAt, at).toMillis()) <= TURN_ALIGN_SLACK_MS
+        }.minByOrNull { l -> kotlin.math.abs(java.time.Duration.between(parseTurnInstant(l.startedAt!!)!!, at).toMillis()) }
+            ?: return@map h
         candidates.remove(match)
         // The live copy wins whole: part ids differ between the two sources too, so mixing them duplicated parts.
         match.copy(userText = longer(match.userText, h.userText))
@@ -894,6 +906,8 @@ private fun alignAnchoredGaps(
 }
 
 private const val TURN_ALIGN_SLACK_MS = 120_000L
+/** Clock difference allowed between the cloud's and the host's start of the same turn, past the cloud turn's end. */
+private const val TURN_ALIGN_END_SKEW_MS = 15_000L
 
 private fun sameUserText(a: String, b: String): Boolean {
     val x = a.trim()
