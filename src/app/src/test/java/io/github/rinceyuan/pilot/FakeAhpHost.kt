@@ -49,16 +49,51 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         val olderTurns = CopyOnWriteArrayList<JsonObject>()
         /** With [trackChatState]: turns the host ran after [turns], kept up to date by the emitted chat actions. */
         val tracked = ArrayList<TrackedTurn>()
+        /** With [trackChatState]: the steering slot and queued messages, in host order. */
+        val pending = ArrayList<TrackedPending>()
     }
 
     /** A host-side turn rebuilt from emitted actions (see [trackChatState]). */
-    class TrackedTurn(val id: String, val user: String) {
+    class TrackedTurn(val id: String, val user: String, val startedAt: String? = null) {
         val parts = LinkedHashMap<String, TrackedPart>()
         var ended = false
+        var cancelled = false
     }
 
-    /** kind is "markdown" or "toolCall"; [status] only applies to tool calls. */
+    /**
+     * kind is "markdown", "toolCall" or "inputRequest". [status] is a tool call's wire status ("running",
+     * "pending-confirmation", "completed", "cancelled") or an input request's response ("pending" until answered).
+     */
     class TrackedPart(val kind: String, val text: StringBuilder = StringBuilder(), var status: String = "running")
+
+    class TrackedPending(val id: String, val kind: String, val text: String)
+
+    /**
+     * With [trackChatState]: client actions are judged against the tracked chat state like the real host does
+     * (a second turn while one runs, an approval for a tool not awaiting one, an answer to a question no longer
+     * pending and a cancel of a turn not running are rejected) and every arrival is recorded in [clientActions].
+     */
+    @Volatile var validateClientActions = false
+
+    /** A client action as it reached the host, with the host's verdict (see [validateClientActions]). */
+    class ClientActionArrival(
+        val channel: String,
+        val type: String,
+        val key: String?,
+        val text: String?,
+        /** Turn the targeted tool call / input request belonged to on the host when it arrived. */
+        val turnId: String?,
+        val rejection: String?,
+        val atMs: Long = System.currentTimeMillis()
+    ) {
+        val accepted get() = rejection == null
+        override fun toString() = "$type key=$key on ${channel.substringAfterLast('/')}${rejection?.let { " REJECTED($it)" } ?: ""}"
+    }
+
+    val clientActions = CopyOnWriteArrayList<ClientActionArrival>()
+
+    /** Runs [block] on the host's action lock (host decisions and emits stay consistent with client arrivals). */
+    fun <T> locked(block: () -> T): T = synchronized(lock, block)
 
     /**
      * Emitted chat actions (turnStarted, responsePart, delta, toolCallStart/Complete, turnComplete) update the chat's
@@ -76,7 +111,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
     fun trackedTurns(chatUri: String): List<TrackedTurn> = synchronized(lock) {
         val s = sessions.values.firstOrNull { it.chatUri == chatUri } ?: return emptyList()
         s.tracked.map { t ->
-            TrackedTurn(t.id, t.user).also { c ->
+            TrackedTurn(t.id, t.user, t.startedAt).also { c ->
                 c.ended = t.ended
                 t.parts.forEach { (k, p) -> c.parts[k] = TrackedPart(p.kind, StringBuilder(p.text), p.status) }
             }
@@ -89,9 +124,50 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         fun str(k: String) = action[k]?.jsonPrimitive?.contentOrNull
         val turn = str("turnId")?.let { id -> s.tracked.firstOrNull { it.id == id } }
         when (str("type")) {
-            "chat/turnStarted" -> if (turn == null) {
-                s.tracked.forEach { it.ended = true }
-                s.tracked += TrackedTurn(str("turnId")!!, (action["message"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty())
+            "chat/turnStarted" -> {
+                listOfNotNull(str("queuedMessageId"), str("steeringMessageId")).forEach { id -> s.pending.removeAll { it.id == id } }
+                if (turn == null) {
+                    s.tracked.forEach { it.ended = true }
+                    s.tracked += TrackedTurn(str("turnId")!!, (action["message"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty(), str("startedAt"))
+                }
+            }
+            "chat/toolCallReady" -> if (action["confirmationTitle"] != null) {
+                turn?.parts?.get(str("toolCallId"))?.takeIf { it.status == "running" }?.status = "pending-confirmation"
+            }
+            "chat/toolCallConfirmed" -> turn?.parts?.get(str("toolCallId"))?.let {
+                it.status = if (action["approved"]?.jsonPrimitive?.contentOrNull == "false") "cancelled" else "running"
+            }
+            "chat/inputRequested" -> (action["request"] as? JsonObject)?.let { req ->
+                val id = req["id"]?.jsonPrimitive?.contentOrNull ?: return
+                turn?.parts?.put(id, TrackedPart("inputRequest", StringBuilder(req["message"]?.jsonPrimitive?.contentOrNull.orEmpty()), "pending"))
+            }
+            "chat/inputCompleted" -> s.tracked.forEach { t ->
+                t.parts[str("requestId")]?.takeIf { it.kind == "inputRequest" }?.status = str("response") ?: "accept"
+            }
+            "chat/turnCancelled" -> turn?.let { t ->
+                t.ended = true
+                t.cancelled = true
+                t.parts.values.filter { it.kind == "toolCall" && (it.status == "running" || it.status == "pending-confirmation") }
+                    .forEach { it.status = "cancelled" }
+            }
+            "chat/pendingMessageSet" -> {
+                val id = str("id") ?: return
+                val kind = str("kind") ?: "queued"
+                val text = (action["message"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty()
+                val idx = s.pending.indexOfFirst { it.id == id }
+                when {
+                    kind == "steering" -> { s.pending.removeAll { it.kind == "steering" || it.id == id }; s.pending.add(0, TrackedPending(id, kind, text)) }
+                    idx >= 0 -> s.pending[idx] = TrackedPending(id, kind, text)
+                    else -> s.pending += TrackedPending(id, kind, text)
+                }
+            }
+            "chat/pendingMessageRemoved" -> s.pending.removeAll { it.id == str("id") }
+            "chat/queuedMessagesReordered" -> {
+                val order = (action["order"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty().distinct()
+                val steering = s.pending.filter { it.kind == "steering" }
+                val queued = s.pending.filter { it.kind != "steering" }
+                val reordered = order.mapNotNull { id -> queued.firstOrNull { it.id == id } } + queued.filter { it.id !in order }
+                s.pending.clear(); s.pending += steering + reordered
             }
             "chat/responsePart" -> {
                 val p = action["part"] as? JsonObject ?: return
@@ -103,22 +179,69 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
             "chat/toolCallComplete" -> turn?.parts?.get(str("toolCallId"))?.status = "completed"
             "chat/turnComplete" -> turn?.let { t ->
                 t.ended = true
-                t.parts.values.filter { it.kind == "toolCall" && it.status == "running" }.forEach { it.status = "completed" }
+                t.parts.values.filter { it.kind == "toolCall" && (it.status == "running" || it.status == "pending-confirmation") }
+                    .forEach { it.status = "completed" }
             }
         }
     }
 
     private fun trackedJson(t: TrackedTurn) = buildJsonObject {
         put("id", t.id)
-        if (t.ended) put("state", "complete")
+        t.startedAt?.let { put("startedAt", it) }
+        if (t.ended) put("state", if (t.cancelled) "cancelled" else "complete")
         putJsonObject("message") { put("text", t.user) }
         putJsonArray("responseParts") {
             for ((id, p) in t.parts) add(buildJsonObject {
                 put("kind", p.kind)
                 put("id", id)
-                if (p.kind == "markdown") put("content", p.text.toString())
-                else putJsonObject("toolCall") { put("toolCallId", id); put("toolName", "bash"); put("status", p.status) }
+                when (p.kind) {
+                    "markdown" -> put("content", p.text.toString())
+                    "inputRequest" -> {
+                        putJsonObject("request") { put("id", id); put("message", p.text.toString()) }
+                        if (p.status != "pending") put("response", p.status)
+                    }
+                    else -> putJsonObject("toolCall") {
+                        put("toolCallId", id); put("toolName", "bash"); put("status", p.status)
+                        if (p.status == "pending-confirmation") put("confirmationTitle", "Run bash?")
+                    }
+                }
             })
+        }
+    }
+
+    private fun pendingJson(p: TrackedPending) = buildJsonObject {
+        put("id", p.id); put("kind", p.kind)
+        putJsonObject("message") { put("text", p.text) }
+    }
+
+    /** Verdict of the host on a client action (null = accepted), see [validateClientActions]. */
+    private fun judgeClientAction(channel: String, action: JsonObject): Pair<String?, String?> {
+        fun str(k: String) = action[k]?.jsonPrimitive?.contentOrNull
+        if (!channel.startsWith("ahp-chat:")) return null to null
+        val s = sessions.values.firstOrNull { it.chatUri == channel } ?: return "unknown chat $channel" to null
+        val active = s.tracked.lastOrNull { !it.ended }
+        fun owner(partId: String?) = s.tracked.firstOrNull { it.parts.containsKey(partId) }
+        return when (str("type")) {
+            "chat/turnStarted" -> when {
+                active != null -> "turn '${active.id}' is already active"
+                s.tracked.any { it.id == str("turnId") } -> "turn '${str("turnId")}' already exists"
+                else -> null
+            } to null
+            "chat/pendingMessageRemoved" ->
+                (if (s.pending.any { it.id == str("id") }) null else "pending message '${str("id")}' not found") to null
+            "chat/turnCancelled" -> (if (active != null && active.id == str("turnId")) null
+                else "turn '${str("turnId")}' is not active" + (active?.let { "; the active turn is '${it.id}'" } ?: "")) to str("turnId")
+            "chat/toolCallConfirmed" -> {
+                val t = owner(str("toolCallId"))
+                (if (t != null && t === active && t.parts[str("toolCallId")]?.status == "pending-confirmation") null
+                    else "tool call '${str("toolCallId")}' is not awaiting confirmation") to t?.id
+            }
+            "chat/inputCompleted" -> {
+                val t = owner(str("requestId"))
+                (if (t != null && t === active && t.parts[str("requestId")]?.status == "pending") null
+                    else "input request '${str("requestId")}' is not pending") to t?.id
+            }
+            else -> null to null
         }
     }
 
@@ -586,6 +709,10 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                     putJsonObject("state") {
                         put("turns", JsonArray(byChat.turns.toList() + byChat.tracked.filter { it.ended }.map(::trackedJson)))
                         byChat.tracked.firstOrNull { !it.ended }?.let { put("activeTurn", trackedJson(it)) }
+                        if (byChat.pending.isNotEmpty()) {
+                            byChat.pending.firstOrNull { it.kind == "steering" }?.let { put("steeringMessage", pendingJson(it)) }
+                            putJsonArray("queuedMessages") { byChat.pending.filter { it.kind != "steering" }.forEach { add(pendingJson(it)) } }
+                        }
                         if (byChat.olderTurns.isNotEmpty()) put("turnsNextCursor", "older-1")
                     }
                 }
@@ -601,6 +728,36 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         val origin = buildJsonObject {
             put("clientId", "client-${clientCounter.get()}")
             params["clientSeq"]?.let { put("clientSeq", it) }
+        }
+        if (validateClientActions && trackChatState) {
+            val (rejection, turnId) = synchronized(lock) { judgeClientAction(channel, action) }
+            fun str(k: String) = action[k]?.jsonPrimitive?.contentOrNull
+            val key = when (type) {
+                "chat/turnStarted", "chat/turnCancelled" -> str("turnId")
+                "chat/pendingMessageSet", "chat/pendingMessageRemoved" -> str("id")
+                "chat/toolCallConfirmed" -> str("toolCallId")
+                "chat/inputCompleted" -> str("requestId")
+                "chat/draftChanged" -> (action["draft"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+                "chat/queuedMessagesReordered" -> (action["order"] as? JsonArray)?.joinToString(",") { it.jsonPrimitive.content }
+                else -> null
+            }
+            val text = (action["message"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
+            clientActions += ClientActionArrival(channel, type.orEmpty(), key, text, turnId, rejection)
+            trace("client ${clientActions.last()}")
+            if (rejection != null) {
+                val reject = {
+                    notify("dispatchAction", buildJsonObject {
+                        put("channel", channel)
+                        put("serverSeq", ++serverSeq)
+                        put("action", action)
+                        put("origin", origin)
+                        put("rejectionReason", rejection)
+                    })
+                }
+                val delayMs = rejectionDelayMs
+                if (delayMs > 0L) Thread { Thread.sleep(delayMs); reject() }.apply { isDaemon = true }.start() else reject()
+                return
+            }
         }
         if (type in rejectActionTypes) {
             val reject = {
@@ -637,11 +794,24 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
             if (origin != null) put("origin", origin)
         }
         actionLog += params
+        if (deliverToAllSubscribed) {
+            val targets = conns.values.filter { channel in it.subscribed }
+            trace("emit #$seq ${channel.substringAfterLast('/')} ${action["type"]?.jsonPrimitive?.contentOrNull} -> ${targets.map { it.connectionId }}")
+            val rpc = buildJsonObject { put("jsonrpc", "2.0"); put("method", "dispatchAction"); put("params", params) }
+            targets.forEach { sendRpc(it, rpc) }
+            return
+        }
         val live = current?.subscribed?.contains(channel) == true
         trace("emit #$seq ${channel.substringAfterLast('/')} ${action["type"]?.jsonPrimitive?.contentOrNull} ${action["partId"] ?: action["toolCallId"] ?: (action["part"] as? JsonObject)?.get("id") ?: action["turnId"]}" +
             if (live) " -> ${current?.connectionId}${if (current?.socket == null) " (no socket)" else ""}" else " (not subscribed)")
         if (live) notify("dispatchAction", params)
     }
+
+    /**
+     * Several clients at once (a foreground client and background probes): host actions go to every relay connection
+     * subscribed to their channel, not only the newest one ([current]), and a network loss drops all sockets.
+     */
+    @Volatile var deliverToAllSubscribed = false
 
     /** Several host actions in one AHP batch envelope. */
     fun emitBatch(channel: String, actions: List<JsonObject>) {
@@ -665,6 +835,12 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                     }
                 })
             }
+        }
+        if (deliverToAllSubscribed) {
+            val targets = conns.values.filter { channel in it.subscribed }
+            trace("emitBatch ${actions.size} on ${channel.substringAfterLast('/')} up to #$serverSeq -> ${targets.map { it.connectionId }}")
+            targets.forEach { relay(it, buildJsonObject { put("kind", "batch"); put("items", items) }) }
+            return
         }
         // Like the real host, a tracking host only streams to connections subscribed to the chat.
         val live = current?.subscribed?.contains(channel) == true
@@ -727,13 +903,16 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
      * The host process restarted: sockets die, the relay forgets them, and the new process counts serverSeq from
      * scratch with an empty replay buffer (sessions and their transcripts survive on disk).
      */
-    fun restart() {
+    fun restart(): Pair<Long, List<JsonObject>> {
         dropConnection()
         forgetRelayConnections()
-        synchronized(lock) {
+        return synchronized(lock) {
+            // The old process's last seq and actions, taken atomically with the reset.
+            val old = serverSeq to actionLog.toList()
             serverSeq = 0L
             actionLog.clear()
             restarted = true
+            old
         }
     }
 
@@ -750,6 +929,10 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
 
     /** Network loss: the socket dies without a close handshake; the relay keeps the connection for resume. */
     fun dropConnection() = synchronized(lock) {
+        if (deliverToAllSubscribed) conns.values.forEach { c ->
+            (c.socket as? okhttp3.internal.ws.RealWebSocket)?.failWebSocket(java.io.IOException("network lost"), null)
+            c.socket = null
+        }
         // Server-side sockets have no Call to cancel; failing the socket closes its streams without a close frame.
         (current?.socket as? okhttp3.internal.ws.RealWebSocket)?.failWebSocket(java.io.IOException("network lost"), null)
         current?.socket = null

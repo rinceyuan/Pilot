@@ -452,7 +452,9 @@ data class PendingSendAck(
     internal val clientSeq: Long? = null,
     internal val socket: Any? = null,
     /** The send carried the user's pinned model; a rollback pins it again for the manual resend. */
-    internal val carriedPinnedModel: Boolean = false
+    internal val carriedPinnedModel: Boolean = false,
+    /** Quiet turn this send probed (its running flag was cleared); a rollback shows it running again. */
+    internal val probedTurnId: String? = null
 )
 
 data class SendUserMessageResult(

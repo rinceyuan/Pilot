@@ -1550,7 +1550,27 @@ internal fun AhpSessionClient.persistCloudHistory(chatUri: String, turns: List<i
         isOversizedWithoutHistory = false,
         cachedAtMs = if (running) 0L else System.currentTimeMillis()
     )
-    backfillScope.launch(kotlinx.coroutines.Dispatchers.IO) { runCatching { cache.save(snapshot, generation) } }
+    backfillScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        runCatching {
+            // Never shrinks: a list saved from a screen holding fewer turns (device: 49 saved turns replaced by the 25
+            // on screen) keeps the saved ones before its first turn.
+            val saved = cache.load(key)?.turns.orEmpty()
+            cache.save(snapshot.copy(turns = keepOlderSavedTurns(saved, snapshot.turns, CLOUD_HISTORY_DISK_TURNS)), generation)
+        }
+    }
+}
+
+/** [fresh] with the [saved] turns that come before its first one (same chat, same ids), newest [cap] kept. */
+internal fun keepOlderSavedTurns(
+    saved: List<io.github.rinceyuan.pilot.data.ChatTurn>,
+    fresh: List<io.github.rinceyuan.pilot.data.ChatTurn>,
+    cap: Int
+): List<io.github.rinceyuan.pilot.data.ChatTurn> {
+    val first = fresh.firstOrNull()?.id ?: return fresh
+    val at = saved.indexOfFirst { it.id == first }
+    if (at <= 0) return fresh
+    val freshIds = fresh.mapTo(HashSet()) { it.id }
+    return (saved.subList(0, at).filter { it.id !in freshIds } + fresh).takeLast(cap)
 }
 
 private fun AhpSessionClient.historyProgressReporter(sessionUri: String, chatUri: String): (Long) -> Unit = { bytes ->
@@ -1907,9 +1927,12 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
             return
         }
         val cachedSeq = cachedBeforeUnsub?.lastServerSeq ?: 0L
-        val resumeSeq = if (sameAsPrevious) maxOf(lastSeenServerSeq.get(), cachedSeq) else cachedSeq
+        val resumeSeq = resumeSeqBelowDropped(
+            resumeChatUri,
+            if (sameAsPrevious) maxOf(lastSeenServerSeq.get(), cachedSeq) else cachedSeq
+        )
         if (resumeSeq > 0L) {
-            if (sameAsPrevious) updateServerSeq(resumeSeq) else lastSeenServerSeq.set(resumeSeq)
+            lastSeenServerSeq.set(resumeSeq)
             if (tryFastReconnect(token, env, sessionUri, resumeChatUri, fallbackTitle)) {
                 onDiagEvent?.invoke(
                     "AhpPerf",
@@ -2889,6 +2912,10 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
                 phase = ConnectionPhase.CONNECTED,
                 sessionUri = cached.sessionUri,
                 chatUri = chatUri,
+                // The base was the cached pair: a send refused while it was taken is gone from the cache by now.
+                turns = if (rolledBackOptimisticIds.isEmpty()) it.turns else it.turns.filterNot { t -> t.id in rolledBackOptimisticIds },
+                pendingMessages = if (rolledBackOptimisticIds.isEmpty()) it.pendingMessages
+                else it.pendingMessages.filterNot { p -> p.id in rolledBackOptimisticIds },
                 localClientId = activeClientId,
                 stuckTurnId = knownUnrecoverable ?: it.stuckTurnId,
                 unrecoverableStuckTurnId = knownUnrecoverable,

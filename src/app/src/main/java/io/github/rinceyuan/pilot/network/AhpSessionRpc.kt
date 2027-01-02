@@ -374,7 +374,8 @@ fun AhpSessionClient.sendUserMessage(
         replacedSteering = replacedSteering,
         clientSeq = seq,
         socket = webSocket,
-        carriedPinnedModel = sentModel != null && modelOverride == null
+        carriedPinnedModel = sentModel != null && modelOverride == null,
+        probedTurnId = runningTurnId?.takeIf { probeRunningTurn }
     )
     val outcome = when {
         !shouldPending -> SendMessageOutcome.STARTED
@@ -503,6 +504,15 @@ private suspend fun AhpSessionClient.awaitHostVerdict(tracked: PendingSendAck): 
             }
         }
         if (tracked.msgId in hostConfirmedSendIds || System.currentTimeMillis() >= deadline) return null
+        // The socket that carried it went (screen off, network loss, a switch) before the host's verdict, which died
+        // with it: a refused send was reported as delivered and stayed a running ghost turn (fuzz). Let the reconnect
+        // tell; with another chat shown that is not known, and the send is reported as unconfirmed.
+        if (tracked.socket != null && webSocket !== tracked.socket) {
+            if (awaitHostConfirmationAfterDrop(tracked)) return null
+            if (hostRejectedSends.containsKey(tracked.msgId)) continue
+            rollbackUnackedUserMessage(tracked, "连接中断，未能确认消息是否送达", restoreReplacedSteering = false)
+            return "连接中断，未能确认消息已送达，已恢复输入框内容（若对话中已出现该消息，无需重发）"
+        }
         kotlinx.coroutines.delay(100L)
     }
 }
@@ -537,27 +547,39 @@ internal fun AhpSessionClient.rollbackUnackedUserMessage(
     errorBanner: String,
     restoreReplacedSteering: Boolean = true
 ) {
-    _state.update { s ->
-        if (s.chatUri != tracked.chatUri) return@update s
-        val rolledBackPending = if (tracked.wasPending) {
-            val withoutThis = s.pendingMessages.filterNot { it.id == tracked.msgId }
-            val prevSteering = tracked.replacedSteering?.takeIf { restoreReplacedSteering }
-            if (prevSteering != null && withoutThis.none { it.kind == "steering" }) {
-                listOf(prevSteering) + withoutThis
-            } else {
-                withoutThis
+    // Also when the user already left the chat (its cached snapshot), see rollBackInChat.
+    rollBackInChat(
+        tracked.chatUri,
+        turns = { turns ->
+            if (tracked.wasPending) turns else {
+                val withoutThis = turns.filterNot { it.id == tracked.msgId }
+                // The probe cleared the quiet turn's running flag and no refusal came to set it again: a turn waiting
+                // for the user's approval sends nothing that would, and the chat looked idle (fuzz).
+                val probed = tracked.probedTurnId
+                if (probed != null && withoutThis.any { it.id == probed && !it.isActive && it.state == null }) {
+                    markTurnRunning(withoutThis, probed)
+                } else withoutThis
             }
-        } else {
-            s.pendingMessages
+        },
+        pending = { pending ->
+            if (!tracked.wasPending) pending else {
+                val withoutThis = pending.filterNot { it.id == tracked.msgId }
+                val prevSteering = tracked.replacedSteering?.takeIf { restoreReplacedSteering }
+                if (prevSteering != null && withoutThis.none { it.kind == "steering" }) {
+                    listOf(prevSteering) + withoutThis
+                } else {
+                    withoutThis
+                }
+            }
+        },
+        onScreen = { s ->
+            s.copy(
+                // The message did not go out, so neither did the picked model; keep it for the manual resend.
+                modelSelectionPinnedByUser = s.modelSelectionPinnedByUser || tracked.carriedPinnedModel,
+                errorMessage = errorBanner
+            )
         }
-        s.copy(
-            turns = if (tracked.wasPending) s.turns else s.turns.filterNot { it.id == tracked.msgId },
-            pendingMessages = rolledBackPending,
-            // The message did not go out, so neither did the picked model; keep it for the manual resend.
-            modelSelectionPinnedByUser = s.modelSelectionPinnedByUser || tracked.carriedPinnedModel,
-            errorMessage = errorBanner
-        )
-    }
+    )
 }
 
 /** Key under which an interaction (approval, result approval, input answer) awaits the host's echo. */
@@ -593,9 +615,10 @@ internal fun AhpSessionClient.trackUnconfirmedInteraction(chatUri: String, actio
         try {
             while (System.currentTimeMillis() < deadline && unconfirmedInteractions[key] === token) {
                 val s = _state.value
-                if (s.chatUri != null && s.chatUri != chatUri) return@launch
                 val ws = webSocket
-                // A held replay may still carry the echo: wait until it is applied.
+                // A held replay may still carry the echo: wait until it is applied. While another chat is shown this
+                // keeps waiting for the user's return: giving up left the approval shown as applied in the chat's
+                // cached snapshot while the host still waited for it (fuzz).
                 if (ws != null && ws !== socket && s.phase == ConnectionPhase.CONNECTED &&
                     s.chatUri == chatUri && currentChatUri == chatUri && !isReplayGated(chatUri)
                 ) {
@@ -1220,13 +1243,17 @@ fun AhpSessionClient.renameSession(newTitle: String): Boolean {
             put("title", clean)
         }
     }
+    val previous = _state.value.sessionTitle
+    val undo: (LiveSessionState) -> LiveSessionState = { s -> if (s.sessionTitle == clean) s.copy(sessionTitle = previous) else s }
+    // Registered before sending: a quick refusal could arrive before the send returned and left the new title shown.
+    sessionActionRollbacks[seq] = sessionUri to undo
+    _state.update { it.copy(sessionTitle = clean) }
     if (!rpcNotify("dispatchAction", params)) {
         dispatchedSeqs.remove(seq)
+        sessionActionRollbacks.remove(seq)
+        _state.update(undo)
         return false
     }
-    val previous = _state.value.sessionTitle
-    sessionActionRollbacks[seq] = sessionUri to { s -> if (s.sessionTitle == clean) s.copy(sessionTitle = previous) else s }
-    _state.update { it.copy(sessionTitle = clean) }
     return true
 }
 

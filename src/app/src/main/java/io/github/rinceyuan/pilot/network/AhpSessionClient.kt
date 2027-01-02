@@ -879,6 +879,27 @@ class AhpSessionClient(
 
     @Volatile
     internal var lastSubscription: Subscription? = null
+        set(value) {
+            field = value
+            // Live and consistent again (snapshot, or a replay from below the dropped action).
+            value?.chatUri?.let { droppedChatSeqFloor.remove(it) }
+        }
+
+    /**
+     * Per chat, the lowest seq of a live action dropped before it reached the state (the chat left, the socket closing
+     * as it came in). The seq is per connection: a later action of any channel moved it past the dropped one, and a
+     * resume or cached pair from that seq never brought it back (fuzzed: the echo of an accepted send lost for good).
+     */
+    internal val droppedChatSeqFloor = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    internal fun noteDroppedChatAction(channel: String?, seq: Long?) {
+        if (channel == null || !channel.startsWith("ahp-chat:") || seq == null || seq <= 0L) return
+        droppedChatSeqFloor.merge(channel, seq) { a, b -> minOf(a, b) }
+    }
+
+    /** [seq] for resuming [chatUri], kept below an action of it that was dropped. */
+    internal fun resumeSeqBelowDropped(chatUri: String?, seq: Long): Long =
+        chatUri?.let { droppedChatSeqFloor[it] }?.let { minOf(seq, it - 1) } ?: seq
     @Volatile
     internal var awpsConnectionId: String? = null
     @Volatile
@@ -976,13 +997,19 @@ class AhpSessionClient(
 
     /** Closes the gap; queued notifications are sent ([deliver]) or failed (socket gone). */
     internal fun closeAuthGap(deliver: Boolean = true) {
-        val queued = synchronized(gatedNotifies) {
+        // Sent before the gap reads as closed: a reconnect waiting for it (rpcCallOnce) otherwise went out ahead of them.
+        val count = synchronized(gatedNotifies) {
             if (!authGap.value && gatedNotifies.isEmpty()) return
+            var sent = 0
+            while (gatedNotifies.isNotEmpty()) {
+                val queued = gatedNotifies.toList().also { gatedNotifies.clear() }
+                sent += queued.size
+                queued.forEach { if (deliver) it.send() else it.fail() }
+            }
             authGap.value = false
-            gatedNotifies.toList().also { gatedNotifies.clear() }
+            sent
         }
-        if (queued.isNotEmpty()) Log.i("AhpClient", "auth gap closed: ${if (deliver) "sending" else "dropping"} ${queued.size} queued notification(s)")
-        queued.forEach { if (deliver) it.send() else it.fail() }
+        if (count > 0) Log.i("AhpClient", "auth gap closed: ${if (deliver) "sent" else "dropped"} $count queued notification(s)")
     }
 
     private fun authGapExpired(): Boolean {
@@ -1003,6 +1030,8 @@ class AhpSessionClient(
             return true
         }
     }
+
+    private fun hasGatedNotifies(): Boolean = synchronized(gatedNotifies) { authGap.value && gatedNotifies.isNotEmpty() }
 
     private suspend fun awaitAuthGapClosed() {
         // The deadline moves when reconnect returns, so re-evaluate it instead of waiting once.
@@ -1062,7 +1091,11 @@ class AhpSessionClient(
             }
             batch.forEach { held ->
                 val seq = held["serverSeq"]?.jsonPrimitive?.longOrNull
-                if ((seq == null || seq > replayedUpTo) && keepHeld(held)) handleActionParams(held, bypassReplayGate = true)
+                // A refusal is never in the replay (it is no state), and dropped, the refused send was reported as
+                // delivered and stayed a running ghost turn (fuzz).
+                if (held["rejectionReason"] != null || ((seq == null || seq > replayedUpTo) && keepHeld(held))) {
+                    handleActionParams(held, bypassReplayGate = true)
+                }
             }
         }
     }
@@ -1072,11 +1105,15 @@ class AhpSessionClient(
      * only that replay's gate is discarded; without one (socket closed, session left) any gate is.
      */
     internal fun discardReplayGate(token: Long? = null) {
-        synchronized(replayGateLock) {
+        val refusals = synchronized(replayGateLock) {
             if (token != null && token != replayGateToken) return
-            replayGateQueue.clear()
-            replayGateChannels = emptySet()
+            // Refusals are no state a fresh snapshot brings back: dropped, a refused send was reported as delivered.
+            replayGateQueue.filter { it["rejectionReason"] != null }.also {
+                replayGateQueue.clear()
+                replayGateChannels = emptySet()
+            }
         }
+        refusals.forEach { handleActionParams(it, bypassReplayGate = true) }
     }
 
     @Volatile
@@ -2030,7 +2067,7 @@ class AhpSessionClient(
         // Never replace a replayable (turns, seq) pair with an untrusted one; that forces a full snapshot.
         if (!seqTrusted && existing != null && existing.lastServerSeq > 0L) return
         val cacheEnvId = if (seqTrusted) sub!!.envId else connectedEnvId ?: lastReconnectEnvId
-        val snapshot = CachedSessionSnapshot(
+        val built = CachedSessionSnapshot(
             sessionUri = uri,
             chatUri = s.chatUri ?: currentChatUri,
             envId = cacheEnvId,
@@ -2057,11 +2094,14 @@ class AhpSessionClient(
             changesets = s.changesets,
             mcpServers = s.mcpServers,
             isOversizedWithoutHistory = s.isOversizedWithoutHistory,
-            lastServerSeq = if (seqTrusted) seenSeq else 0L
+            lastServerSeq = if (seqTrusted) resumeSeqBelowDropped(s.chatUri ?: currentChatUri, seenSeq) else 0L
         )
-        synchronized(sessionSnapshotCacheLock) {
+        val snapshot = synchronized(sessionSnapshotCacheLock) {
+            // Filtered under the lock: a rollback that already went through the cache has recorded its ids.
+            val snapshot = built.withoutRolledBack()
             sessionSnapshotCache[uri] = snapshot
             enforceSnapshotCacheByteBudget(sessionSnapshotCache, MAX_CACHED_SNAPSHOT_TOTAL_BYTES)
+            snapshot
         }
         val disk = snapshotDiskCache
         if (disk != null && snapshot.turns.isNotEmpty()) {
@@ -2095,6 +2135,73 @@ class AhpSessionClient(
         if (cleared.turns.isEmpty()) return
         val generation = disk.writeGeneration(cleared.sessionUri)
         backfillScope.launch { disk.save(cleared, generation) }
+    }
+
+    /**
+     * Rolls back an optimistic change in chat [chatUri]: on screen while it is shown, and in its cached snapshot.
+     * Applied on screen only, a refusal or failed delivery arriving just after the user left the chat (or while the
+     * switch had cached it but not yet replaced the screen) stayed in the cache, and the chat came back with a
+     * running turn of a message the host never ran (fuzz).
+     */
+    internal fun rollBackInChat(
+        chatUri: String,
+        turns: (List<ChatTurn>) -> List<ChatTurn>,
+        pending: (List<PendingChatMessage>) -> List<PendingChatMessage> = { it },
+        onScreen: (LiveSessionState) -> LiveSessionState = { it }
+    ) {
+        _state.update { s ->
+            if (s.chatUri != chatUri) s else {
+                val nextTurns = turns(s.turns)
+                val nextPending = pending(s.pendingMessages)
+                noteRolledBack(s.turns, nextTurns, s.pendingMessages, nextPending)
+                onScreen(s.copy(turns = nextTurns, pendingMessages = nextPending))
+            }
+        }
+        val updated = synchronized(sessionSnapshotCacheLock) {
+            val (uri, cur) = sessionSnapshotCache.entries.firstOrNull { it.value.chatUri == chatUri }?.toPair() ?: return
+            // Never adds a turn there (markTurnRunning would): the cache's turns must stay what its seq says.
+            val known = cur.turns.mapTo(HashSet()) { it.id }
+            val nextTurns = turns(cur.turns).filter { it.id in known }
+            val nextPending = pending(cur.pendingMessages)
+            noteRolledBack(cur.turns, nextTurns, cur.pendingMessages, nextPending)
+            val next = cur.copy(turns = nextTurns, pendingMessages = nextPending)
+            if (next.turns == cur.turns && next.pendingMessages == cur.pendingMessages) return
+            sessionSnapshotCache[uri] = next
+            next
+        }
+        val disk = snapshotDiskCache ?: return
+        if (updated.turns.isEmpty()) return
+        val generation = disk.writeGeneration(updated.sessionUri)
+        backfillScope.launch { disk.save(updated, generation) }
+    }
+
+    /**
+     * Ids of optimistic turns / queued messages rolled back after the host refused or never got them. A snapshot of
+     * the chat taken just before the rollback (leaving or re-opening it as the refusal came in) still held them, and
+     * a replay on top never removes them (refusals are not in the host's log): fuzzed, a refused send came back as a
+     * turn for good. Cached and restored turns drop these ids; the host accepting one later takes it off the list.
+     */
+    internal val rolledBackOptimisticIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    private fun noteRolledBack(
+        turns: List<ChatTurn>,
+        nextTurns: List<ChatTurn>,
+        pending: List<PendingChatMessage>,
+        nextPending: List<PendingChatMessage>
+    ) {
+        if (nextTurns.size >= turns.size && nextPending.size >= pending.size) return
+        val keptTurns = nextTurns.mapTo(HashSet()) { it.id }
+        val keptPending = nextPending.mapTo(HashSet()) { it.id }
+        turns.forEach { if (it.id !in keptTurns) rolledBackOptimisticIds += it.id }
+        pending.forEach { if (it.id !in keptPending) rolledBackOptimisticIds += it.id }
+        if (rolledBackOptimisticIds.size > 256) rolledBackOptimisticIds.clear()
+    }
+
+    internal fun CachedSessionSnapshot.withoutRolledBack(): CachedSessionSnapshot {
+        if (rolledBackOptimisticIds.isEmpty()) return this
+        val t = turns.filterNot { it.id in rolledBackOptimisticIds }
+        val p = pendingMessages.filterNot { it.id in rolledBackOptimisticIds }
+        return if (t.size == turns.size && p.size == pendingMessages.size) this else copy(turns = t, pendingMessages = p)
     }
 
     internal fun getCachedSessionSnapshot(sessionUri: String?): CachedSessionSnapshot? {
@@ -2442,7 +2549,9 @@ class AhpSessionClient(
         // The chat stays on screen: its cloud history download (a one-shot REST transfer) keeps going.
         // The same chat (and its open terminal) stays on screen: keep the sheets' channels for the resume.
         if (webSocket != null && connectedEnvId != null) parkCurrentSocket(keepHistoryBackfill = true, releaseExtraChannels = false)
-        parkedPool.values.sortedByDescending { it.parkedAtMs }.drop(SCREEN_OFF_PARKED_KEEP)
+        // A copy (toArray): Kotlin's toList reads size first and then next(), which threw NoSuchElementException when
+        // a parked socket closed meanwhile (fuzz: screen off while another thread ended a parked connection).
+        ArrayList(parkedPool.values).sortedByDescending { it.parkedAtMs }.drop(SCREEN_OFF_PARKED_KEEP)
             .forEach { closeParked(it, "screen off") }
         stopAhpKeepAliveTimer()
         // The cloud history download is a one-shot REST request, not part of the live stream: cancelling it here
@@ -2522,7 +2631,18 @@ class AhpSessionClient(
         }
     }
 
-    internal fun closeSocketInternal(preserveAwpsResume: Boolean = false) {
+    /**
+     * Held while a frame is handled and while the socket is closed. A frame acked and then dropped half-way because
+     * the socket closed meanwhile (current chat cleared) was never redelivered: fuzzed, the echo of an accepted
+     * steering message lost for good, and the send rolled back as unconfirmed.
+     */
+    private val frameLock = Any()
+
+    internal fun closeSocketInternal(preserveAwpsResume: Boolean = false): Unit = synchronized(frameLock) {
+        closeSocketLocked(preserveAwpsResume)
+    }
+
+    private fun closeSocketLocked(preserveAwpsResume: Boolean) {
         val ws = webSocket
         if (ws != null) connectedEnvId?.let { hostAliveAtMs[it] = System.currentTimeMillis() }
         if (ws != null && authLostSocket === ws) authLostSocket = null
@@ -2882,7 +3002,7 @@ class AhpSessionClient(
     }
 
     fun closeAllParkedConnections(reason: String) {
-        parkedPool.values.toList().forEach { closeParked(it, reason) }
+        ArrayList(parkedPool.values).forEach { closeParked(it, reason) }
     }
 
     private fun dropParkedConnection(ws: WebSocket, reason: String) {
@@ -3111,7 +3231,14 @@ class AhpSessionClient(
         maxWhileStreamingMs: Long = 0L
     ): JsonElement {
         when (method) {
-            "reconnect" -> openAuthGap()
+            "reconnect" -> {
+                // Notifications still queued from an earlier gap were issued before this reconnect. Released only by
+                // its authenticate, they reached the host after it: a re-open's stale unsubscribe undid the channels
+                // this reconnect subscribes, and the chat on screen got no live action again (fuzzed). The earlier
+                // authenticate's answer delivers them first, still authenticated.
+                if (hasGatedNotifies()) awaitAuthGapClosed()
+                openAuthGap()
+            }
             "authenticate", "initialize", "ping" -> Unit
             else -> awaitAuthGapClosed()
         }
@@ -3244,7 +3371,9 @@ class AhpSessionClient(
     }
 
     /** An exception escaping OkHttp's onMessage tears the socket down; one unexpected frame must not do that. */
-    private fun handleIncomingFrameSafely(ws: WebSocket, raw: String) {
+    private fun handleIncomingFrameSafely(ws: WebSocket, raw: String): Unit = synchronized(frameLock) {
+        // Closed while this frame waited: left unacked, the relay redelivers it after a resume.
+        if (webSocket !== ws) return@synchronized
         receivedFrameChars.addAndGet(raw.length.toLong())
         connectedEnvId?.let { hostAliveAtMs[it] = System.currentTimeMillis() }
         try {
@@ -3718,7 +3847,10 @@ class AhpSessionClient(
                     errorMessage = if (shouldClearStaleError) null else s.errorMessage
                 )
             }
-            if (applied) batch.forEach { (params, _) -> updateServerSeq(params["serverSeq"]?.jsonPrimitive?.longOrNull) }
+            batch.forEach { (params, _) ->
+                val seq = params["serverSeq"]?.jsonPrimitive?.longOrNull
+                if (applied) updateServerSeq(seq) else noteDroppedChatAction(params["channel"]?.jsonPrimitive?.contentOrNull, seq)
+            }
         }
     }
 
@@ -3758,17 +3890,31 @@ class AhpSessionClient(
         // as it came in) must not move the seq past it.
         if (!rejectionReason.isNullOrBlank() || channel == null || !channel.startsWith("ahp-chat:")) {
             updateServerSeq(params["serverSeq"]?.jsonPrimitive?.longOrNull)
+        } else if (channel != currentChatUri) {
+            noteDroppedChatAction(channel, params["serverSeq"]?.jsonPrimitive?.longOrNull)
         }
         channel ?: return
         val action = params["action"] as? JsonObject ?: return
-        if (rejectionReason.isNullOrBlank()) observeChatAction(channel, action)
+        if (rejectionReason.isNullOrBlank()) {
+            observeChatAction(channel, action)
+            if (rolledBackOptimisticIds.isNotEmpty()) {
+                listOf("turnId", "id").forEach { k -> action[k]?.jsonPrimitive?.contentOrNull?.let { rolledBackOptimisticIds.remove(it) } }
+            }
+        }
 
         if (!rejectionReason.isNullOrBlank()) {
+            val refusedSendId = when (action["type"]?.jsonPrimitive?.contentOrNull) {
+                "chat/turnStarted" -> action["turnId"]?.jsonPrimitive?.contentOrNull
+                "chat/pendingMessageSet" -> action["id"]?.jsonPrimitive?.contentOrNull
+                else -> null
+            }
             val isOurs = AhpParser.isRejectionFromClient(
                 params = params,
                 localClientId = currentClientId,
                 trackedClientSeqs = dispatchedSeqs
-            )
+            ) || (refusedSendId != null && refusedSendId in awaitingSendIds)
+            // The id of a send still awaited is ours: a refusal arriving after a re-attach cleared dispatchedSeqs was
+            // dropped, and the send reported as delivered (fuzz).
             if (!isOurs) return
 
             val isAuthRequiredRejection =
@@ -3801,14 +3947,11 @@ class AhpSessionClient(
                     if (rejectedTurnId != null && rejectedTurnId in awaitingSendIds) {
                         hostRejectedSends[rejectedTurnId] = "宿主机卡死在上一轮且无法取消"
                     }
-                    _state.update { s ->
-                        s.copy(
-                            turns = markTurnRunning(AhpParser.rollbackRejectedAction(s.turns, action), busyTurnId),
-                            stuckTurnId = busyTurnId,
-                            unrecoverableStuckTurnId = busyTurnId,
-                            errorMessage = null
-                        )
-                    }
+                    rollBackInChat(
+                        channel,
+                        turns = { markTurnRunning(AhpParser.rollbackRejectedAction(it, action), busyTurnId) },
+                        onScreen = { it.copy(stuckTurnId = busyTurnId, unrecoverableStuckTurnId = busyTurnId, errorMessage = null) }
+                    )
                     onDiagEvent?.invoke(
                         "AhpPerf",
                         "turnStarted refused: host turn $busyTurnId unrecoverable (retry=${send?.isRetry}, cancelTried=${busyTurnId in cancelAttemptedTurnIds}) -> stop retry & offer handoff"
@@ -3821,7 +3964,7 @@ class AhpSessionClient(
                 val busyTurn = _state.value.turns.firstOrNull { it.id == busyTurnId }
                 if (busyTurn != null && AhpParser.isEmptyLongAfterStart(busyTurn) && lastTurnActionBeforeRefusalAtMs == 0L) {
                     // Nothing ever came from this turn: offer to end it right away instead of after the quiet wait.
-                    _state.update { it.copy(stuckTurnId = busyTurnId) }
+                    _state.update { if (it.chatUri == channel) it.copy(stuckTurnId = busyTurnId) else it }
                     onDiagEvent?.invoke("AhpPerf", "host holds empty turn $busyTurnId started long ago -> offer to end it")
                 } else if (!wasProbe && _state.value.activeTurnId != busyTurnId) {
                     watchForStuckTurn(channel, busyTurnId)
@@ -3829,19 +3972,20 @@ class AhpSessionClient(
                 val restart = onFinishedTurnStillActive?.takeIf { send != null && !send.isRetry && turnEndedWithTaskComplete(busyTurnId) }
                 if (restart != null) {
                     silentlyEndedTurnIds += busyTurnId
-                    _state.update { s -> s.copy(turns = AhpParser.rollbackRejectedAction(s.turns, action)) }
+                    rollBackInChat(channel, turns = { AhpParser.rollbackRejectedAction(it, action) })
                     onDiagEvent?.invoke("AhpPerf", "host still holds $busyTurnId, which ended with task_complete -> end it and resend as a new turn")
                     cancelTurn(busyTurnId)
                     restart(send!!)
                     return
                 }
                 val resend = onTurnAlreadyActive?.takeIf { send != null }
-                _state.update { s ->
-                    s.copy(
-                        turns = markTurnRunning(AhpParser.rollbackRejectedAction(s.turns, action), busyTurnId),
-                        errorMessage = if (resend != null) s.errorMessage else friendlyReason
-                    )
-                }
+                // The user may have switched chats since the check above: markTurnRunning on whatever was shown added
+                // this chat's busy turn to the other chat (fuzz).
+                rollBackInChat(
+                    channel,
+                    turns = { markTurnRunning(AhpParser.rollbackRejectedAction(it, action), busyTurnId) },
+                    onScreen = { s -> if (resend != null) s else s.copy(errorMessage = friendlyReason) }
+                )
                 onDiagEvent?.invoke(
                     "AhpPerf",
                     "turnStarted refused: host turn $busyTurnId still active -> ${if (resend != null) "resend as pending" else "report"}"
@@ -3934,21 +4078,19 @@ class AhpSessionClient(
                         ?.let { onLateSendRejected?.invoke(currentSessionUri, it, friendlyReason) }
                 }
             }
-            _state.update { s ->
-                s.copy(
-                    turns = if (channel == currentChatUri) {
-                        AhpParser.rollbackRejectedAction(s.turns, action)
-                    } else {
-                        s.turns
-                    },
-                    pendingMessages = if (channel == currentChatUri) {
-                        AhpParser.rollbackRejectedPendingMessage(s.pendingMessages, action)
-                    } else {
-                        s.pendingMessages
-                    },
-                    errorMessage = friendlyReason
-                )
-            }
+            // Also in a chat the user just left (its cached snapshot); a refused probe names the turn it had shown idle.
+            val stillRunning = if (action["type"]?.jsonPrimitive?.contentOrNull == "chat/turnStarted") {
+                TURN_ALREADY_ACTIVE.find(rejectionReason)?.groupValues?.get(1)
+            } else null
+            rollBackInChat(
+                channel,
+                turns = { t ->
+                    AhpParser.rollbackRejectedAction(t, action)
+                        .let { r -> if (stillRunning != null && r.any { it.id == stillRunning }) markTurnRunning(r, stillRunning) else r }
+                },
+                pending = { AhpParser.rollbackRejectedPendingMessage(it, action) }
+            )
+            _state.update { it.copy(errorMessage = friendlyReason) }
             val rejectedType = action["type"]?.jsonPrimitive?.contentOrNull
             val needsResync = channel == currentChatUri && (
                 rejectedType in RESYNC_AFTER_REJECTION_TYPES ||

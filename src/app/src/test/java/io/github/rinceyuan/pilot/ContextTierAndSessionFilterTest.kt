@@ -439,6 +439,17 @@ class ContextTierAndSessionFilterTest {
     }
 
     @Test
+    fun savedCloudHistory_neverShrinksToTheTurnsOnScreen() {
+        val saved = (1..49).map { ChatTurn(id = "t$it") }
+        val screen = (25..51).map { ChatTurn(id = "t$it") }
+        val kept = io.github.rinceyuan.pilot.network.keepOlderSavedTurns(saved, screen, cap = 80)
+        assertEquals((1..51).map { "t$it" }, kept.map { it.id })
+        // No overlap (another numbering, or nothing saved): the fresh list as is.
+        assertEquals(listOf("x1"), io.github.rinceyuan.pilot.network.keepOlderSavedTurns(saved, listOf(ChatTurn(id = "x1")), 80).map { it.id })
+        assertEquals((23..102).map { "t$it" }, io.github.rinceyuan.pilot.network.keepOlderSavedTurns((1..100).map { ChatTurn(id = "t$it") }, (98..102).map { ChatTurn(id = "t$it") }, 80).map { it.id })
+    }
+
+    @Test
     fun offlineSessionsSortAfterLiveOnes() {
         fun s(id: String, env: String, state: String = "idle") = SessionSummary(
             id = id, state = state, environmentId = env, ahpResourceUri = "ahp-session:/$id"
