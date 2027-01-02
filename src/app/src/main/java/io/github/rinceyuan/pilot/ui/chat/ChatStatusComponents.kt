@@ -991,7 +991,7 @@ internal fun ManageQuickPhrasesDialog(
                 }
                 if (activePhrases.isEmpty()) {
                     Text(
-                        text = if (editingSessionScope) "当前会话还没有手动固定的快捷指令（会自动学习本会话常用短句）。" else "暂无全局快捷指令。",
+                        text = if (editingSessionScope) "当前会话还没有手动固定的快捷指令。本会话共 2 个位置，空着的会推荐本会话常用短句；固定 1 条就只推荐 1 条，固定满 2 条不再推荐。" else "暂无全局快捷指令。",
                         fontSize = 12.sp,
                         color = GhColors.TextSecondary
                     )

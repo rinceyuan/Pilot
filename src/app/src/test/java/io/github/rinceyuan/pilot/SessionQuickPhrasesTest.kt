@@ -74,6 +74,21 @@ class SessionQuickPhrasesTest {
     }
 
     @Test
+    fun resolve_pinnedPhrasesTakeTheSuggestionSlots() {
+        val ai = listOf("查下最新未读消息", "跑下测试")
+        fun learned(pinned: List<String>) = SessionQuickPhrases.resolve(
+            turns = emptyList(),
+            globalPhrases = listOf("确认"),
+            sessionPinnedPhrases = pinned,
+            aiRefinedLearned = ai
+        ).filter { it.source == QuickPhraseSource.AUTO_LEARNED }.map { it.text }
+
+        assertEquals(ai, learned(emptyList()))
+        assertEquals(listOf("查下最新未读消息"), learned(listOf("看下发布状态")))
+        assertEquals(emptyList<String>(), learned(listOf("看下发布状态", "打包安装")))
+    }
+
+    @Test
     fun shouldRefreshAiQuickPhrases_throttlesByTurnDeltaTimeAndIdleState() {
         val t0 = 1_000_000L
         // First time: runs when >= 2 turns and idle, skipped while streaming

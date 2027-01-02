@@ -1066,6 +1066,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val sessionKey = _uiState.value.activeSessionSummary?.id
                         ?: sessionUri.removePrefix("ahp-session:/")
                     if (sessionKey.isBlank()) return@collect
+                    // Both session slots pinned: no suggestion would be shown, so none is asked for.
+                    val pinned = _uiState.value.sessionQuickPhrases[sessionKey].orEmpty().size
+                    if (io.github.rinceyuan.pilot.ui.chat.SessionQuickPhrases.learnedSlots(pinned) == 0) return@collect
                     val prev = aiRefinedQuickPhraseMeta[sessionKey]
                     val nowMs = System.currentTimeMillis()
                     if (!io.github.rinceyuan.pilot.ui.chat.SessionQuickPhrases.shouldRefreshAiQuickPhrases(

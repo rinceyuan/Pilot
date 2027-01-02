@@ -121,6 +121,15 @@ internal object SessionQuickPhrases {
     internal const val MAX_LEARNED = 2
 
     /**
+     * Session-specific slots, shared by the phrases pinned to the session and the suggestions learned from it: each
+     * pinned phrase takes one suggestion's place, and with both slots pinned nothing is suggested.
+     */
+    internal const val SESSION_SLOTS = 2
+
+    /** How many learned suggestions fit beside [pinnedCount] phrases pinned to the session. */
+    internal fun learnedSlots(pinnedCount: Int): Int = (SESSION_SLOTS - pinnedCount).coerceIn(0, MAX_LEARNED)
+
+    /**
      * Extracts high-signal short prompts automatically from a session's user turns, at most [max]:
      * clusters near-duplicate phrasing variations and minor typos, selects the highest-frequency
      * (tie-break: most recent, then shorter) variant per cluster, and skips anything matching [exclude].
@@ -187,8 +196,8 @@ internal object SessionQuickPhrases {
     /**
      * Composes the per-session quick-reply bar with the most frequently used session phrases first:
      * 1. Per-session pinned phrases
-     * 2. At most [SessionQuickPhrases.MAX_LEARNED] AI-refined / auto-learned phrases from this session
-     *    (minus [hiddenLearned]), so the session's most-used prompts sit on the first screen
+     * 2. AI-refined / auto-learned phrases from this session (minus [hiddenLearned]) in the session slots the pinned
+     *    phrases leave free ([learnedSlots]), so the session's most-used prompts sit on the first screen
      * 3. Global phrases in the user's configured order (removable and reorderable)
      */
     internal fun resolve(
@@ -220,6 +229,7 @@ internal object SessionQuickPhrases {
         }
 
         sessionPinnedPhrases.forEach { addExactIfNew(it, QuickPhraseSource.SESSION_PINNED) }
+        val slots = learnedSlots(result.size)
 
         // Place session-specific learned phrases ahead of global defaults so frequent prompts
         // are immediately reachable without scrolling past generic defaults.
@@ -230,11 +240,11 @@ internal object SessionQuickPhrases {
             .filter { cand ->
                 isCleanShortQuickPhrase(cand) && exclude.none { areNearDuplicatePhrases(it, cand) }
             }
-            .take(MAX_LEARNED)
-        val learned = if (aiCandidates.isNotEmpty()) {
-            aiCandidates
-        } else {
-            extractAutoLearnedPhrases(turns, max = MAX_LEARNED, exclude = exclude)
+            .take(slots)
+        val learned = when {
+            slots == 0 -> emptyList()
+            aiCandidates.isNotEmpty() -> aiCandidates
+            else -> extractAutoLearnedPhrases(turns, max = slots, exclude = exclude)
         }
         learned.forEach { addDistinctIfNew(it, QuickPhraseSource.AUTO_LEARNED) }
 
