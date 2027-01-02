@@ -244,9 +244,14 @@ fun computeSessionAttentionUpdates(
         val prev = previousStates[s.id]?.lowercase()
         val cur = s.state.lowercase()
         if (prev == null || prev == cur) continue
+        fun waiting(state: String) = state.contains("wait") || state.contains("attention") || state.contains("approval") ||
+            state.contains("input")
         when {
-            cur.contains("wait") || cur.contains("attention") || cur.contains("approval") || cur.contains("input") ->
-                next[s.id] = SessionAttention.NEEDS_ATTENTION
+            waiting(cur) -> next[s.id] = SessionAttention.NEEDS_ATTENTION
+            // Waiting straight to idle: the question was answered or cancelled on the PC (a refresh may miss the brief
+            // in_progress between). Kept, the 待处理 badge and its alert stayed until the session was opened.
+            waiting(prev) && (cur == "idle" || cur == "completed") ->
+                if (next[s.id] == SessionAttention.NEEDS_ATTENTION) next.remove(s.id)
             prev == "in_progress" && (cur == "idle" || cur == "completed") ->
                 if (next[s.id] != SessionAttention.NEEDS_ATTENTION) {
                     next[s.id] = SessionAttention.COMPLETED

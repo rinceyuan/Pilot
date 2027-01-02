@@ -2043,6 +2043,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // after disconnect() below.
         prewarmJob?.cancel()
         prewarmingHostId = null
+        // A restart still polling would write the old account's host list into the login state.
+        hostRestartJob?.cancel()
+        hostRestartJob = null
+        hostRestartSessionId = null
         screenOffSuspendJob?.cancel()
         ahpSuspendedForScreenOff = false
         autoReconnectAttempts = 0
@@ -2420,6 +2424,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     withTimeoutOrNull(PREWARM_DISCOVERY_WAIT_MS) { warm.join() }
                                 }
                             }
+                            val listAskedAtMs = System.currentTimeMillis()
                             val hostSessions = runCatchingActive {
                                 ahpClient.discoverHostSessions(token, host)
                             }.getOrNull() ?: return@launch
@@ -2462,7 +2467,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                             publishMergedHostSessions()
-                            clearAttentionReadElsewhere(hostSessions)
+                            clearAttentionReadElsewhere(hostSessions, listAskedAtMs)
 
                             val cloudById = lastCloudSessions.associateBy { it.id }
                             if (hydrateHostSessionsFromCloud(token, hostSessions, cloudById)) {
@@ -3452,8 +3457,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         hostRestartSessionId = session.id
         hostRestartJob = viewModelScope.launch {
-            // Switched away meanwhile: prepareForHostRestart would close the socket of the chat now open.
-            fun stillOnRestartedSession() =
+            // Switched away meanwhile: prepareForHostRestart would close the socket of the chat now open. Asleep (screen
+            // off): its openSession cleared the sleep and kept the stream connected with the screen off until the next
+            // screen cycle; unlocking reconnects the chat the usual way.
+            fun stillOnRestartedSession() = !ahpSuspendedForScreenOff &&
                 _uiState.value.screen == AppScreen.CHAT && _uiState.value.activeSessionSummary?.id == session.id
             try {
                 val dispatchResult = ahpClient.triggerHostRestartViaTerminal(
@@ -4446,11 +4453,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** A session the host reports as read (seen on the PC or another client) no longer needs the 未读 badge. */
-    private fun clearAttentionReadElsewhere(hostSessions: List<SessionSummary>) {
+    private fun clearAttentionReadElsewhere(hostSessions: List<SessionSummary>, listAskedAtMs: Long) {
         val readIds = hostSessions.filter { it.hostIsRead == true }.mapTo(HashSet()) { it.id }
         if (readIds.isEmpty()) return
+        // A probe takes seconds: its read bit is from before a completion that came in meanwhile (the previous turn's),
+        // and cleared that new badge, its settling alert and the band buzz.
         val cleared = _uiState.value.attentionSessions.filter { (id, level) ->
-            level == SessionAttention.COMPLETED && id in readIds
+            level == SessionAttention.COMPLETED && id in readIds && (attentionChangedAtMs[id] ?: 0L) < listAskedAtMs
         }.keys
         if (cleared.isEmpty()) return
         diagnosticsLog.record("Attention", "unread cleared by host read bit: ${cleared.joinToString { it.take(8) }}")
@@ -7150,6 +7159,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun leaveReadOnlyIfHostBack() {
         val hostId = readOnlyAwaitingHostId ?: return
+        // Asleep: reconnecting now would wake the stream with the screen off; the refresh after unlocking checks again.
+        if (ahpSuspendedForScreenOff) return
         val st = _uiState.value
         val session = st.activeSessionSummary ?: return
         if (st.screen != AppScreen.CHAT || session.environmentId != hostId ||

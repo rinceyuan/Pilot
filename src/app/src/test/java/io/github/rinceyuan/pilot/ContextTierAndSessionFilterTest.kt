@@ -428,6 +428,17 @@ class ContextTierAndSessionFilterTest {
     }
 
     @Test
+    fun waitingBadge_clearsWhenTheSessionGoesStraightToIdle() {
+        val next = io.github.rinceyuan.pilot.data.computeSessionAttentionUpdates(
+            previousStates = mapOf("a" to "waiting_for_user"),
+            updatedSessions = listOf(SessionSummary(id = "a", state = "idle")),
+            activeChatSessionId = null,
+            currentAttention = mapOf("a" to SessionAttention.NEEDS_ATTENTION)
+        )
+        assertEquals(null, next["a"])
+    }
+
+    @Test
     fun offlineSessionsSortAfterLiveOnes() {
         fun s(id: String, env: String, state: String = "idle") = SessionSummary(
             id = id, state = state, environmentId = env, ahpResourceUri = "ahp-session:/$id"
