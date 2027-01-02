@@ -69,6 +69,18 @@ class CmcApiClientEnvironmentTest {
             fail("unreadable pins must fail")
         } catch (e: IllegalStateException) { }
         assertEquals(emptySet<String>(), apiAnswering(200, """{"items":[]}""").listPinnedTaskIds("tok"))
+        // A successful object without the list (error body, renamed field): the pins, sessions and hosts were wiped.
+        for (call in listOf<suspend () -> Any>(
+            { apiAnswering(200, """{"message":"busy"}""").listPinnedTaskIds("tok") },
+            { apiAnswering(200, """{"message":"busy"}""").listSessions("tok") },
+            { apiAnswering(200, """{"message":"busy"}""").listEnvironments("tok") }
+        )) {
+            try {
+                call()
+                fail("an object without its list must fail")
+            } catch (e: IllegalStateException) { }
+        }
+        assertEquals(0, apiAnswering(200, """{"sessions":[]}""").listSessions("tok").size)
     }
 
     @Test

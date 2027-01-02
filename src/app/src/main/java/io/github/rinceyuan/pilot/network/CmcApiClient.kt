@@ -151,8 +151,10 @@ class CmcApiClient(
         val el = json.parseToJsonElement(raw)
         return when (el) {
             is JsonArray -> json.decodeFromString<List<EnvironmentInfo>>(raw)
-            is JsonObject -> json.decodeFromString<EnvironmentsEnvelope>(raw).environments
-            else -> emptyList()
+            // An object without the list must fail (callers keep the cached hosts), like tasks and pins.
+            is JsonObject -> if (el["environments"] is JsonArray) json.decodeFromString<EnvironmentsEnvelope>(raw).environments
+            else throw IllegalStateException("environments 响应缺少 environments 列表")
+            else -> throw IllegalStateException("environments 响应格式异常")
         }.also { environmentsFetchedAtMs = System.currentTimeMillis() }
             .let { withoutRecentlyRemoved(it, removedEnvironmentAtMs, System.currentTimeMillis()) }
     }
@@ -165,8 +167,9 @@ class CmcApiClient(
         val el = json.parseToJsonElement(raw)
         return when (el) {
             is JsonArray -> json.decodeFromString(raw)
-            is JsonObject -> json.decodeFromString<SessionsEnvelope>(raw).sessions
-            else -> emptyList()
+            is JsonObject -> if (el["sessions"] is JsonArray) json.decodeFromString<SessionsEnvelope>(raw).sessions
+            else throw IllegalStateException("sessions 响应缺少 sessions 列表")
+            else -> throw IllegalStateException("sessions 响应格式异常")
         }
     }
 
@@ -315,7 +318,8 @@ class CmcApiClient(
         // Unreadable must fail (callers keep the known pins): read as "no pins", every pin was dropped and saved.
         val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
             ?: throw IllegalStateException("pins 响应格式异常")
-        val items = root["items"] as? JsonArray ?: return emptySet()
+        // The service sends {"items":[]} when nothing is pinned; without the key the reply is not a pins list.
+        val items = root["items"] as? JsonArray ?: throw IllegalStateException("pins 响应缺少 items 列表")
         val ids = mutableSetOf<String>()
         for (el in items) {
             val obj = el as? JsonObject ?: continue
