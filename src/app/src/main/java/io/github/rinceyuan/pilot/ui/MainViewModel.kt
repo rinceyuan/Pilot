@@ -5826,7 +5826,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // Band alerts turned off: the ones still waiting for their text (12-30 s) must not go out anyway.
             pendingBandAlerts.values.forEach { it.job.cancel() }
             pendingBandAlerts.clear()
-            bandAlertCoalescer.drain()
+            bandAlertCoalescer.clear()
             null
         }
     }
@@ -5849,23 +5849,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.DUPLICATE ->
                     diagnosticsLog.record("Wear", "notify \"${title.take(30)}\" skipped: sent already")
                 io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.QUEUED -> Unit
-                io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.QUEUED_FIRST -> viewModelScope.launch {
-                    delay(BAND_ALERT_BATCH_MS)
-                    val drained = bandAlertCoalescer.drain() ?: return@launch
-                    // Turned off during the batch wait: nothing more goes to the band.
-                    if (!(tokenStore.wearBridgeEnabled && tokenStore.wearNotifyEnabled)) return@launch
-                    val t = drained.title
-                    val result = wearBridge.notify(t, drained.body)
-                    // A band notification cannot open the band app (Mi Fitness shows it, the app is not told):
-                    // opening Pilot on the band soon after goes straight to this session instead.
-                    if (result.isSuccess) {
-                        bandAlertFocus = drained.sid?.let { it to System.currentTimeMillis() }
-                    } else {
-                        bandAlertCoalescer.notSent(drained)
-                    }
-                    diagnosticsLog.record("Wear", "notify \"${t.take(30)}\" -> ${result.exceptionOrNull()?.message ?: "ok"}")
-                }
+                io.github.rinceyuan.pilot.wear.BandAlertCoalescer.Offer.QUEUED_FIRST -> drainBandAlerts()
             }
+        }
+    }
+
+    /** Sends the band alerts batched over [BAND_ALERT_BATCH_MS] as one notification. */
+    private fun drainBandAlerts() {
+        viewModelScope.launch {
+            delay(BAND_ALERT_BATCH_MS)
+            val drained = bandAlertCoalescer.drain() ?: return@launch
+            // Turned off during the batch wait: nothing more goes to the band.
+            if (!(tokenStore.wearBridgeEnabled && tokenStore.wearNotifyEnabled)) {
+                bandAlertCoalescer.clear()
+                return@launch
+            }
+            val t = drained.title
+            val result = wearBridge.notify(t, drained.body)
+            // A band notification cannot open the band app (Mi Fitness shows it, the app is not told):
+            // opening Pilot on the band soon after goes straight to this session instead.
+            if (result.isSuccess) {
+                bandAlertCoalescer.sent(drained)
+                bandAlertFocus = drained.sid?.let { it to System.currentTimeMillis() }
+            } else if (bandAlertCoalescer.notSent(drained, System.currentTimeMillis())) {
+                // The same alert came again while this one was failing: it goes out after all.
+                drainBandAlerts()
+            }
+            diagnosticsLog.record("Wear", "notify \"${t.take(30)}\" -> ${result.exceptionOrNull()?.message ?: "ok"}")
         }
     }
 
@@ -6134,19 +6144,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val reply = io.github.rinceyuan.pilot.wear.WearProtocol.lastReplyText(turns)
         val runningTurn = wearRunningTurn(session)
         val next = wearNextPending(sid)
-        val defaultPhrases = listOf("继续") + _uiState.value.quickPhrases.filter { it != "继续" && it != "暂停" }
+        val defaultPhrases = wearDefaultPhrases()
         val input = if (current) wearPendingInput() else null
         val q = input?.questions?.singleOrNull()
-        // A waiting question gets its own answers as buttons (wearSend maps them back); several questions or a
-        // choice without options can only be answered on the phone.
-        val choices = when {
-            input == null -> null
-            q == null -> if (input.questions.isEmpty()) defaultPhrases else emptyList()
-            q.kind == "boolean" -> listOf("是", "否")
-            q.kind == "single-select" || q.kind == "multi-select" -> q.options.map { it.label }
-            q.kind == "text" -> defaultPhrases
-            else -> emptyList()
-        }
+        val choices = input?.let(::wearChoices)
         val question = input?.let {
             val text = q?.let { listOf(it.title, it.message).firstOrNull { s -> s.isNotBlank() } } ?: it.message
             when {
@@ -6183,6 +6184,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             phrases = choices ?: defaultPhrases,
             blockedReason = wearBlockedReason(sid) ?: if (!session.isLiveCapable) "会话不在线" else null
         )
+    }
+
+    /** The band's buttons when no question is waiting: 继续 and the quick phrases. */
+    private fun wearDefaultPhrases(): List<String> =
+        listOf("继续") + _uiState.value.quickPhrases.filter { it != "继续" && it != "暂停" }
+
+    /**
+     * A waiting question's answers as band buttons (wearSend maps them back); several questions or a choice without
+     * options can only be answered on the phone (empty).
+     */
+    private fun wearChoices(input: ChatInputRequest): List<String> {
+        val q = input.questions.singleOrNull()
+        return when {
+            q == null -> if (input.questions.isEmpty()) wearDefaultPhrases() else emptyList()
+            q.kind == "boolean" -> listOf("是", "否")
+            q.kind == "single-select" || q.kind == "multi-select" -> q.options.map { it.label }
+            q.kind == "text" -> wearDefaultPhrases()
+            else -> emptyList()
+        }
     }
 
     /** Elapsed time in the steps the band shows (15 s, then whole minutes), so it does not defeat de-duplication. */
@@ -6300,7 +6320,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val session = wearSession(msg.sid)
                     val text = session?.let { p.lastReplyText(wearTurns(it)) }.orEmpty()
                     val pages = p.replyPages(text)
-                    wearBridge.send(p.pageMessage(msg.sid, msg.page.coerceAtMost((pages.size - 1).coerceAtLeast(0)), pages))
+                    wearBridge.send(p.pageMessage(msg.sid, msg.page.coerceAtMost((pages.size - 1).coerceAtLeast(0)), pages, msg.n))
                 }
             }
         }
@@ -6314,6 +6334,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val session = wearSession(sid) ?: return false to "找不到会话"
         wearBlockedReason(sid)?.let { return false to it }
         if (!session.isLiveCapable) return false to "会话不在线"
+        // A quick phrase longer than a band button went out clipped, ending in "…": send the whole phrase.
+        val message = io.github.rinceyuan.pilot.wear.WearProtocol.phraseFor(wearDefaultPhrases(), text) ?: text
         val live = liveState.value
         if (isWearSessionCurrent(session) && live.phase == ConnectionPhase.CONNECTED && !ahpSuspendedForScreenOff) {
             val pending = wearPendingInput()
@@ -6323,16 +6345,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             pending?.let { request ->
                 // A question is waiting: answer it (a chat message would queue behind the blocked turn). The band's
                 // buttons carry option labels clipped to MAX_PHRASE_CHARS: map them back to the full label.
-                val label = request.questions.singleOrNull()?.options?.firstOrNull {
-                    io.github.rinceyuan.pilot.wear.WearProtocol.clip(it.label, io.github.rinceyuan.pilot.wear.WearProtocol.MAX_PHRASE_CHARS) == text
-                }?.label ?: text
+                val label = io.github.rinceyuan.pilot.wear.WearProtocol.phraseFor(wearChoices(request), text) ?: text
                 val answers = answerInputRequestFromText(request, label) ?: return false to "这个问题需要在手机上回答"
                 return if (completeInputRequest(request.id, "accept", answers)) true to "已回答" else false to "发送失败"
             }
             // The composer's pending images belong to the phone's draft, not to this band reply.
             val attachments = _uiState.value.pendingImages
             if (attachments.isNotEmpty()) _uiState.update { it.copy(pendingImages = emptyList()) }
-            val sent = sendReply(text, sendAsSteering = false)
+            val sent = sendReply(message, sendAsSteering = false)
             if (attachments.isNotEmpty()) _uiState.update { it.copy(pendingImages = attachments) }
             return if (sent) true to "已发送" else false to "发送失败"
         }
@@ -6340,7 +6360,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!qid.isNullOrEmpty()) return false to "会话未连接，请稍候"
         if (_uiState.value.deferredSend != null) return false to "已有一条消息等待发送"
         ensureWearSessionLive(session)
-        _uiState.update { it.copy(deferredSend = DeferredSend(session.id, session.ahpResourceUri, text, steer = false)) }
+        _uiState.update { it.copy(deferredSend = DeferredSend(session.id, session.ahpResourceUri, message, steer = false)) }
         diagnosticsLog.record("Wear", "band send deferred until connected session=${session.ahpResourceUri}")
         return true to "连接后自动发送"
     }

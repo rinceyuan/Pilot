@@ -71,8 +71,8 @@ object WearProtocol {
         /** [tid]: the tool the band showed for approval; null from a band app too old to say. */
         data class Approve(val sid: String, val allow: Boolean, val rid: String, val tid: String? = null) : Incoming
         data class Stop(val sid: String, val rid: String) : Incoming
-        /** Page [page] (0-based) of the session's full last reply. */
-        data class ReplyPage(val sid: String, val page: Int) : Incoming
+        /** Page [page] (0-based) of the session's full last reply; [n] numbers the request (band 1.0.31+), echoed back. */
+        data class ReplyPage(val sid: String, val page: Int, val n: Int? = null) : Incoming
         /** A debug line from the band app (received data, JS errors), written to the diagnostics log. */
         data class Debug(val text: String) : Incoming
     }
@@ -89,7 +89,7 @@ object WearProtocol {
         val offline: Boolean = false,
         /** What a running turn is doing right now (see [currentStep]). */
         val step: String? = null,
-        /** The last sentence of the last reply, for the list's second line. */
+        /** The last sentence of the last reply, for the list's second line (plain text from [lastSentence]). */
         val lastLine: String? = null
     )
 
@@ -102,6 +102,7 @@ object WearProtocol {
         val connecting: Boolean,
         val running: Boolean,
         val attention: String?,
+        /** Plain text from [tailSnippet] (sent as is: no second Markdown pass). */
         val snippet: String,
         val approvalTool: String?,
         /** A question Copilot is waiting on; [phrases] are then its choices when the band can answer it. */
@@ -151,7 +152,7 @@ object WearProtocol {
             "ping" -> Incoming.Ping
             "open" -> sid.takeIf { it.isNotEmpty() }?.let { Incoming.Open(it) }
             "send" -> {
-                val text = str("text").take(MAX_SEND_CHARS)
+                val text = takeWhole(str("text"), MAX_SEND_CHARS)
                 val qid = if (obj.containsKey("qid")) str("qid") else null
                 if (sid.isEmpty() || text.isEmpty()) null else Incoming.Send(sid, text, rid, qid)
             }
@@ -163,7 +164,8 @@ object WearProtocol {
             "stop" -> if (sid.isEmpty()) null else Incoming.Stop(sid, rid)
             "page" -> {
                 val page = (obj["page"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: 0
-                if (sid.isEmpty()) null else Incoming.ReplyPage(sid, page.coerceAtLeast(0))
+                val n = (obj["n"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+                if (sid.isEmpty()) null else Incoming.ReplyPage(sid, page.coerceAtLeast(0), n)
             }
             "dbg" -> Incoming.Debug(str("m").take(300))
             "bye" -> Incoming.Bye
@@ -188,7 +190,7 @@ object WearProtocol {
                     if (item.pinned) put("pin", true)
                     if (item.offline) put("off", true)
                     item.step?.takeIf { it.isNotBlank() }?.let { put("step", clip(it, MAX_STEP_CHARS)) }
-                    item.lastLine?.takeIf { it.isNotBlank() }?.let { put("last", clip(it, MAX_LAST_LINE_CHARS)) }
+                    item.lastLine?.takeIf { it.isNotBlank() }?.let { put("last", clipPlain(it, MAX_LAST_LINE_CHARS)) }
                 })
             }
         })
@@ -204,14 +206,12 @@ object WearProtocol {
         put("connecting", d.connecting)
         put("run", d.running)
         d.attention?.let { put("attn", it) }
-        put("snippet", clip(d.snippet, MAX_SNIPPET_CHARS, keepEnd = true, keepLines = true))
+        put("snippet", clipPlain(d.snippet, MAX_SNIPPET_CHARS, keepEnd = true, keepLines = true))
         d.approvalTool?.let { put("tool", clip(it, 24)) }
         d.approvalToolId?.let { put("tid", it) }
         d.question?.let { put("q", clip(it, 80)) }
         d.questionId?.let { put("qid", it) }
-        put("phrases", buildJsonArray {
-            d.phrases.filter { it.isNotBlank() }.take(MAX_PHRASES).forEach { add(JsonPrimitive(clip(it, MAX_PHRASE_CHARS))) }
-        })
+        put("phrases", buildJsonArray { phraseButtons(d.phrases).forEach { add(JsonPrimitive(it.first)) } })
         d.blockedReason?.let { put("blocked", it) }
         if (d.more) put("more", true)
         d.approvalDetail?.takeIf { it.isNotBlank() }?.let { put("td", clip(it, 160)) }
@@ -223,6 +223,29 @@ object WearProtocol {
             put("title", clip(d.nextTitle.orEmpty(), 12))
         })
     }
+
+    /**
+     * The band's buttons for [phrases] (at most [MAX_PHRASES]), each as (its label, the phrase it stands for). Labels
+     * are distinct and never empty: options cut to the same start ("Use the existing…") were two identical buttons that
+     * both answered the first, and an emoji-only one ("👍") an empty button whose tap the phone could not read.
+     */
+    internal fun phraseButtons(phrases: List<String>): List<Pair<String, String>> {
+        val shown = phrases.filter { it.isNotBlank() }.distinct().take(MAX_PHRASES)
+        val heads = shown.map { clip(it, MAX_PHRASE_CHARS) }
+        val taken = HashSet<String>()
+        return shown.mapIndexed { i, phrase ->
+            val others = heads.filterIndexed { j, _ -> j != i }
+            val short = clip(phrase, MAX_PHRASE_CHARS - 3).takeIf { it.isNotBlank() }?.let { "${i + 1}. $it" }
+            val candidates = sequenceOf(heads[i], clip(phrase, MAX_PHRASE_CHARS, keepEnd = true), short) +
+                generateSequence(1) { it + 1 }.map { n -> if (n == 1) "选项${i + 1}" else "选项${i + 1}-$n" }
+            val label = candidates.first { it != null && it.isNotBlank() && it !in taken && it !in others }!!
+            taken += label
+            label to phrase
+        }
+    }
+
+    /** The phrase of [phrases] whose band button says [text] (the band sends the label it showed). */
+    fun phraseFor(phrases: List<String>, text: String): String? = phraseButtons(phrases).firstOrNull { it.first == text }?.second
 
     /** Another session finished ([ALERT_DONE]) or started waiting for you ([ALERT_WAIT]) while the band app is open. */
     fun alertMessage(sid: String, title: String, kind: String): ByteArray = frame {
@@ -256,7 +279,8 @@ object WearProtocol {
         window.lastIndexOf('\n').takeIf { it >= min }?.let { return it + 1 }
         window.indexOfLast { it in SENTENCE_ENDS }.takeIf { it >= min }?.let { return it + 1 }
         window.lastIndexOf(' ').takeIf { it >= min }?.let { return it + 1 }
-        return PAGE_CHARS
+        // Not between the two halves of a character outside the BMP.
+        return if (Character.isHighSurrogate(text[PAGE_CHARS - 1])) PAGE_CHARS - 1 else PAGE_CHARS
     }
 
     private const val SENTENCE_ENDS = "。！？；!?;"
@@ -268,11 +292,11 @@ object WearProtocol {
     fun notifyBody(body: String, keepEnd: Boolean): String {
         if (body.length <= NOTIFY_BODY_CHARS) return body
         if (!keepEnd) {
-            val head = body.take(NOTIFY_BODY_CHARS - 1)
+            val head = takeWhole(body, NOTIFY_BODY_CHARS - 1)
             val end = head.indexOfLast { it in SENTENCE_ENDS }
             return (if (end >= NOTIFY_BODY_CHARS / 2) head.take(end + 1) else head).trimEnd() + "…"
         }
-        val tail = body.takeLast(NOTIFY_BODY_CHARS - 1)
+        val tail = takeLastWhole(body, NOTIFY_BODY_CHARS - 1)
         val start = tail.indexOfFirst { it in SENTENCE_ENDS }
         return "…" + (if (start in 0 until NOTIFY_BODY_CHARS / 2) tail.substring(start + 1) else tail).trimStart()
     }
@@ -322,13 +346,15 @@ object WearProtocol {
         else -> 0.54
     }
 
-    fun pageMessage(sid: String, page: Int, pages: List<String>): ByteArray = frame {
+    /** [n]: the band's request number, echoed so it can drop a late answer to an earlier request. */
+    fun pageMessage(sid: String, page: Int, pages: List<String>, n: Int? = null): ByteArray = frame {
         put("v", VERSION)
         put("t", "page")
         put("sid", sid)
         put("page", page)
         put("pages", pages.size)
         put("text", pages.getOrElse(page) { "" })
+        n?.let { put("n", it) }
     }
 
     fun resultMessage(rid: String, ok: Boolean, message: String): ByteArray = frame {
@@ -350,15 +376,33 @@ object WearProtocol {
      * Collapses whitespace and Markdown markup for a small screen and limits it to [max] characters. A reply's end
      * carries its conclusion, so [keepEnd] keeps the tail instead of the start. [keepLines] keeps line breaks.
      */
-    fun clip(text: String, max: Int, keepEnd: Boolean = false, keepLines: Boolean = false): String {
-        val marked = plainMarkdown(text)
+    fun clip(text: String, max: Int, keepEnd: Boolean = false, keepLines: Boolean = false): String =
+        clipPlain(plainMarkdown(text), max, keepEnd, keepLines)
+
+    /**
+     * [clip] for text that is plain already ([tailSnippet], [lastSentence]): a second Markdown pass took the
+     * underscores and stars out of code the first one kept (`__init__.py` reached the band as init.py).
+     */
+    internal fun clipPlain(text: String, max: Int, keepEnd: Boolean = false, keepLines: Boolean = false): String {
         val plain = if (keepLines) {
-            marked.replace(Regex("[ \\t\\x0B\\f\\r]+"), " ").replace(Regex(" *\\n\\s*"), "\n").trim()
+            text.replace(Regex("[ \\t\\x0B\\f\\r]+"), " ").replace(Regex(" *\\n\\s*"), "\n").trim()
         } else {
-            marked.replace(Regex("\\s+"), " ").trim()
+            text.replace(Regex("\\s+"), " ").trim()
         }
         if (plain.length <= max) return plain
-        return if (keepEnd) "…" + plain.takeLast(max - 1).trimStart() else plain.take(max - 1).trimEnd() + "…"
+        return if (keepEnd) "…" + takeLastWhole(plain, max - 1).trimStart() else takeWhole(plain, max - 1).trimEnd() + "…"
+    }
+
+    /**
+     * At most [n] characters of [s] without cutting a character outside the BMP (𠮷, 𝐀) in half: its lone half went
+     * out as "?" and the band showed a broken glyph.
+     */
+    internal fun takeWhole(s: String, n: Int): String =
+        if (n in 1 until s.length && Character.isHighSurrogate(s[n - 1])) s.take(n - 1) else s.take(n)
+
+    internal fun takeLastWhole(s: String, n: Int): String {
+        val start = s.length - n
+        return if (start in 1 until s.length && Character.isLowSurrogate(s[start])) s.substring(start + 1) else s.takeLast(n)
     }
 
     /**
@@ -390,9 +434,10 @@ object WearProtocol {
                 .replace(EMPHASIS_STAR, "$1")
                 .replace(EMPHASIS_UNDERSCORE, "$1")
                 .replace("`", "")
+                // Before the code goes back: `<br>` in code was dropped as a line break tag.
+                .replace(HTML_TAG, " ")
                 .replace(CODE_SPAN_MARK) { m -> m.groupValues[1].toIntOrNull()?.let(spans::getOrNull) ?: m.value }
         }
-        .replace(HTML_TAG, " ")
         .let(::bandSafeSymbols)
 
     /** Symbols the band's font may lack, as ones it has; emoji (no glyph there) go. */
@@ -456,11 +501,14 @@ object WearProtocol {
 
     private val SYSTEM_NOTICE_BLOCK = Regex("""<system_notification>.*?</system_notification>""", RegexOption.DOT_MATCHES_ALL)
 
-    /** The last sentence of [reply] (its conclusion), for one short list line. */
+    /**
+     * The last sentence of [reply] (its conclusion), for one short list line. A line also ends one: a heading or list
+     * without a full stop ran into the conclusion, and the list showed that run-on line's start instead.
+     */
     fun lastSentence(reply: String): String {
-        val plain = clip(reply, Int.MAX_VALUE).replace(TASK_COMPLETED_PREFIX, "")
-        val sentences = plain.split(Regex("(?<=[。！？!?；;])\\s*")).map { it.trim() }.filter { it.length >= 2 }
-        return clip(sentences.lastOrNull() ?: plain, MAX_LAST_LINE_CHARS)
+        val plain = clip(reply, Int.MAX_VALUE, keepLines = true).replace(TASK_COMPLETED_PREFIX, "")
+        val sentences = plain.split(Regex("(?<=[。！？!?；;])\\s*|\\n")).map { it.trim() }.filter { it.length >= 2 }
+        return clipPlain(sentences.lastOrNull() ?: plain, MAX_LAST_LINE_CHARS)
     }
 
     /**
@@ -474,7 +522,7 @@ object WearProtocol {
         if (paragraphs.isEmpty()) return ""
         var out = paragraphs.last()
         if (out.length < 30 && paragraphs.size > 1) out = paragraphs[paragraphs.size - 2] + " " + out
-        return clip(out, maxChars, keepEnd = true)
+        return clipPlain(out, maxChars, keepEnd = true)
     }
 
     /** What the band's detail shows of [reply]; [complete] when that is all of it (else 查看全文 has the rest). */
@@ -514,8 +562,8 @@ object WearProtocol {
             tail.add(0, s)
             n += s.length
         }
-        var text = if (tail.isEmpty()) paragraphs.last().takeLast(budget - 1) else tail.joinToString("")
-        while (text.length > 1 && bandLines("…" + text.trimStart()) > maxLines) text = text.drop(SNIPPET_LINE_UNITS.toInt())
+        var text = if (tail.isEmpty()) takeLastWhole(paragraphs.last(), budget - 1) else tail.joinToString("")
+        while (text.length > 1 && bandLines("…" + text.trimStart()) > maxLines) text = takeLastWhole(text, (text.length - SNIPPET_LINE_UNITS.toInt()).coerceAtLeast(0))
         return Snippet("…" + text.trimStart(), false)
     }
 

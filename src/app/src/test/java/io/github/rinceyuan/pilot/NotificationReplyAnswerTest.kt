@@ -51,4 +51,16 @@ class NotificationReplyAnswerTest {
         assertNull(answerInputRequestFromText(r, "x"))
         assertNull(inputRequestReplyHint(r))
     }
+
+    @Test
+    fun anOptionLabelWinsOverItsNumber_andAWholeLabelWithACommaIsOneOption() {
+        val numbers = listOf(ChatInputOption("a", "2"), ChatInputOption("b", "4"), ChatInputOption("c", "8"))
+        val r = req(ChatInputQuestion(id = "q", kind = "single-select", options = numbers))
+        assertEquals(mapOf("q" to ChatInputAnswerPayload.Selected("a")), answerInputRequestFromText(r, "2"))
+        assertEquals(mapOf("q" to ChatInputAnswerPayload.Selected("a")), answerInputRequestFromText(r, "1"))
+        val checks = listOf(ChatInputOption("a", "Tests, lint"), ChatInputOption("b", "Tests"), ChatInputOption("c", "lint"))
+        val m = req(ChatInputQuestion(id = "q", kind = "multi-select", options = checks))
+        assertEquals(mapOf("q" to ChatInputAnswerPayload.SelectedMany(listOf("a"))), answerInputRequestFromText(m, "Tests, lint"))
+        assertEquals(mapOf("q" to ChatInputAnswerPayload.SelectedMany(listOf("b", "c"))), answerInputRequestFromText(m, "Tests、lint"))
+    }
 }

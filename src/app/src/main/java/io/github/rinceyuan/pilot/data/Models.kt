@@ -377,8 +377,8 @@ sealed interface ChatInputAnswerPayload {
 
 /**
  * Maps a notification quick-reply to answers for [request], or returns null when the text cannot answer it
- * (several questions, or a choice / number the text does not match). Choices match an option label or its
- * 1-based number; multi-select accepts a comma/、-separated list.
+ * (several questions, or a choice / number the text does not match). Choices match an option label, else its
+ * 1-based number; multi-select accepts one whole label or a comma/、-separated list.
  */
 fun answerInputRequestFromText(request: ChatInputRequest, text: String): Map<String, ChatInputAnswerPayload>? {
     val reply = text.trim()
@@ -387,8 +387,9 @@ fun answerInputRequestFromText(request: ChatInputRequest, text: String): Map<Str
     val q = request.questions.singleOrNull() ?: return null
     fun matchOption(token: String): ChatInputOption? {
         val t = token.trim()
-        t.toIntOrNull()?.let { n -> return q.options.getOrNull(n - 1) }
-        return q.options.firstOrNull { it.label.trim().equals(t, ignoreCase = true) || it.id.equals(t, ignoreCase = true) }
+        // A label first: with options "2", "4", "8" the band's (or a typed) "2" picked the second one by number.
+        q.options.firstOrNull { it.label.trim().equals(t, ignoreCase = true) || it.id.equals(t, ignoreCase = true) }?.let { return it }
+        return t.toIntOrNull()?.let { n -> q.options.getOrNull(n - 1) }
     }
     val answer: ChatInputAnswerPayload = when (q.kind) {
         "text" -> ChatInputAnswerPayload.Text(reply)
@@ -401,6 +402,9 @@ fun answerInputRequestFromText(request: ChatInputRequest, text: String): Map<Str
             }
         }
         "multi-select" -> {
+            // One whole label ("Tests, lint", as a band button sends it) is that option, not a list of two.
+            val whole = q.options.firstOrNull { it.label.trim().equals(reply, ignoreCase = true) }
+            if (whole != null) return mapOf(q.id to ChatInputAnswerPayload.SelectedMany(optionIds = listOf(whole.id)))
             val tokens = reply.split(',', '，', '、', ';', '；').map { it.trim() }.filter { it.isNotEmpty() }
             val matched = tokens.map { matchOption(it) }
             if (matched.any { it == null } && !q.allowFreeformInput) return null

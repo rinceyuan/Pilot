@@ -323,6 +323,8 @@ export default {
         pullTimer: null,
         // The reader's page asked for (its reply may be lost, or an older one arrive late) and its timeout.
         pendingPage: -1,
+        // The number of the last page request; Pilot 1.0.31+ echoes it with the page as `n`.
+        pageReq: 0,
         pageTimer: null,
         listResentAt: 0
       })
@@ -809,14 +811,16 @@ export default {
     const rt = this.rt()
     attach((msg) => this.onMessage(msg))
     rt.pendingPage = page
+    rt.pageReq += 1
+    const n = rt.pageReq
     this.clearPageTimer()
     // A lost reply left the reader on 加载中… for good.
     rt.pageTimer = setTimeout(() => {
       rt.pageTimer = null
       if (this.reading && rt.pendingPage === page) this.pageInfo = this.readerHead('加载失败，请重试')
     }, PAGE_WAIT_MS)
-    send({ t: 'page', v: 1, sid: this.sid, page: page }, (ok) => {
-      if (!ok && this.reading) this.pageInfo = this.readerHead('加载失败，请重试')
+    send({ t: 'page', v: 1, sid: this.sid, page: page, n: n }, (ok) => {
+      if (!ok && this.reading && rt.pageReq === n) this.pageInfo = this.readerHead('加载失败，请重试')
     })
   },
   clearPageTimer() {
@@ -827,8 +831,12 @@ export default {
   showPage(msg) {
     const rt = this.rt()
     // A late reply to an earlier tap must not replace the page asked for since (the phone clamps a page past the end).
+    // Pilot echoes the request's number: only the last request's answer counts (by page number alone, a late answer
+    // arriving after the one asked for replaced it: 下一页 then 上一页 on a slow link ended on the later page).
     const page = msg.page || 0
-    if (rt.pendingPage >= 0 && page !== rt.pendingPage && rt.pendingPage < (msg.pages || 0)) return
+    if (msg.n !== undefined) {
+      if (msg.n !== rt.pageReq) return
+    } else if (rt.pendingPage >= 0 && page !== rt.pendingPage && rt.pendingPage < (msg.pages || 0)) return
     this.clearPageTimer()
     rt.pendingPage = -1
     this.page = msg.page || 0

@@ -238,7 +238,9 @@ class WearBridge(
     /** A band notification (shown by the band itself, the band app need not be open). */
     suspend fun notify(title: String, body: String): Result<Unit> = runCatching {
         val id = nodeId ?: error("手环未连接")
-        val status = withTimeout(SDK_TIMEOUT_MS) { notifyApi.sendNotify(id, title.take(40), body.take(200)).await() }
+        val title40 = WearProtocol.takeWhole(title, 40)
+        val body200 = WearProtocol.takeWhole(body, WearProtocol.NOTIFY_BODY_CHARS)
+        val status = withTimeout(SDK_TIMEOUT_MS) { notifyApi.sendNotify(id, title40, body200).await() }
         check(status?.isSuccess != false) { "手环通知失败 (${status?.code})" }
     }
 

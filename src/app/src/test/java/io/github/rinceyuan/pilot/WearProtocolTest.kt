@@ -84,14 +84,14 @@ class WearProtocolTest {
         val bytes = WearProtocol.detailMessage(
             WearProtocol.Detail(
                 sid = "s1", title = "标题".repeat(50), host = "NAS", live = true, connecting = false, running = false,
-                attention = null, snippet = WearProtocol.lastReplyText(turns), approvalTool = null,
+                attention = null, snippet = WearProtocol.tailSnippet(WearProtocol.lastReplyText(turns)).text, approvalTool = null,
                 phrases = listOf("继续", "好", "可以", "再看看", "暂停"), blockedReason = null
             )
         )
         val obj = unwrap(bytes)
         val snippet = obj["snippet"]!!.jsonPrimitive.content
         assertTrue(snippet, snippet.endsWith("结论：已完成") && snippet.startsWith("…") && "[代码]" in snippet)
-        assertEquals(WearProtocol.MAX_SNIPPET_CHARS, snippet.length)
+        assertTrue(snippet.length <= WearProtocol.MAX_SNIPPET_CHARS)
         assertEquals(WearProtocol.MAX_TITLE_CHARS, obj["title"]!!.jsonPrimitive.content.length)
         assertEquals(WearProtocol.MAX_PHRASES, (obj["phrases"] as JsonArray).size)
         assertTrue("${bytes.size} bytes", bytes.size < 2_048)
@@ -205,5 +205,65 @@ class WearProtocolTest {
         val start = WearProtocol.notifyBody("问题是什么？" + "补充说明。".repeat(60), keepEnd = false)
         assertTrue(start.length <= WearProtocol.NOTIFY_BODY_CHARS && start.startsWith("问题是什么？") && start.endsWith("。…"))
         assertEquals("短。", WearProtocol.notifyBody("短。", keepEnd = true))
+    }
+
+    @Test
+    fun bandTexts_keepInlineCodeAsIs() {
+        val reply = "前文。\n\n改了 `__init__.py` 里的 `<br>`。"
+        val snippet = WearProtocol.tailSnippet(reply).text
+        val detail = WearProtocol.Detail(
+            sid = "s", title = "t", host = null, live = true, connecting = false, running = false, attention = null,
+            snippet = snippet, approvalTool = null, phrases = emptyList(), blockedReason = null
+        )
+        assertEquals("前文。\n改了 __init__.py 里的 <br>。", unwrap(WearProtocol.detailMessage(detail))["snippet"]!!.jsonPrimitive.content)
+        val last = WearProtocol.lastSentence(reply)
+        assertEquals("改了 __init__.py 里的 <br>。", last)
+        val item = WearProtocol.ListItem("s", "t", null, running = false, attention = null, updatedMinutesAgo = 1, lastLine = last)
+        assertEquals(last, ((unwrap(WearProtocol.listMessage(listOf(item)))["items"] as JsonArray)[0].jsonObject["last"]!!.jsonPrimitive.content))
+        assertEquals("前文。 改了 __init__.py 里的 <br>。", WearProtocol.conclusion(reply))
+    }
+
+    @Test
+    fun lastSentence_endsAtALineBreak() {
+        assertEquals("全部测试通过", WearProtocol.lastSentence("修复了以下问题：\n- 登录失败\n- 缓存过期\n\n全部测试通过"))
+        assertEquals("已推送", WearProtocol.lastSentence("## 结果\n\n已推送"))
+    }
+
+    @Test
+    fun cuts_neverSplitACharacterOutsideTheBmp() {
+        fun whole(s: String) = s.indices.none { i ->
+            Character.isHighSurrogate(s[i]) && (i + 1 >= s.length || !Character.isLowSurrogate(s[i + 1])) ||
+                Character.isLowSurrogate(s[i]) && (i == 0 || !Character.isHighSurrogate(s[i - 1]))
+        }
+        for (text in listOf("𠮷".repeat(400), "a" + "𠮷".repeat(400))) {
+            assertTrue(whole(WearProtocol.clip(text, WearProtocol.MAX_TITLE_CHARS)))
+            assertTrue(whole(WearProtocol.clip(text, WearProtocol.MAX_TITLE_CHARS, keepEnd = true)))
+            assertTrue(whole(WearProtocol.notifyBody(text, keepEnd = false)) && whole(WearProtocol.notifyBody(text, keepEnd = true)))
+            assertTrue(WearProtocol.replyPages(text).all(::whole))
+            assertTrue(whole(WearProtocol.tailSnippet(text).text))
+            val title = unwrap(WearProtocol.listMessage(listOf(WearProtocol.ListItem("s", text, null, false, null, null))))
+            assertFalse('?' in (title["items"] as JsonArray)[0].jsonObject["title"]!!.jsonPrimitive.content)
+        }
+    }
+
+    @Test
+    fun phraseButtons_areDistinctNeverEmptyAndSendTheWholePhrase() {
+        val options = listOf("Use the existing config file", "Use the existing config directory", "👍", "👎")
+        val buttons = WearProtocol.phraseButtons(options).map { it.first }
+        assertEquals(4, buttons.distinct().size)
+        assertTrue(buttons.toString(), buttons.all { it.isNotBlank() && it.length <= WearProtocol.MAX_PHRASE_CHARS })
+        assertEquals(options, buttons.map { WearProtocol.phraseFor(options, it) })
+        // A quick phrase longer than a button goes out whole, not as its clipped label.
+        val quick = listOf("继续", "请继续按计划执行并在完成后运行全部测试")
+        val label = WearProtocol.phraseButtons(quick)[1].first
+        assertTrue(label.endsWith("…"))
+        assertEquals(quick[1], WearProtocol.phraseFor(quick, label))
+    }
+
+    @Test
+    fun pageMessage_echoesTheBandsRequestNumber() {
+        assertEquals(Incoming.ReplyPage("s1", 2, n = 7), parse("""{"t":"page","sid":"s1","page":2,"n":7}"""))
+        assertEquals(7, unwrap(WearProtocol.pageMessage("s1", 2, listOf("a", "b", "c"), n = 7))["n"]!!.jsonPrimitive.content.toInt())
+        assertNull(unwrap(WearProtocol.pageMessage("s1", 0, listOf("a")))["n"])
     }
 }
