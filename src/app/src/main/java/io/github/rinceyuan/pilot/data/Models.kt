@@ -265,6 +265,9 @@ fun computeSessionAttentionUpdates(
  */
 const val COMPLETED_ALERT_SETTLE_MS = 5_000L
 
+/** Longest a settled completion waits for the live turn of the subscribed session to end (the feed said idle early). */
+const val COMPLETED_ALERT_LIVE_HOLD_MS = 60_000L
+
 /** [attention] without the completions that changed less than [settleMs] ago (their alerts wait); others pass at once. */
 fun settledAttention(
     attention: Map<String, SessionAttention>,

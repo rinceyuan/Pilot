@@ -41,6 +41,7 @@ import io.github.rinceyuan.pilot.data.applyDisposedSessionState
 import io.github.rinceyuan.pilot.data.inputRequestReplyHint
 import io.github.rinceyuan.pilot.data.computeSessionAttentionUpdates
 import io.github.rinceyuan.pilot.data.COMPLETED_ALERT_SETTLE_MS
+import io.github.rinceyuan.pilot.data.COMPLETED_ALERT_LIVE_HOLD_MS
 import io.github.rinceyuan.pilot.data.settledAttention
 import io.github.rinceyuan.pilot.data.enrichSessionTitles
 import io.github.rinceyuan.pilot.data.isPlaceholderSessionTitle
@@ -729,10 +730,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val since = attentionChangedAtMs[sid]
             pendingCompletedAlerts.remove(sid)?.cancel()
             // Off screen the CPU may sleep through the wait (its clock stops): the alert then came only at the next wake.
-            val wake = if (!foreground) acquireAlertWakeLock("pilot:alertSettle", COMPLETED_ALERT_SETTLE_MS + 3_000L) else null
+            val wake = if (!foreground) {
+                acquireAlertWakeLock("pilot:alertSettle", COMPLETED_ALERT_SETTLE_MS + COMPLETED_ALERT_LIVE_HOLD_MS + 3_000L)
+            } else null
             pendingCompletedAlerts[sid] = viewModelScope.launch {
                 try {
                     delay(COMPLETED_ALERT_SETTLE_MS)
+                    // The task feed reports the subscribed session idle for seconds mid-turn (device: 已完成 posted, then
+                    // withdrawn 1-2.5 s later, 3 of 26 completions); its live stream knows the turn still runs.
+                    val holdUntil = System.currentTimeMillis() + COMPLETED_ALERT_LIVE_HOLD_MS
+                    var held = false
+                    while (liveTurnStillRunning(sid) && System.currentTimeMillis() < holdUntil &&
+                        _uiState.value.attentionSessions[sid] == SessionAttention.COMPLETED && attentionChangedAtMs[sid] == since
+                    ) {
+                        if (!held) diagnosticsLog.record("Attention", "completed alert held ${sid.take(8)}: its live turn still runs")
+                        held = true
+                        delay(1_000L)
+                    }
                     pendingCompletedAlerts.remove(sid)
                     if (_uiState.value.attentionSessions[sid] != SessionAttention.COMPLETED || attentionChangedAtMs[sid] != since) {
                         diagnosticsLog.record(
@@ -761,6 +775,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val states = synchronized(attentionLock) { lastObservedSessionStates.filterKeys { it in listed } }
             withContext(Dispatchers.IO) { tokenStore.saveObservedSessionStates(states) }
         }
+    }
+
+    private fun liveTurnStillRunning(sessionId: String): Boolean {
+        if (ahpSuspendedForScreenOff) return false
+        val live = liveState.value
+        if (live.phase != ConnectionPhase.CONNECTED || live.activeTurnId == null) return false
+        val session = _uiState.value.sessions.firstOrNull { it.id == sessionId } ?: return false
+        return isWearSessionCurrent(session)
     }
 
     private fun shouldPostOsAlertNow(sessionId: String): Boolean {
@@ -5941,8 +5963,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val all = st.attentionSessions
         val seen = wearAlertSeen
         val now = settledAttention(all, attentionChangedAtMs, System.currentTimeMillis())
-        // A completion not settled yet stays as last told: it alerts once settled (the settle job calls back), or never
-        // if the session runs again meanwhile.
+            .filter { (sid, att) -> att != SessionAttention.COMPLETED || !pendingCompletedAlerts.containsKey(sid) }
+        // A completion not settled yet (or held while its live turn still runs) stays as last told: it alerts once
+        // settled (the settle job calls back), or never if the session runs again meanwhile.
         wearAlertSeen = now + all.keys.filter { it !in now }.mapNotNull { sid -> seen?.get(sid)?.let { sid to it } }
         if (seen == null) return
         val changed = now.filter { (sid, att) -> seen[sid] != att && sid != bandViewingSid }
