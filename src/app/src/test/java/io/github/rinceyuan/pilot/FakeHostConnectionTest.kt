@@ -1,6 +1,9 @@
 package io.github.rinceyuan.pilot
 
 import io.github.rinceyuan.pilot.network.renameSession
+import io.github.rinceyuan.pilot.network.AUTOMATIONS_CHANNEL
+import io.github.rinceyuan.pilot.network.closeAutomations
+import io.github.rinceyuan.pilot.network.openAutomations
 import io.github.rinceyuan.pilot.data.ChatPart
 import io.github.rinceyuan.pilot.data.ConnectionPhase
 import io.github.rinceyuan.pilot.network.AhpSessionClient
@@ -1932,6 +1935,31 @@ class FakeHostConnectionTest {
         assertTrue("then fell back to chat/subscribe", methods.lastIndexOf("subscribe ${host.chatUri}") > reconnectAt)
         Thread.sleep(300)
         assertEquals("Renamed meanwhile", client.state.value.sessionTitle)
+    }
+
+    @Test
+    fun automationUpdateInFlightWhenTheSheetCloses_doesNotReappearInTheNextSheet() {
+        attach()
+        awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }
+        runBlocking { withTimeout(10_000) { client.openAutomations() } }
+        assertTrue(client.state.value.automations.subscribed)
+        // The host publishes a change just before it processes our unsubscribe.
+        host.beforeAnswer = { method, params ->
+            if (method == "unsubscribe" && params["channel"]?.jsonPrimitive?.contentOrNull == AUTOMATIONS_CHANNEL) {
+                host.emit(AUTOMATIONS_CHANNEL, buildJsonObject {
+                    put("type", "automation/set")
+                    putJsonObject("automation") {
+                        put("resource", "ahp-automation:/old-host-job")
+                        putJsonObject("definition") { put("title", "Old host job") }
+                    }
+                })
+            }
+            false
+        }
+        client.closeAutomations()
+        Thread.sleep(500)
+        // Whatever sheet opens next (maybe on another host) starts from its own snapshot, not from this entry.
+        assertEquals(emptyList<Any>(), client.state.value.automations.entries)
     }
 
     private suspend fun AhpSessionClient.ensureConnectedForTest() = ensureConnected("gh-token", host.env)

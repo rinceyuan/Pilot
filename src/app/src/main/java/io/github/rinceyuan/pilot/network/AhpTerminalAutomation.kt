@@ -59,7 +59,11 @@ internal fun AhpSessionClient.handleExtraChannelAction(channel: String, action: 
             return true
         }
         channel == AUTOMATIONS_CHANNEL -> {
-            _state.update { s -> s.copy(automations = AhpTerminalParser.reduceAutomations(s.automations, action)) }
+            // Sheet closed: an action still in flight from the dropped subscription showed up in the next sheet's list
+            // (possibly another host's) until its snapshot replaced it.
+            if (automationsWanted) {
+                _state.update { s -> s.copy(automations = AhpTerminalParser.reduceAutomations(s.automations, action)) }
+            }
             return true
         }
         channel.startsWith("ahp-automation-run:") || channel.startsWith("ahp-resource-watch:") -> return true
@@ -79,17 +83,21 @@ private fun AhpSessionClient.applyTerminalAction(channel: String, action: JsonOb
         val queries = AhpTerminalParser.cursorQueriesIn(action["data"]?.jsonPrimitive?.contentOrNull.orEmpty(), outputBefore)
         repeat(queries) { answerCursorQuery(channel) }
     }
-    if (type == "terminal/titleChanged" && view.uri == channel && view.pendingCmdCwd != null) {
-        val title = action["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val safeCwd = view.pendingCmdCwd.takeIf { cwd ->
-            cwd.isNotBlank() && cwd.none { it == '"' || it == '\r' || it == '\n' || it < ' ' }
-        }
-        if (view.canInput && safeCwd != null && title.endsWith("cmd.exe", ignoreCase = true)) {
-            dispatchClientAction(channel, "terminal/input") { put("data", "cd /d \"$safeCwd\"\r") }
-        }
-        _state.update { s ->
-            if (s.terminalView.uri == channel) s.copy(terminalView = s.terminalView.copy(pendingCmdCwd = null)) else s
-        }
+    if (type == "terminal/titleChanged") settlePendingCmdCwd(channel, action["title"]?.jsonPrimitive?.contentOrNull.orEmpty())
+}
+
+/** The shell announced its [title]: a cmd.exe one gets the pending `cd /d`, any other drops it. */
+private fun AhpSessionClient.settlePendingCmdCwd(channel: String, title: String) {
+    val view = _state.value.terminalView
+    if (view.uri != channel || view.pendingCmdCwd == null) return
+    val safeCwd = view.pendingCmdCwd.takeIf { cwd ->
+        cwd.isNotBlank() && cwd.none { it == '"' || it == '\r' || it == '\n' || it < ' ' }
+    }
+    if (view.canInput && safeCwd != null && title.endsWith("cmd.exe", ignoreCase = true)) {
+        dispatchClientAction(channel, "terminal/input") { put("data", "cd /d \"$safeCwd\"\r") }
+    }
+    _state.update { s ->
+        if (s.terminalView.uri == channel) s.copy(terminalView = s.terminalView.copy(pendingCmdCwd = null)) else s
     }
 }
 
@@ -197,6 +205,9 @@ suspend fun AhpSessionClient.openTerminal(uri: String, title: String = "", pendi
     // An overlapping open may already have answered the same query; a second reply would be read as typed input.
     val recentlyAnswered = System.currentTimeMillis() - (lastCursorReplyMs[uri] ?: 0L) < 3_000L
     if (owned && awaitingReply && !recentlyAnswered) answerCursorQuery(uri)
+    // cmd.exe set its title before the subscribe was answered: no titleChanged follows, the snapshot carries it.
+    val shown = _state.value.terminalView
+    if (owned && shown.uri == uri && shown.title.endsWith("cmd.exe", ignoreCase = true)) settlePendingCmdCwd(uri, shown.title)
 }
 
 /** Moves a terminal owned by another (e.g. stale) client to this client so it accepts our input. */
@@ -471,15 +482,21 @@ private inline fun <T> runCatchingKeepCancel(block: () -> T): Result<T> = try {
 }
 
 internal object AhpTerminalParser {
-    private val ansiCsi = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
+    // CSI parameter bytes are 0x30-0x3F: private modes (`ESC[>4;2m`, `ESC[=5u`, `ESC[<u`) and `:` sub-parameters
+    // (`ESC[4:3m`) included.
+    private val ansiCsi = Regex("\u001B\\[[0-?]*[ -/]*[@-~]")
     private val ansiOsc = Regex("\u001B\\][^\u0007\u001B]*(\u0007|\u001B\\\\)")
-    private val ansiOther = Regex("\u001B[()][0-9A-Za-z]|\u001B[=>]")
+    /** DCS / SOS / PM / APC strings (e.g. `ESC P+q...ESC \` terminal capability queries), up to the string terminator. */
+    private val ansiString = Regex("\u001B[PX^_][^\u001B]*\u001B\\\\")
+    /** Remaining two-byte escapes, with intermediates: `ESC(B`, `ESC=`, `ESC7`/`ESC8`, `ESC M`, `ESC#8`. */
+    private val ansiOther = Regex("\u001B[ -/]*[0-~]")
 
     /** Terminal bytes rendered as plain text: ANSI control sequences removed, CR/LF normalised. */
     private val cursorPosition = Regex("\u001B\\[\\d*(;\\d*)?[Hf]")
 
     fun toDisplayText(raw: String): String = raw
         .replace(ansiOsc, "")
+        .replace(ansiString, "")
         // Full-screen redraws position the cursor instead of printing newlines; approximate with a line break.
         .replace(cursorPosition, "\n")
         .replace(ansiCsi, "")

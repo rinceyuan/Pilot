@@ -584,6 +584,10 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                 addSession(uri.removePrefix("ahp-session:/"), "New session")
                 buildJsonObject {}
             }
+            "createTerminal" -> {
+                params["channel"]?.jsonPrimitive?.contentOrNull?.let { createdTerminals[it] = params }
+                buildJsonObject {}
+            }
             "reconnect" -> {
                 val last = params["lastSeenServerSeq"]?.jsonPrimitive?.longOrNull ?: 0L
                 val subs = (params["subscriptions"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
@@ -681,10 +685,28 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
         }
     }
 
+    /** `createTerminal` params by channel. */
+    val createdTerminals = ConcurrentHashMap<String, JsonObject>()
+    /** Title a created shell has already set when the client subscribes to it (null: terminals have no snapshot). */
+    @Volatile var terminalTitleAtSubscribe: String? = null
+
     private fun subscribeResult(channel: String?): JsonObject {
         val bySession = sessions[channel]
         val byChat = sessions.values.firstOrNull { it.chatUri == channel }
+        val terminal = channel?.let { createdTerminals[it] }
+        val terminalTitle = terminalTitleAtSubscribe
         return when {
+            terminal != null && terminalTitle != null -> buildJsonObject {
+                putJsonObject("snapshot") {
+                    put("fromSeq", serverSeq)
+                    putJsonObject("state") {
+                        put("title", terminalTitle)
+                        terminal["claim"]?.let { put("claim", it) }
+                        putJsonArray("content") {}
+                        putJsonObject("lifecycle") { put("status", "running") }
+                    }
+                }
+            }
             bySession != null -> buildJsonObject {
                 putJsonObject("snapshot") {
                     put("fromSeq", serverSeq)

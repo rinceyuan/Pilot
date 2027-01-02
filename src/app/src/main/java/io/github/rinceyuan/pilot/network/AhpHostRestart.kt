@@ -36,18 +36,29 @@ object AhpHostRestart {
 
     fun stripAnsi(raw: String): String = ANSI_ESCAPE_REGEX.replace(raw, "").replace("\r", "")
 
+    /** [raw] was cut inside an escape sequence (stripAnsi would drop only its `ESC [` / `ESC ]` and keep the rest). */
+    private fun endsInsideEscape(raw: String): Boolean {
+        val esc = raw.lastIndexOf('\u001B')
+        if (esc < 0) return false
+        val match = ANSI_ESCAPE_REGEX.find(raw, esc)?.takeIf { it.range.first == esc } ?: return true
+        return match.value.length == 2 && (match.value[1] == '[' || match.value[1] == ']')
+    }
+
     /**
      * Parses stripped terminal output for [ERROR_MARKER_PREFIX] or [DISPATCHED_MARKER].
      * Returns `null` when neither marker has appeared yet, `Result.success(Unit)` when dispatched,
      * or `Result.failure(...)` with a user-facing message when an explicit error marker was emitted.
+     * Output still streaming in may end inside the error code ("no_li" + "ve_owner" in the next chunk), so the code
+     * only counts once something follows it; pass [endOfOutput] when no more output will come.
      */
-    fun parseMarkerOutcome(rawOutput: String): Result<Unit>? {
+    fun parseMarkerOutcome(rawOutput: String, endOfOutput: Boolean = false): Result<Unit>? {
         val clean = stripAnsi(rawOutput)
         val errIdx = clean.indexOf(ERROR_MARKER_PREFIX)
         if (errIdx >= 0) {
-            val rest = clean.substring(errIdx + ERROR_MARKER_PREFIX.length).trimStart()
-            val code = ERROR_CODE_REGEX.find(rest)?.value
-                ?: rest.lineSequence().firstOrNull()?.trim().orEmpty()
+            val rest = clean.substring(errIdx + ERROR_MARKER_PREFIX.length).trimStart(' ', '\t')
+            val codeMatch = ERROR_CODE_REGEX.find(rest)?.value
+            if (!endOfOutput && (rest.length == (codeMatch?.length ?: 0) || endsInsideEscape(rawOutput))) return null
+            val code = codeMatch ?: rest.lineSequence().firstOrNull()?.trim().orEmpty()
             val message = when (code) {
                 "no_live_owner" -> "未在宿主机找到正在运行的 Copilot 托管进程（.attached-host.owner）"
                 "unsupported_host_process" -> "当前宿主机由非 Copilot CLI 进程（如桌面版 App）托管，为防止误操作已中止重启"
@@ -90,8 +101,11 @@ object AhpHostRestart {
         if (p.contains("darwin") || p.contains("mac") || p.contains("linux")) return false
         if (p.startsWith("win") || p.contains("windows")) return true
 
+        val rawCwd = workingDirectory?.trim().orEmpty()
         val cwd = sanitizeWorkingDirectory(workingDirectory)
         if (cwd != null) {
+            // Long-path (\\?\, //?/) and UNC (\\server\share) forms exist only on Windows; //?/UNC/ sanitizes to "//srv/...".
+            if (rawCwd.startsWith("""\\?\""") || rawCwd.startsWith("//?/") || cwd.startsWith("""\\""")) return true
             if (WINDOWS_DRIVE_PREFIX_REGEX.containsMatchIn(cwd)) return true
             if (cwd.startsWith("/")) return false
         }
@@ -156,9 +170,9 @@ object AhpHostRestart {
     internal fun buildWindowsWorkerScript(targetSessionId: String, workingDirectory: String): String {
         val psSid = escapePowerShellSingleQuoted(targetSessionId)
         val psCwd = escapePowerShellSingleQuoted(workingDirectory)
-        return """
-            |param([string]${"$"}Mode='worker',[string]${"$"}ReadyFile='',[string]${"$"}CopilotHome='')
-            |${"$"}sid='$psSid';${"$"}prefCwd='$psCwd'
+        // The values stay out of the trimMargin template: a directory line starting with "  |" lost its margin there.
+        return "param([string]\$Mode='worker',[string]\$ReadyFile='',[string]\$CopilotHome='')\n" +
+            "\$sid='$psSid';\$prefCwd='$psCwd'\n" + """
             |if(${"$"}Mode -ne 'launch'){
             |  if(${"$"}ReadyFile){Set-Content -LiteralPath ${"$"}ReadyFile -Value '1' -EA 0}
             |  try{${"$"}wlock=[IO.File]::Open(${"$"}PSCommandPath+'.worker','CreateNew','Write','None')}catch{exit 0}
@@ -216,16 +230,34 @@ object AhpHostRestart {
             |  Set-Content -LiteralPath ${"$"}log -Value ((Get-Date -Format 's')+" worker ch=${"$"}ch") -EA 0
             |  if(${"$"}ReadyFile){Set-Content -LiteralPath ${"$"}ReadyFile -Value '1' -EA 0}
             |  if(-not ${"$"}op -or -not (IsF ${"$"}exe)){WL 'abort: missing owner/exe';exit 1}
+            |  # Splits like the C runtime that parsed the owner's argv: 2n backslashes + quote -> n backslashes and a quote toggle,
+            |  # 2n+1 -> n and a literal quote, "" inside quotes -> a quote; only space and tab separate arguments.
             |  function Split-CmdArgs([string]${"$"}s){
-            |    ${"$"}res=New-Object Collections.Generic.List[string];${"$"}cur=New-Object Text.StringBuilder;${"$"}q=${"$"}false;${"$"}h=${"$"}false
-            |    for(${"$"}i=0;${"$"}i -lt ${"$"}s.Length;${"$"}i++){
-            |      ${"$"}c=${"$"}s[${"$"}i]
-            |      if(${"$"}c -eq '\' -and (${"$"}i+1) -lt ${"$"}s.Length -and ${"$"}s[${"$"}i+1] -eq '"'){${"$"}null=${"$"}cur.Append('"');${"$"}i++;${"$"}h=${"$"}true}
-            |      elseif(${"$"}c -eq '"'){${"$"}q=-not ${"$"}q;${"$"}h=${"$"}true}
-            |      elseif(-not ${"$"}q -and [char]::IsWhiteSpace(${"$"}c)){if(${"$"}h){${"$"}res.Add(${"$"}cur.ToString());${"$"}null=${"$"}cur.Clear();${"$"}h=${"$"}false}}
-            |      else{${"$"}null=${"$"}cur.Append(${"$"}c);${"$"}h=${"$"}true}
+            |    ${"$"}res=New-Object Collections.Generic.List[string];${"$"}n=${"$"}s.Length;${"$"}i=0;${"$"}ws=" `t"
+            |    while(${"$"}i -lt ${"$"}n -and ${"$"}ws.IndexOf(${"$"}s[${"$"}i]) -ge 0){${"$"}i++}
+            |    if(${"$"}i -lt ${"$"}n){
+            |      ${"$"}cur=New-Object Text.StringBuilder;${"$"}q=${"$"}false
+            |      while(${"$"}i -lt ${"$"}n -and (${"$"}q -or ${"$"}ws.IndexOf(${"$"}s[${"$"}i]) -lt 0)){if(${"$"}s[${"$"}i] -eq '"'){${"$"}q=-not ${"$"}q}else{${"$"}null=${"$"}cur.Append(${"$"}s[${"$"}i])};${"$"}i++}
+            |      ${"$"}res.Add(${"$"}cur.ToString())
             |    }
-            |    if(${"$"}h){${"$"}res.Add(${"$"}cur.ToString())};return ,${"$"}res.ToArray()
+            |    while(${"$"}true){
+            |      while(${"$"}i -lt ${"$"}n -and ${"$"}ws.IndexOf(${"$"}s[${"$"}i]) -ge 0){${"$"}i++}
+            |      if(${"$"}i -ge ${"$"}n){break}
+            |      ${"$"}cur=New-Object Text.StringBuilder;${"$"}q=${"$"}false
+            |      while(${"$"}true){
+            |        ${"$"}b=0;while(${"$"}i -lt ${"$"}n -and ${"$"}s[${"$"}i] -eq '\'){${"$"}b++;${"$"}i++}
+            |        if(${"$"}i -lt ${"$"}n -and ${"$"}s[${"$"}i] -eq '"'){
+            |          ${"$"}null=${"$"}cur.Append([char]92,(${"$"}b -shr 1))
+            |          if(${"$"}b % 2){${"$"}null=${"$"}cur.Append('"')}elseif(${"$"}q -and (${"$"}i+1) -lt ${"$"}n -and ${"$"}s[${"$"}i+1] -eq '"'){${"$"}null=${"$"}cur.Append('"');${"$"}i++}else{${"$"}q=-not ${"$"}q}
+            |          ${"$"}i++;continue
+            |        }
+            |        ${"$"}null=${"$"}cur.Append([char]92,${"$"}b)
+            |        if(${"$"}i -ge ${"$"}n -or (-not ${"$"}q -and ${"$"}ws.IndexOf(${"$"}s[${"$"}i]) -ge 0)){break}
+            |        ${"$"}null=${"$"}cur.Append(${"$"}s[${"$"}i]);${"$"}i++
+            |      }
+            |      ${"$"}res.Add(${"$"}cur.ToString())
+            |    }
+            |    return ,${"$"}res.ToArray()
             |  }
             |  ${"$"}av=if(${"$"}pr -and ${"$"}pr.CommandLine){Split-CmdArgs ${"$"}pr.CommandLine}else{@(${"$"}exe)}
             |  ${"$"}na=New-Object Collections.Generic.List[string];${"$"}rs=${"$"}false
@@ -254,7 +286,8 @@ object AhpHostRestart {
             |  if(${"$"}sid){${"$"}plans+=@{E=${"$"}exe;A=@("--resume=${"$"}sid");L='minimal-resume'}}
             |  ${"$"}plans+=@{E=${"$"}exe;A=@();L='plain-host'}
             |  if(${"$"}pe -and ${"$"}pe -ne ${"$"}exe -and (IsF ${"$"}pe)){${"$"}plans+=@{E=${"$"}pe;A=@();L='path-fallback'}}
-            |  function QArgs([string[]]${"$"}arr){@(${"$"}arr|%{if(${"$"}_ -match '[\s"]'){'"'+(${"$"}_ -replace '"','\"')+'"'}else{${"$"}_}})}
+            |  # Quotes for that runtime too: backslashes before a quote or the closing quote are doubled, empty arguments kept.
+            |  function QArgs([string[]]${"$"}arr){@(${"$"}arr|%{if(${"$"}_ -and ${"$"}_ -notmatch '[\s"]'){${"$"}_}else{'"'+((${"$"}_ -replace '(\\*)"','${"$"}1${"$"}1\"') -replace '(\\+)${"$"}','${"$"}1${"$"}1')+'"'}})}
             |  foreach(${"$"}p in ${"$"}plans){
             |    WL ("launch ["+${"$"}p.L+"] "+${"$"}p.E);${"$"}pa=${"$"}p.A
             |    ${"$"}cp=if(${"$"}pa.Count -gt 0){Start-Process ${"$"}p.E -ArgumentList (QArgs ${"$"}pa) -NoNewWindow -PassThru}else{Start-Process ${"$"}p.E -NoNewWindow -PassThru}
@@ -287,10 +320,8 @@ object AhpHostRestart {
     internal fun buildPosixWorkerScript(targetSessionId: String, workingDirectory: String): String {
         val shSid = escapePosixSingleQuoted(targetSessionId)
         val shCwd = escapePosixSingleQuoted(workingDirectory)
-        return """
-            |#!/bin/sh
-            |SID='$shSid'
-            |PREF_CWD='$shCwd'
+        // The values stay out of the trimMargin template (see buildWindowsWorkerScript).
+        return "#!/bin/sh\nSID='$shSid'\nPREF_CWD='$shCwd'\n" + """
             |CH="${"$"}{COPILOT_HOME:-${"$"}HOME/.copilot}"
             |export COPILOT_HOME="${"$"}CH"
             |READY_FILE="${"$"}0.started"
@@ -713,7 +744,7 @@ suspend fun AhpSessionClient.triggerHostRestartViaTerminal(
             }
             "terminal/exited" -> {
                 if (commandSent && !resultSignal.isCompleted) {
-                    val outcome = synchronized(outputLock) { AhpHostRestart.parseMarkerOutcome(outputBuf.toString()) }
+                    val outcome = synchronized(outputLock) { AhpHostRestart.parseMarkerOutcome(outputBuf.toString(), endOfOutput = true) }
                     if (outcome != null) {
                         resultSignal.complete(outcome)
                     } else if (_state.value.phase != ConnectionPhase.CONNECTED) {
@@ -731,21 +762,29 @@ suspend fun AhpSessionClient.triggerHostRestartViaTerminal(
     var terminalCreated = false
     var shouldDisposeTerminal = true
     try {
-        rpcCall(
-            "createTerminal",
-            buildJsonObject {
-                put("channel", uri)
-                putJsonObject("claim") {
-                    put("kind", "client")
-                    put("clientId", clientId)
-                }
-                put("name", "Pilot Host Restart")
-                cleanCwd?.let { put("cwd", toFileUri(it)) }
-                put("cols", 120)
-                put("rows", 24)
-            },
-            timeoutMs = 15_000
-        )
+        try {
+            rpcCall(
+                "createTerminal",
+                buildJsonObject {
+                    put("channel", uri)
+                    putJsonObject("claim") {
+                        put("kind", "client")
+                        put("clientId", clientId)
+                    }
+                    put("name", "Pilot Host Restart")
+                    cleanCwd?.let { put("cwd", toFileUri(it)) }
+                    put("cols", 120)
+                    put("rows", 24)
+                },
+                timeoutMs = 15_000
+            )
+        } catch (e: AhpRpcException) {
+            throw e
+        } catch (e: Throwable) {
+            // Cancelled (chat left, logout) or unanswered: the host may still create the shell, which nobody disposed.
+            terminalCreated = true
+            throw e
+        }
         terminalCreated = true
 
         val buffer = mutableListOf<Pair<Long?, JsonObject>>()
@@ -770,7 +809,7 @@ suspend fun AhpSessionClient.triggerHostRestartViaTerminal(
         val initialOut = synchronized(outputLock) { outputBuf.toString() }
         val isWindows = AhpHostRestart.isWindowsHost(
             platform = platformHint,
-            workingDirectory = cleanCwd,
+            workingDirectory = workingDirectory,
             terminalTitle = observedTitle,
             initialOutput = initialOut
         )
@@ -787,6 +826,7 @@ suspend fun AhpSessionClient.triggerHostRestartViaTerminal(
         }
 
         val outcome = withTimeoutOrNull(12_000L) { resultSignal.await() }
+            ?: synchronized(outputLock) { AhpHostRestart.parseMarkerOutcome(outputBuf.toString(), endOfOutput = true) }
         if (outcome != null) {
             if (outcome.isSuccess) shouldDisposeTerminal = false
             return outcome
