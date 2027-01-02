@@ -66,6 +66,8 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
      * is reported missing and must be re-subscribed) or "snapshot" (fresh snapshots instead of a replay).
      */
     @Volatile var reconnectMode = "replay"
+    /** Emitted on the reconnecting connection before the `reconnect` answer is built (so its seq is within it). */
+    @Volatile var emitBeforeReconnectAnswer: Pair<String, JsonObject>? = null
     /**
      * Like the real host: `reconnect` drops the connection's authentication until the next `authenticate`, and a
      * `reconnect` on a connection left unauthenticated that way reports its session and chat channels missing.
@@ -378,6 +380,7 @@ class FakeAhpHost(val name: String = "fake") : Closeable {
                 val subs = (params["subscriptions"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
                 conn.subscribed.clear()
                 conn.subscribed += subs
+                emitBeforeReconnectAnswer?.let { (ch, action) -> emitBeforeReconnectAnswer = null; emit(ch, action) }
                 val chats = subs.filter { it.startsWith("ahp-chat:") }.toSet()
                 val unauthenticated = reconnectDropsAuth && conn.authDropped
                 if (reconnectDropsAuth) conn.authDropped = true

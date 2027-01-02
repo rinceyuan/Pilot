@@ -1078,6 +1078,12 @@ fun AhpSessionClient.cancelActiveTurn(): Boolean {
     return cancelTurn(activeId)
 }
 
+internal fun turnElapsedMs(startedAt: String?, nowMs: Long = System.currentTimeMillis()): Long {
+    val raw = startedAt?.trim().orEmpty()
+    val startMs = raw.toLongOrNull() ?: runCatching { java.time.Instant.parse(raw).toEpochMilli() }.getOrNull() ?: return 0L
+    return (nowMs - startMs).coerceAtLeast(0L)
+}
+
 /** Dispatches `chat/turnCancelled` for [activeId] in the current chat. */
 fun AhpSessionClient.cancelTurn(activeId: String): Boolean {
     val chatUri = chatUriForUserAction() ?: return false
@@ -1088,6 +1094,8 @@ fun AhpSessionClient.cancelTurn(activeId: String): Boolean {
         putJsonObject("action") {
             put("type", "chat/turnCancelled")
             put("turnId", activeId)
+            // Required by the spec (the producer's own elapsed time); unknown start counts as 0.
+            put("duration", turnElapsedMs(_state.value.turns.firstOrNull { it.id == activeId }?.startedAt))
         }
     }
     val sent = rpcNotify("dispatchAction", params)
@@ -1297,9 +1305,8 @@ fun AhpSessionClient.syncDraftToHost(text: String) {
         put("clientSeq", seq)
         putJsonObject("action") {
             put("type", "chat/draftChanged")
-            if (text.isBlank()) {
-                put("draft", kotlinx.serialization.json.JsonNull)
-            } else {
+            // No draft clears it (the spec's `undefined`; null is not a message).
+            if (text.isNotBlank()) {
                 putJsonObject("draft") {
                     put("text", text)
                     putJsonObject("origin") {

@@ -648,7 +648,7 @@ internal suspend fun AhpSessionClient.tryFastReconnect(
                     closeSocketInternal()
                     return@withLock false
                 }
-                releaseReplayGate(gateToken)
+                releaseReplayGate(gateToken, keepHeld = heldAfterReconnectSnapshots(result))
             }
             else -> {
                 runCatching { ws.close(1000, "unknown reconnect response") }
@@ -1145,6 +1145,24 @@ internal fun AhpSessionClient.saveAfterLargeCatchUp(downloadedChars: Long) {
 private const val LARGE_CATCH_UP_CHARS = 1_000_000L
 
 /** Applies a `reconnect` result of type `snapshot`; false (nothing applied) unless it holds both channels. */
+/**
+ * Live actions held while a `reconnect` answered with full snapshots: those up to a snapshot's fromSeq are already in
+ * it, and applied again they duplicated text (subscribe and the missing-channel path filter the same way).
+ */
+internal fun heldAfterReconnectSnapshots(result: JsonObject): (JsonObject) -> Boolean {
+    val floors = (result["snapshots"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val res = o["resource"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val from = o["fromSeq"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
+        res to from
+    }.toMap()
+    return { held ->
+        val floor = floors[held["channel"]?.jsonPrimitive?.contentOrNull]
+        val seq = held["serverSeq"]?.jsonPrimitive?.longOrNull
+        floor == null || seq == null || seq > floor
+    }
+}
+
 internal fun AhpSessionClient.applyReconnectSnapshots(
     result: JsonObject,
     sessionUri: String,
@@ -2822,7 +2840,11 @@ internal suspend fun AhpSessionClient.tryHotIncrementalReplay(
         currentChatUri = chatUri
 
         val actions = if (appliedSnapshot) null else result["actions"] as? JsonArray
-        releaseReplayGate(gateToken, actions?.mapNotNull { it as? JsonObject }.orEmpty())
+        releaseReplayGate(
+            gateToken,
+            actions?.mapNotNull { it as? JsonObject }.orEmpty(),
+            keepHeld = if (appliedSnapshot) heldAfterReconnectSnapshots(result) else { _ -> true }
+        )
         // The snapshot is the full transcript; a cloud backfill on top would only re-merge the same turns.
         if (appliedSnapshot) markHistorySettled(chatUri)
 

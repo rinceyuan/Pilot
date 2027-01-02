@@ -597,6 +597,21 @@ class FakeHostConnectionTest {
     }
 
     @Test
+    fun liveActionHeldBeforeASnapshotReconnect_isNotAppliedTwice() {
+        val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
+        attach()
+        attach(sessionUri = second.sessionUri)
+        awaitState("on session 2") { it.phase == ConnectionPhase.CONNECTED && text(it, "s2-m") == "second" }
+        host.reconnectMode = "snapshot"
+        // Arrives before the answer, so the snapshot (fromSeq = the host's seq then) already holds it.
+        host.emitBeforeReconnectAnswer = host.chatUri to turnStarted("ghost", "already in the snapshot")
+        attach()
+        awaitState("back on session 1") { it.sessionUri == host.sessionUri && it.phase == ConnectionPhase.CONNECTED }
+        Thread.sleep(500)
+        assertTrue("held action within the snapshot dropped", client.state.value.turns.none { it.id == "ghost" })
+    }
+
+    @Test
     fun sessionSwitchStress_actionsOfTheOtherSessionNeverLeakIn() {
         val second = host.addSession("a-2").also { it.turns += host.turn("s2", "other", "s2-m" to "second") }
         attach()

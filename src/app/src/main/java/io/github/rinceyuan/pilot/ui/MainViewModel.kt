@@ -1842,7 +1842,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 delay(350L)
                 // Switched chats meanwhile: the feedback belongs to the plan's session.
                 if (liveState.value.sessionUri != sessionUri) return@launch
-                sendReply("请按以下意见修改计划：\n$trimmed", sendAsSteering = false)
+                // The composer's images belong to the message being written there, not to this feedback.
+                sendReply("请按以下意见修改计划：\n$trimmed", sendAsSteering = false, attachmentsOverride = emptyList())
             }
         }
     }
@@ -4053,6 +4054,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * kept after it: only an empty draft used to take it back, so a failed send was lost while the toast said it
      * was back in the input.
      */
+    private fun MainUiState.draftsWithout(key: String, text: String): Map<String, String> {
+        val current = draftFor(key)
+        val cleaned = when {
+            current.trim() == text.trim() -> ""
+            current.endsWith("\n$text") -> current.removeSuffix("\n$text")
+            else -> current
+        }
+        return if (cleaned.isBlank()) draftMessages - key else draftMessages + (key to cleaned)
+    }
+
     private fun MainUiState.draftsWithRestored(key: String, text: String): Map<String, String> {
         if (key.isBlank() || text.isBlank()) return draftMessages
         val current = draftFor(key)
@@ -4088,7 +4099,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     deferredSend = DeferredSend(draftKey, liveNow.sessionUri, text, sendAsSteering, attachments),
-                    draftMessages = it.draftMessages - draftKey,
+                    // Only the held text leaves the draft: a band, notification or plan-feedback reply kept the
+                    // message being typed in the composer, and only the held text comes back if it fails.
+                    draftMessages = it.draftsWithout(draftKey, text),
                     pendingImages = if (attachmentsOverride == null) emptyList() else it.pendingImages
                 )
             }
@@ -4235,8 +4248,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun resendIntoRunningTurn(send: io.github.rinceyuan.pilot.data.RetryableSend) {
         val live = liveState.value
         if (live.sessionUri != send.sessionUri) {
-            // Switched away just as the host refused it: the chat is still kept on its socket, queue it there.
-            val steer = send.asSteering ?: _uiState.value.steerByDefault
+            // Switched away just as the host refused it: the chat is still kept on its socket, queue it there. Never as
+            // steering: that chat's pending list is not known here, and a second steering message replaces the first.
+            val steer = false
             val queued = runCatching {
                 ahpClient.queueIntoKeptChat(send.sessionUri, send.text, steer, send.attachments)
             }.getOrDefault(false)
@@ -4750,13 +4764,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { st ->
             val drafts = if (withdrawn == null) st.draftMessages else {
                 val (key, text) = withdrawn
-                val current = st.draftFor(key)
-                val cleaned = when {
-                    current.trim() == text.trim() -> ""
-                    current.endsWith("\n$text") -> current.removeSuffix("\n$text")
-                    else -> current
-                }
-                if (cleaned.isBlank()) st.draftMessages - key else st.draftMessages + (key to cleaned)
+                st.draftsWithout(key, text)
             }
             st.copy(draftMessages = drafts, toastMessage = PENDING_HANDED_OFF_TOAST)
         }

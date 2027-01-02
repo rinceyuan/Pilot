@@ -299,6 +299,9 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
     // client's fast reconnect: every prewarm used to open a brand-new client with the full handshake.
     // Set once the `reconnect` replay itself is under way: a failure after that is the backlog's, not the resume's.
     var replayStarted = false
+    // What the snapshot is as of: live frames after the replay answer are discarded, so stamped at the commit, a
+    // session updated meanwhile (its last events come seconds after it turns idle) looked already caught up.
+    var replayRequestedAtMs = 0L
     suspend fun connectAndReplay(resumeClientId: String?): Triple<JsonObject, Long, String> {
         replayStarted = false
         val clientId = if (resumeClientId != null) {
@@ -326,6 +329,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
             })
         }
         replayStarted = true
+        replayRequestedAtMs = System.currentTimeMillis()
         val reply = probe.rpcCall(
             "reconnect",
             reconnectParams,
@@ -492,7 +496,7 @@ private suspend fun AhpSessionClient.probePinnedSessionSnapshot(
             mcpServers = finalState.mcpServers,
             isOversizedWithoutHistory = false,
             lastServerSeq = finalSeq,
-            cachedAtMs = now
+            cachedAtMs = replayRequestedAtMs.takeIf { it > 0L } ?: now
         )
 
         if (!commitPrewarmedSnapshot(prewarmed, startMemGen, startDiskGen, writeDisk = !unchangedRecently, probeStartedAtMs = startedAtMs)) {
