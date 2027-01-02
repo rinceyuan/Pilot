@@ -441,6 +441,10 @@ class HostExtrasParsingTest {
     fun terminal_detectsUnansweredCursorQuery() {
         assertEquals(2, AhpTerminalParser.cursorQueryCount("\u001B[6nabc\u001B[6n"))
         assertEquals(0, AhpTerminalParser.cursorQueryCount("plain"))
+        // Split across two terminal/data chunks: counted once, with the chunk that completes it.
+        assertEquals(0, AhpTerminalParser.cursorQueriesIn("PS> \u001B[6", precedingOutput = "x"))
+        assertEquals(1, AhpTerminalParser.cursorQueriesIn("n", precedingOutput = "PS> \u001B[6"))
+        assertEquals(1, AhpTerminalParser.cursorQueriesIn("\u001B[6n", precedingOutput = "abc\u001B[6n"))
         assertTrue(AhpTerminalParser.awaitsCursorReply("\u001B[6n"))
         assertFalse(AhpTerminalParser.awaitsCursorReply("\u001B[6nPS C:\\> "))
         assertEquals(

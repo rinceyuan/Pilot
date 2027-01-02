@@ -69,13 +69,14 @@ internal fun AhpSessionClient.handleExtraChannelAction(channel: String, action: 
 
 private fun AhpSessionClient.applyTerminalAction(channel: String, action: JsonObject) {
     val type = action["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+    val outputBefore = _state.value.terminalView.takeIf { it.uri == channel }?.output.orEmpty()
     _state.update { s ->
         if (s.terminalView.uri != channel) s
         else s.copy(terminalView = AhpTerminalParser.reduceTerminal(s.terminalView, action))
     }
     val view = _state.value.terminalView
     if (type == "terminal/data" && view.uri == channel && view.canInput) {
-        val queries = AhpTerminalParser.cursorQueryCount(action["data"]?.jsonPrimitive?.contentOrNull.orEmpty())
+        val queries = AhpTerminalParser.cursorQueriesIn(action["data"]?.jsonPrimitive?.contentOrNull.orEmpty(), outputBefore)
         repeat(queries) { answerCursorQuery(channel) }
     }
     if (type == "terminal/titleChanged" && view.uri == channel && view.pendingCmdCwd != null) {
@@ -497,6 +498,10 @@ internal object AhpTerminalParser {
         }
         return count
     }
+
+    /** Queries in [data], counting one split across the chunk boundary with [precedingOutput] (the shell waits for each reply). */
+    fun cursorQueriesIn(data: String, precedingOutput: String): Int =
+        cursorQueryCount(precedingOutput.takeLast(CURSOR_QUERY.length - 1) + data)
 
     /** True when the last thing the shell printed is an unanswered cursor query. */
     fun awaitsCursorReply(rawOutput: String): Boolean = rawOutput.trimEnd().endsWith(CURSOR_QUERY)
