@@ -1060,10 +1060,13 @@ class AhpSessionClient(
     private var replayGateToken = 0L
 
     /** Returns the token that [releaseReplayGate] / [discardReplayGate] need, so a stale caller cannot end a newer gate. */
-    internal fun openReplayGate(channels: Set<String>): Long = synchronized(replayGateLock) {
-        replayGateQueue.clear()
-        replayGateChannels = channels
-        ++replayGateToken
+    internal fun openReplayGate(channels: Set<String>): Long = synchronized(seqStateLock) {
+        // Under seqStateLock: a live batch checks the gate there right before applying (applyChatActionsBatch).
+        synchronized(replayGateLock) {
+            replayGateQueue.clear()
+            replayGateChannels = channels
+            ++replayGateToken
+        }
     }
 
     /** Applies [replayed] first, then the live actions held since the gate opened, in arrival order. */
@@ -3637,7 +3640,7 @@ class AhpSessionClient(
     /** Turns this phone added optimistically on sending, until the host's start of each is applied. */
     internal val optimisticTurnIds: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
-    private fun applyChatActionsBatch(batch: List<Pair<JsonObject, JsonObject>>) {
+    private fun applyChatActionsBatch(batch: List<Pair<JsonObject, JsonObject>>, fromReplayGate: Boolean = false) {
         if (batch.isEmpty()) return
         val echoed = HashSet<String>()
         val actions = batch.map { (_, a) ->
@@ -3688,6 +3691,15 @@ class AhpSessionClient(
         // skipped it for good (fuzzed: one streamed chunk lost on leaving or re-opening the chat mid-reply).
         var applied = false
         synchronized(seqStateLock) {
+            // A live action that passed the gate check just before a replay opened it: applied now, it lands on the
+            // turns the replay restores and is replayed again (fuzzed: a streamed chunk shown twice when re-opening
+            // the chat mid-reply). Held instead, the replay drops it as one it carries.
+            if (!fromReplayGate && channel != null && channel in replayGateChannels) {
+                val held = synchronized(replayGateLock) {
+                    (channel in replayGateChannels).also { gated -> if (gated) batch.forEach { replayGateQueue += it.first } }
+                }
+                if (held) return
+            }
             _state.update { s ->
                 // Callers check currentChatUri on the socket thread; a session switch can restore another chat's turns
                 // before this update runs, and the action then landed in that chat. The state's own chat decides.
@@ -4167,7 +4179,7 @@ class AhpSessionClient(
         }
 
         if (channel == currentChatUri) {
-            applyChatActionsBatch(listOf(params to action))
+            applyChatActionsBatch(listOf(params to action), fromReplayGate = bypassReplayGate)
         } else if (channel == currentSessionUri) {
             when (actionType) {
                 "session/titleChanged" -> {
