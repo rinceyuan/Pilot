@@ -292,22 +292,30 @@ suspend fun AhpSessionClient.createClientTerminal(cwdPath: String?) {
     val clientId = currentClientId ?: error("尚未连接宿主机")
     val uri = "ahp-terminal:/pilot-${UUID.randomUUID()}"
     val generation = terminalOpenGeneration
-    rpcCall(
-        "createTerminal",
-        buildJsonObject {
-            put("channel", uri)
-            putJsonObject("claim") {
-                put("kind", "client")
-                put("clientId", clientId)
-            }
-            put("name", "Pilot")
-            cwdPath?.takeIf { it.isNotBlank() }?.let { put("cwd", toFileUri(it)) }
-            val (cols, rows) = lastTerminalSize ?: (100 to 32)
-            put("cols", cols)
-            put("rows", rows)
-        },
-        timeoutMs = 15_000
-    )
+    try {
+        rpcCall(
+            "createTerminal",
+            buildJsonObject {
+                put("channel", uri)
+                putJsonObject("claim") {
+                    put("kind", "client")
+                    put("clientId", clientId)
+                }
+                put("name", "Pilot")
+                cwdPath?.takeIf { it.isNotBlank() }?.let { put("cwd", toFileUri(it)) }
+                val (cols, rows) = lastTerminalSize ?: (100 to 32)
+                put("cols", cols)
+                put("rows", rows)
+            },
+            timeoutMs = 15_000
+        )
+    } catch (e: AhpRpcException) {
+        throw e
+    } catch (e: Throwable) {
+        // Cancelled or unanswered: the host may still create the shell, which nobody would dispose (see the restart terminal).
+        runCatching { rpcCall("disposeTerminal", buildJsonObject { put("channel", uri) }, timeoutMs = 10_000) }
+        throw e
+    }
     val winDir = cwdPath?.trim()?.takeIf { Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(it) }?.replace('/', '\\')
     if (terminalOpenGeneration != generation) {
         // The sheet closed while the shell was being created: opening it now would leave an orphan

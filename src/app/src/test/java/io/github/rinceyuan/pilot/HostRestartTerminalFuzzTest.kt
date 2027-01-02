@@ -198,5 +198,34 @@ class HostRestartTerminalFuzzTest {
         host.answerDelay = null
     }
 
+    @Test
+    fun terminalSheetCreateCancelledWhileTheHostCreatesTheShell_disposesIt() {
+        repeat(10) { seed ->
+            val rnd = Random(seed)
+            val createDelay = rnd.nextLong(300, 600)
+            val cancelAfter = rnd.nextLong(100, createDelay - 100)
+            host.createdTerminals.clear()
+            host.received.clear()
+            host.answerDelay = { method, _ -> if (method == "createTerminal") createDelay else null }
+            runBlocking {
+                val job = launch(Dispatchers.Default) { client.createClientTerminal("C:\\work") }
+                delay(cancelAfter)
+                job.cancelAndJoin()
+            }
+            val created = host.createdTerminals.keys.toList()
+            val ctx = "seed=$seed create=${createDelay}ms cancel=${cancelAfter}ms created=$created"
+            assertEquals("$ctx: the host created one shell", 1, created.size)
+            for (channel in created) {
+                assertTrue("$ctx: $channel never disposed", waitFor(2_000) {
+                    host.received.any {
+                        it["method"]?.jsonPrimitive?.contentOrNull == "disposeTerminal" &&
+                            (it["params"] as? JsonObject)?.let(::channelOf) == channel
+                    }
+                })
+            }
+        }
+        host.answerDelay = null
+    }
+
     private fun String.esc() = replace("\u001B", "\\e").replace("\r", "\\r").replace("\n", "\\n")
 }
