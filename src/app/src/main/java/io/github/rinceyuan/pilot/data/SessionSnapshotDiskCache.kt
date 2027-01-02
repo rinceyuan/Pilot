@@ -79,7 +79,9 @@ class SessionSnapshotDiskCache internal constructor(
             val (turns, toolChars, mdChars) = level
             val previewOnly = index == levels.lastIndex && index > 0
             val dto = toDiskDto(snapshot, turns, toolChars, mdChars)
-                .let { if (previewOnly) it.copy(lastServerSeq = 0L, completeAtMs = 0L) else it }
+                // Marked trimmed too: with few turns nothing else showed the cut, and a saved cloud history (no seq to
+                // drop) was reused as the chat's full history with its answers cut off.
+                .let { if (previewOnly) it.copy(lastServerSeq = 0L, completeAtMs = 0L, turnsNextCursor = TRIMMED_HISTORY_CURSOR) else it }
             val plaintext = runCatching { json.encodeToString(dto) }
                 .getOrNull() ?: return
             val encrypted = activeCipher.encrypt(plaintext) ?: return
@@ -105,7 +107,7 @@ class SessionSnapshotDiskCache internal constructor(
                     tmp.delete()
                 }
                 target.setLastModified(System.currentTimeMillis())
-                enforceDiskBudgetLocked()
+                enforceDiskBudgetLocked(keep = target)
             }.onFailure { err ->
                 runCatching { Log.w(TAG, "Failed to persist session snapshot: ${err.message}") }
             }
@@ -167,9 +169,11 @@ class SessionSnapshotDiskCache internal constructor(
         }
     }
 
-    private fun enforceDiskBudgetLocked() {
+    private fun enforceDiskBudgetLocked(keep: File) {
+        // The file just written goes last whatever its time: saved within the same millisecond as an older one (a
+        // burst of saves), it could sort first and be deleted in place of the older.
         val files = cacheDir.listFiles { f -> f.isFile && f.name.endsWith(FILE_EXT) }
-            ?.sortedBy { it.lastModified() }
+            ?.sortedWith(compareBy<File> { it == keep }.thenBy { it.lastModified() })
             ?.toMutableList()
             ?: return
 
@@ -208,7 +212,8 @@ class SessionSnapshotDiskCache internal constructor(
                 durationMs = turn.durationMs,
                 isInternal = turn.isInternal,
                 attachmentLabels = turn.attachmentLabels.take(10),
-                isActive = turn.isActive
+                isActive = turn.isActive,
+                isResumable = turn.isResumable
             )
         }
         return PersistedSessionSnapshotDto(
@@ -256,6 +261,9 @@ class SessionSnapshotDiskCache internal constructor(
             intention = truncateText(part.intention, 512),
             input = truncateText(part.input, maxToolChars),
             output = truncateText(part.output, maxToolChars),
+            // The output is cut here; its resource link is what still loads it in full ("加载完整输出").
+            outputResourceUri = part.outputResourceUri,
+            outputSizeHint = part.outputSizeHint,
             inlineDiff = truncateText(part.inlineDiff, maxToolChars),
             subagentSummary = truncateText(part.subagentSummary, maxToolChars),
             status = part.status.name
@@ -281,7 +289,8 @@ class SessionSnapshotDiskCache internal constructor(
                 state = t.state,
                 durationMs = t.durationMs,
                 isInternal = t.isInternal,
-                attachmentLabels = t.attachmentLabels
+                attachmentLabels = t.attachmentLabels,
+                isResumable = t.isResumable
             )
         }
         return CachedSessionSnapshot(
@@ -328,6 +337,8 @@ class SessionSnapshotDiskCache internal constructor(
                 intention = p.intention,
                 input = p.input,
                 output = p.output,
+                outputResourceUri = p.outputResourceUri,
+                outputSizeHint = p.outputSizeHint,
                 inlineDiff = p.inlineDiff,
                 subagentSummary = p.subagentSummary,
                 status = status
@@ -379,7 +390,9 @@ class SessionSnapshotDiskCache internal constructor(
 
         internal fun truncateText(text: String, maxChars: Int): String {
             if (text.length <= maxChars) return text
-            val keep = (maxChars - TRUNCATION_SUFFIX.length).coerceAtLeast(0)
+            var keep = (maxChars - TRUNCATION_SUFFIX.length).coerceAtLeast(0)
+            // Never between the two halves of an emoji: the lone half was saved as "?" (UTF-8 has no code for it).
+            if (keep > 0 && text[keep - 1].isHighSurrogate() && text[keep].isLowSurrogate()) keep--
             return text.substring(0, keep) + TRUNCATION_SUFFIX
         }
 
@@ -428,7 +441,8 @@ internal data class PersistedChatTurnDto(
     val durationMs: Long? = null,
     val isInternal: Boolean = false,
     val attachmentLabels: List<String> = emptyList(),
-    val isActive: Boolean = false
+    val isActive: Boolean = false,
+    val isResumable: Boolean = false
 )
 
 @Serializable
@@ -441,6 +455,8 @@ internal data class PersistedChatPartDto(
     val intention: String = "",
     val input: String = "",
     val output: String = "",
+    val outputResourceUri: String? = null,
+    val outputSizeHint: Long? = null,
     val inlineDiff: String = "",
     val subagentSummary: String = "",
     val status: String = ""

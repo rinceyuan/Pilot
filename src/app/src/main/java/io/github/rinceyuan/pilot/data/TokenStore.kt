@@ -117,17 +117,23 @@ class TokenStore internal constructor(
             savedAtEpochMs = 0L
         )
         runCatching {
-            // Skip the disk write when nothing visible changed since the last save
+            // Skip the disk write when nothing visible changed since the last save, and that save is still the one
+            // stored: the background worker's store (another instance) writes its own snapshot in between, and a
+            // skipped save left the worker's version there for the next cold start.
             val fingerprint = snapshotJson.encodeToString(content).hashCode()
-            if (fingerprint == lastDashboardSnapshotFingerprint) return@runCatching
+            val last = lastDashboardSnapshot
+            if (last != null && fingerprint == last.first && prefs.getString(KEY_DASHBOARD_SNAPSHOT, null) == last.second) {
+                return@runCatching
+            }
             val encoded = snapshotJson.encodeToString(content.copy(savedAtEpochMs = System.currentTimeMillis()))
             prefs.edit { putString(KEY_DASHBOARD_SNAPSHOT, encoded) }
-            lastDashboardSnapshotFingerprint = fingerprint
+            lastDashboardSnapshot = fingerprint to encoded
         }
     }
 
+    /** Fingerprint of the last saved content and the exact string written for it. */
     @Volatile
-    private var lastDashboardSnapshotFingerprint: Int? = null
+    private var lastDashboardSnapshot: Pair<Int, String>? = null
 
     fun getDisposedSessions(): Map<String, String> {
         val raw = prefs.getString("disposed_sessions", null).orEmpty()
@@ -192,7 +198,8 @@ class TokenStore internal constructor(
     var hiddenLearnedPhrases: Set<String>
         get() = prefs.getString("hidden_learned_phrases_v1", null)
             ?.lineSequence()?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet().orEmpty()
-        set(value) = prefs.edit { putString("hidden_learned_phrases_v1", value.take(200).joinToString("\n")) }
+        // The newest 200: callers append the one just hidden, which take(200) dropped once 200 were kept.
+        set(value) = prefs.edit { putString("hidden_learned_phrases_v1", value.toList().takeLast(200).joinToString("\n")) }
 
     fun resetQuickPhrases(): List<String> {
         prefs.edit { remove("custom_quick_phrases") }
@@ -804,7 +811,7 @@ class TokenStore internal constructor(
     }
 
     fun clearCacheOnly() {
-        lastDashboardSnapshotFingerprint = null
+        lastDashboardSnapshot = null
         prefs.edit {
             remove(KEY_DASHBOARD_SNAPSHOT)
             remove(KEY_OVERSIZED_CHAT_URIS)
@@ -871,7 +878,7 @@ class TokenStore internal constructor(
 
     fun clear() {
         memoryOnlyToken = null
-        lastDashboardSnapshotFingerprint = null
+        lastDashboardSnapshot = null
         prefs.edit { clear() }
     }
 

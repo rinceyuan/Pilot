@@ -1531,12 +1531,18 @@ private fun parseHistoryInstant(raw: String): java.time.Instant? =
 
 internal fun cloudHistoryCacheKey(chatUri: String) = "cloud-history:$chatUri"
 
+/**
+ * Cloud-history saves run one at a time, in the order they were requested. Each one merges with the copy on disk; run
+ * side by side, a later save read the disk before an earlier, longer one had written and then replaced it (its newer
+ * ticket wins), so the older turns the earlier one kept were lost (fuzz).
+ */
+private val cloudHistoryPersistDispatcher = kotlinx.coroutines.Dispatchers.IO.limitedParallelism(1)
+
 /** Saves the newest turns of a merged cloud history so the next open (or a restart) does not download it again. */
 internal fun AhpSessionClient.persistCloudHistory(chatUri: String, turns: List<io.github.rinceyuan.pilot.data.ChatTurn>) {
     val cache = cloudHistoryDiskCache ?: return
     if (turns.isEmpty()) return
     val key = cloudHistoryCacheKey(chatUri)
-    val generation = cache.writeGeneration(key)
     // A running turn is saved cut off: such a copy still serves older turns, but its time must not vouch for it
     // being complete (the bypass reuses a copy saved after the chat's modifiedAt, which a running turn leaves).
     val running = turns.any { it.isActive }
@@ -1550,12 +1556,16 @@ internal fun AhpSessionClient.persistCloudHistory(chatUri: String, turns: List<i
         isOversizedWithoutHistory = false,
         cachedAtMs = if (running) 0L else System.currentTimeMillis()
     )
-    backfillScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-        runCatching {
-            // Never shrinks: a list saved from a screen holding fewer turns (device: 49 saved turns replaced by the 25
-            // on screen) keeps the saved ones before its first turn.
-            val saved = cache.load(key)?.turns.orEmpty()
-            cache.save(snapshot.copy(turns = keepOlderSavedTurns(saved, snapshot.turns, CLOUD_HISTORY_DISK_TURNS)), generation)
+    // Ticket and queue position taken together: the queue order is the ticket order.
+    synchronized(cache) {
+        val generation = cache.writeGeneration(key)
+        backfillScope.launch(cloudHistoryPersistDispatcher) {
+            runCatching {
+                // Never shrinks: a list saved from a screen holding fewer turns (device: 49 saved turns replaced by the
+                // 25 on screen) keeps the saved ones before its first turn.
+                val saved = cache.load(key)?.turns.orEmpty()
+                cache.save(snapshot.copy(turns = keepOlderSavedTurns(saved, snapshot.turns, CLOUD_HISTORY_DISK_TURNS)), generation)
+            }
         }
     }
 }

@@ -121,6 +121,11 @@ internal fun evaluatePinnedBackgroundRefresh(
     // Sessions this check did not evaluate (pinned only on this phone, or past the background cap) keep their entry:
     // dropped, the app's alert for them was cancelled and its badge lost although nothing about them was known.
     // One no longer listed or pinned (archived or deleted elsewhere, unpinned) is gone and its alert with it.
+    // Their last observed state stays too: dropped, the next check that evaluates them seeded its baseline from the
+    // dashboard snapshot this check saves (already finished), and their completion was never alerted.
+    for ((id, state) in previousObservedStates) {
+        if (id !in pinnedIds && id in stillPinnedIds) updatedStates[id] = state
+    }
     val carried = previousPendingAttention.filterKeys { it !in pinnedIds && it in stillPinnedIds }
     return PinnedBackgroundRefreshOutcome(
         updatedObservedStates = updatedStates,
