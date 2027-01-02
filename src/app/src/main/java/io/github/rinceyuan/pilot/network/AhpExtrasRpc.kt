@@ -158,12 +158,13 @@ internal object AhpExtrasParser {
 
     /** Error text of a `chat/turnError` / `chat/error` action, wherever the host placed it. */
     fun turnErrorMessage(action: JsonObject): String? {
+        // Never throws: a message of another shape made the whole chat/error fail, so the turn never ended.
         val partObj = action["part"] as? JsonObject
-        return (partObj?.get("error") as? JsonObject)?.get("message")?.jsonPrimitive?.contentOrNull
-            ?: (action["error"] as? JsonObject)?.get("message")?.jsonPrimitive?.contentOrNull
-            ?: partObj?.get("message")?.jsonPrimitive?.contentOrNull
-            ?: partObj?.get("content")?.jsonPrimitive?.contentOrNull
-            ?: action["message"]?.jsonPrimitive?.contentOrNull
+        return (partObj?.get("error") as? JsonObject)?.get("message").textOrMarkdown()
+            ?: (action["error"] as? JsonObject)?.get("message").textOrMarkdown()
+            ?: partObj?.get("message").textOrMarkdown()
+            ?: partObj?.get("content").textOrMarkdown()
+            ?: action["message"].textOrMarkdown()
     }
 
     // Host turn-admission failures where the sender's credentials were not bound to the turn (runtime.node).

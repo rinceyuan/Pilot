@@ -390,6 +390,7 @@ enum class ToolCallStatus {
     CANCELLED
 }
 
+@Serializable
 data class ToolConfirmationOption(
     val id: String,
     val label: String,
@@ -409,6 +410,7 @@ data class ToolConfirmationOption(
         }
 }
 
+@Serializable
 data class ChatInputOption(
     val id: String,
     val label: String,
@@ -416,6 +418,7 @@ data class ChatInputOption(
     val recommended: Boolean = false
 )
 
+@Serializable
 data class ChatInputQuestion(
     val id: String,
     val title: String = "",
@@ -514,6 +517,7 @@ fun inputRequestReplyHint(request: ChatInputRequest): String? {
     }
 }
 
+@Serializable
 data class ChatInputRequest(
     val id: String,
     val message: String = "",
@@ -555,7 +559,9 @@ sealed interface ChatPart {
         val status: ToolCallStatus = ToolCallStatus.RUNNING,
         val confirmationTitle: String = "",
         val confirmationOptions: List<ToolConfirmationOption> = emptyList(),
-        val authDescription: String = ""
+        val authDescription: String = "",
+        /** The result awaiting confirmation (PENDING_RESULT_CONFIRMATION) reports failure: approved, it is FAILED. */
+        val resultFailed: Boolean = false
     ) : ChatPart
 
     data class InputRequest(
@@ -707,6 +713,7 @@ data class McpServerInfo(
     val status: String
 )
 
+@Serializable
 data class PendingChatMessage(
     val id: String,
     val kind: String = "queued",

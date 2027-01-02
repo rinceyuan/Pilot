@@ -473,7 +473,11 @@ object AhpParser {
         val attachmentLabels = extractAttachmentLabels(msgObj?.get("attachments") as? JsonArray)
 
         val partsArr = (obj["responseParts"] as? JsonArray) ?: (obj["parts"] as? JsonArray)
-        val parts = partsArr?.mapNotNull { (it as? JsonObject)?.let(::parsePart) }.orEmpty()
+        val parts = ArrayList<ChatPart>()
+        partsArr?.forEach { el ->
+            val partObj = el as? JsonObject ?: return@forEach
+            parsePart(partObj, idlessPartId(id, partObj, parts.size))?.let(parts::add)
+        }
         val lastRawPart = partsArr?.lastOrNull() as? JsonObject
         val isResumable = state == "error" &&
             lastRawPart?.get("kind")?.primOrNull?.contentOrNull == "error" &&
@@ -497,9 +501,20 @@ object AhpParser {
         )
     }
 
-    fun parsePart(obj: JsonObject): ChatPart? {
+    /**
+     * Id of a response part the protocol gives none (error, systemNotification, contentRef): its kind and position
+     * in the turn, the same whether the part came from the snapshot or a live action (chat/error appends
+     * `<turn>-err-<index>`). A random id differed between the two, so merging the cloud history into the live turn
+     * (by part id) listed such a part twice, and every re-parse replaced it.
+     */
+    internal fun idlessPartId(turnId: String, part: JsonObject, index: Int): String? {
+        val kind = part["kind"]?.primOrNull?.contentOrNull ?: return null
+        return if (kind == "error") "$turnId-err-$index" else "$turnId-$kind-$index"
+    }
+
+    fun parsePart(obj: JsonObject, fallbackId: String? = null): ChatPart? {
         val kind = obj["kind"]?.primOrNull?.contentOrNull ?: return null
-        val id = obj["id"]?.primOrNull?.contentOrNull ?: "$kind-${System.nanoTime()}"
+        val id = obj["id"]?.primOrNull?.contentOrNull ?: fallbackId ?: "$kind-${System.nanoTime()}"
         return when (kind) {
             "markdown", "text" -> ChatPart.Markdown(
                 id = id,
@@ -517,8 +532,10 @@ object AhpParser {
                 val tc = obj["toolCall"] as? JsonObject ?: obj
                 val callId = tc["toolCallId"]?.primOrNull?.contentOrNull ?: id
                 val toolName = tc["toolName"]?.primOrNull?.contentOrNull ?: "tool"
-                val displayName = tc["displayName"].textOrMarkdown()
-                    ?: tc["invocationMessage"].textOrMarkdown()
+                // The invocation message replaces the provisional display name, as live actions do (toolCallReady /
+                // toolCallDelta carry it): preferring displayName renamed every tool card on re-subscribe.
+                val displayName = tc["invocationMessage"].textOrMarkdown()?.takeIf { it.isNotBlank() }
+                    ?: tc["displayName"].textOrMarkdown()
                     ?: toolName
                 val intention = tc["intention"]?.primOrNull?.contentOrNull.orEmpty()
                 val isTaskComplete = toolName == "task_complete" ||
@@ -526,7 +543,9 @@ object AhpParser {
                     displayName.equals("Marking task complete", ignoreCase = true)
                 val inputLimit = if (isTaskComplete) 16000 else 2000
                 val outputLimit = if (isTaskComplete) 16000 else 3000
-                val input = (tc["toolInput"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.contentOrNull?.take(inputLimit).orEmpty()
+                // A streaming tool call has only the parameters received so far (chat/toolCallDelta).
+                val input = ((tc["toolInput"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.contentOrNull
+                    ?: tc["partialInput"]?.primOrNull?.contentOrNull)?.take(inputLimit).orEmpty()
                 val statusStr = tc["status"]?.primOrNull?.contentOrNull.orEmpty()
                 val success = tc["success"]?.primOrNull?.booleanOrNull
                 val confirmationTitle = tc["confirmationTitle"].textOrMarkdown().orEmpty()
@@ -539,13 +558,16 @@ object AhpParser {
                     ?: ""
                 val status = parseToolCallStatus(statusStr, success)
                 val rich = extractRichToolOutput(tc["content"], maxChars = outputLimit)
+                // A failed result's `error` (ToolCallResult fields are spread onto the state), as chat/toolCallComplete
+                // shows it live.
+                val resultError = tc["error"]?.let { (it as? JsonObject)?.get("message") ?: it }.textOrMarkdown()
                 ChatPart.ToolCall(
                     id = callId,
                     toolName = toolName,
                     displayName = displayName,
                     intention = intention,
                     input = input,
-                    output = rich.text,
+                    output = rich.text.ifBlank { resultError.orEmpty() },
                     outputResourceUri = rich.resourceUri,
                     outputSizeHint = rich.sizeHint,
                     inlineDiff = rich.inlineDiff,
@@ -553,7 +575,8 @@ object AhpParser {
                     status = status,
                     confirmationTitle = confirmationTitle,
                     confirmationOptions = confirmationOptions,
-                    authDescription = authDesc
+                    authDescription = authDesc,
+                    resultFailed = status == ToolCallStatus.PENDING_RESULT_CONFIRMATION && success == false
                 )
             }
             "inputRequest" -> {
@@ -1054,6 +1077,12 @@ object AhpParser {
         }.orEmpty()
 
         val answersSummary = formatInputAnswersSummary(obj["answers"] as? JsonObject)
+        // While the request is open, `answers` holds the drafts clients synced (chat/inputAnswerChanged).
+        val drafts = if (response.isNullOrBlank()) {
+            (obj["answers"] as? JsonObject)?.entries
+                ?.mapNotNull { (qId, v) -> formatSingleInputAnswer(v)?.let { qId to it } }
+                ?.toMap().orEmpty()
+        } else emptyMap()
         val allowsPlanRejectionFeedback = ((obj["_meta"] as? JsonObject)
             ?.get("copilot.planRejectionFeedback") as? JsonObject)
             ?.get("available")?.primOrNull?.booleanOrNull == true
@@ -1064,7 +1093,8 @@ object AhpParser {
             questions = questions,
             response = response,
             submittedSummary = answersSummary,
-            allowsPlanRejectionFeedback = allowsPlanRejectionFeedback
+            allowsPlanRejectionFeedback = allowsPlanRejectionFeedback,
+            draftAnswers = drafts
         )
     }
 

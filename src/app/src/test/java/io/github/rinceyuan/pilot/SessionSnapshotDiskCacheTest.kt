@@ -117,6 +117,105 @@ class SessionSnapshotDiskCacheTest {
         assertEquals(3, restored.turns[0].parts.size)
     }
 
+    private fun kotlin.random.Random.turns(): List<ChatTurn> {
+        fun s(prefix: String) = if (nextInt(4) == 0) "" else "$prefix ${listOf("ü", "🚀", "\"q\"", "\\", "\n", "混合")[nextInt(6)]}${nextInt(99)}"
+        fun sn(prefix: String) = if (nextBoolean()) null else s(prefix)
+        return List(1 + nextInt(5)) { t ->
+            val state = listOf(null, "complete", "cancelled", "error")[nextInt(4)]
+            ChatTurn(
+                id = "t$t", startedAt = sn("2026"), userText = s("user"), modelId = sn("model"),
+                modelReasoningEffort = sn("effort"), modelContextTier = sn("tier"), modelProviderId = sn("provider"),
+                isActive = state == null, state = state, durationMs = if (nextBoolean()) nextLong(0, 99_999) else null,
+                isInternal = nextInt(5) == 0, attachmentLabels = List(nextInt(3)) { s("file") },
+                isResumable = state == "error" && nextBoolean(),
+                parts = List(nextInt(6)) { p ->
+                    when (nextInt(4)) {
+                        0 -> ChatPart.Markdown("t$t-m$p", s("md"))
+                        1 -> ChatPart.Reasoning("t$t-r$p", s("rs"))
+                        2 -> ChatPart.ToolCall(
+                            id = "t$t-c$p", toolName = "bash", displayName = "Run ${nextInt(9)} ü", intention = s("why"),
+                            input = s("{in}"), output = s("out"), outputResourceUri = if (nextBoolean()) "ahp-content:/o$p" else null,
+                            outputSizeHint = if (nextBoolean()) nextLong(1, 1L shl 40) else null, inlineDiff = s("@@"),
+                            subagentSummary = s("agent"), status = ToolCallStatus.entries[nextInt(ToolCallStatus.entries.size)],
+                            confirmationTitle = s("Run in terminal"),
+                            confirmationOptions = List(nextInt(3)) { o ->
+                                io.github.rinceyuan.pilot.data.ToolConfirmationOption("o$o", s("Allow"), listOf("", "approve", "deny")[nextInt(3)], if (nextBoolean()) o.toLong() else null)
+                            },
+                            authDescription = s("auth"), resultFailed = nextBoolean()
+                        )
+                        else -> ChatPart.InputRequest(
+                            "t$t-i$p",
+                            io.github.rinceyuan.pilot.data.ChatInputRequest(
+                                id = "t$t-i$p", message = s("ask"), url = sn("https://x"),
+                                questions = List(nextInt(3)) { q ->
+                                    io.github.rinceyuan.pilot.data.ChatInputQuestion(
+                                        id = "q$q", title = s("title"), message = s("msg"), required = nextBoolean(),
+                                        kind = listOf("text", "single-select", "multi-select", "boolean", "number")[nextInt(5)],
+                                        options = List(nextInt(3)) { o -> io.github.rinceyuan.pilot.data.ChatInputOption("o$o", s("label"), s("desc"), nextBoolean()) },
+                                        allowFreeformInput = nextBoolean(), defaultText = sn("def"),
+                                        defaultBool = if (nextBoolean()) nextBoolean() else null, defaultNumber = sn("1"),
+                                        min = if (nextBoolean()) nextLong(-9, 9) else null, max = if (nextBoolean()) nextLong(10, 99) else null
+                                    )
+                                },
+                                response = listOf(null, "accept", "decline", "cancel")[nextInt(4)], submittedSummary = sn("answered"),
+                                allowsPlanRejectionFeedback = nextBoolean(),
+                                draftAnswers = (0 until nextInt(3)).associate { "q$it" to s("draft") }
+                            )
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    /**
+     * A cached snapshot is what a hot replay continues from after an app restart (only actions after its seq are
+     * replayed), so what the chat showed must come back from disk: an open question, the offered approval options,
+     * the resume button of a resumable error, the full-output link of a long result, the queued messages.
+     */
+    @Test
+    fun savedSnapshot_readsBackWhatTheChatShowed() {
+        val dir = tempFolder.newFolder("cache-roundtrip")
+        val cache = SessionSnapshotDiskCache(cacheDir = dir, cipher = FakeAeadCipher())
+        val seeds = System.getenv("PILOT_FUZZ_SEEDS")?.toLongOrNull() ?: 200L
+        for (seed in 0L until seeds) {
+            val rnd = kotlin.random.Random(seed)
+            val turns = rnd.turns()
+            val pending = List(rnd.nextInt(3)) { io.github.rinceyuan.pilot.data.PendingChatMessage("p$it", if (it == 0 && rnd.nextBoolean()) "steering" else "queued", "msg $it ✓") }
+            val uri = "ahp-session:/rt$seed"
+            cache.save(makeSnapshot(uri, turns, lastServerSeq = 1L + seed).copy(pendingMessages = pending))
+            val restored = cache.load(uri)
+            assertNotNull("seed $seed", restored)
+            // isLoadingFullOutput is transient UI state; nothing sets it in these turns.
+            assertEquals("seed $seed", turns, restored!!.turns)
+            assertEquals("seed $seed", pending, restored.pendingMessages)
+        }
+    }
+
+    @Test
+    fun openQuestionApprovalOptionsAndResumableError_surviveTheDiskCache() {
+        val dir = tempFolder.newFolder("cache-open")
+        val cache = SessionSnapshotDiskCache(cacheDir = dir, cipher = FakeAeadCipher())
+        val question = ChatPart.InputRequest("r1", io.github.rinceyuan.pilot.data.ChatInputRequest(
+            id = "r1", message = "Which branch?",
+            questions = listOf(io.github.rinceyuan.pilot.data.ChatInputQuestion(id = "q1", kind = "single-select",
+                options = listOf(io.github.rinceyuan.pilot.data.ChatInputOption("main", "main")))),
+            draftAnswers = mapOf("q1" to "main")
+        ))
+        val approval = ChatPart.ToolCall(
+            id = "c1", toolName = "bash", displayName = "Run", status = ToolCallStatus.PENDING_CONFIRMATION,
+            confirmationTitle = "Run in terminal",
+            confirmationOptions = listOf(io.github.rinceyuan.pilot.data.ToolConfirmationOption("session", "Allow for session", "approve", 1L)),
+            outputResourceUri = "ahp-content:/full", outputSizeHint = 123_456L
+        )
+        val turns = listOf(
+            ChatTurn(id = "t0", state = "error", isResumable = true),
+            ChatTurn(id = "t1", isActive = true, parts = listOf(approval, question))
+        )
+        cache.save(makeSnapshot("ahp-session:/open", turns, lastServerSeq = 77L))
+        assertEquals(turns, cache.load("ahp-session:/open")!!.turns)
+    }
+
     @Test
     fun runningTurn_staysRunningOnlyWhenTheSnapshotCanBeReplayed() {
         val dir = tempFolder.newFolder("cache-active")

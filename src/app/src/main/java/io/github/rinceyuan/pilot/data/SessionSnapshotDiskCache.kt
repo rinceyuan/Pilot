@@ -225,6 +225,7 @@ class SessionSnapshotDiskCache internal constructor(
             sessionTitle = snapshot.sessionTitle,
             workingDirectory = snapshot.workingDirectory,
             turns = trimmedTurns,
+            pendingMessages = snapshot.pendingMessages,
             // Dropped turns cannot come back through replay, and the host cursor points before the original
             // oldest turn; mark the history as trimmed so "load older" reloads it in full instead.
             turnsNextCursor = if (snapshot.turns.size > maxTurns) TRIMMED_HISTORY_CURSOR else snapshot.turnsNextCursor,
@@ -266,9 +267,15 @@ class SessionSnapshotDiskCache internal constructor(
             outputSizeHint = part.outputSizeHint,
             inlineDiff = truncateText(part.inlineDiff, maxToolChars),
             subagentSummary = truncateText(part.subagentSummary, maxToolChars),
-            status = part.status.name
+            status = part.status.name,
+            confirmationTitle = part.confirmationTitle,
+            confirmationOptions = part.confirmationOptions,
+            authDescription = part.authDescription,
+            resultFailed = part.resultFailed
         )
-        is ChatPart.InputRequest -> null // Transient interactive prompts are re-synced live from host
+        // A hot replay after a restart only brings actions after the cached seq: a question asked before it
+        // (and its answer state) comes from here or not at all.
+        is ChatPart.InputRequest -> PersistedChatPartDto(kind = "input", id = part.id, request = part.request)
     }
 
     private fun fromDiskDto(dto: PersistedSessionSnapshotDto): CachedSessionSnapshot {
@@ -302,7 +309,7 @@ class SessionSnapshotDiskCache internal constructor(
             workingDirectory = dto.workingDirectory,
             turns = turns,
             turnsNextCursor = dto.turnsNextCursor,
-            pendingMessages = emptyList(),
+            pendingMessages = dto.pendingMessages,
             selectedModelId = dto.selectedModelId,
             selectedReasoningEffort = dto.selectedReasoningEffort,
             selectedContextTier = dto.selectedContextTier,
@@ -341,9 +348,14 @@ class SessionSnapshotDiskCache internal constructor(
                 outputSizeHint = p.outputSizeHint,
                 inlineDiff = p.inlineDiff,
                 subagentSummary = p.subagentSummary,
-                status = status
+                status = status,
+                confirmationTitle = p.confirmationTitle,
+                confirmationOptions = p.confirmationOptions,
+                authDescription = p.authDescription,
+                resultFailed = p.resultFailed
             )
         }
+        "input" -> p.request?.let { ChatPart.InputRequest(id = p.id, request = it) }
         else -> null
     }
 
@@ -413,6 +425,7 @@ internal data class PersistedSessionSnapshotDto(
     val sessionTitle: String = "",
     val workingDirectory: String = "",
     val turns: List<PersistedChatTurnDto> = emptyList(),
+    val pendingMessages: List<PendingChatMessage> = emptyList(),
     val turnsNextCursor: String? = null,
     val selectedModelId: String? = null,
     val selectedReasoningEffort: String? = null,
@@ -459,7 +472,12 @@ internal data class PersistedChatPartDto(
     val outputSizeHint: Long? = null,
     val inlineDiff: String = "",
     val subagentSummary: String = "",
-    val status: String = ""
+    val status: String = "",
+    val confirmationTitle: String = "",
+    val confirmationOptions: List<ToolConfirmationOption> = emptyList(),
+    val authDescription: String = "",
+    val resultFailed: Boolean = false,
+    val request: ChatInputRequest? = null
 )
 
 /** turnsNextCursor of a cached snapshot whose oldest turns were trimmed; never sent to the host. */

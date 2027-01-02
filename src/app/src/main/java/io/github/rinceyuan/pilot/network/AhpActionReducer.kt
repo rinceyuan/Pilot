@@ -263,8 +263,8 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
         "chat/responsePart" -> {
             val id = turnId ?: turns.lastOrNull()?.id ?: return turns
             val partObj = action["part"] as? JsonObject ?: return turns
-            val parsed = parsePart(partObj) ?: return turns
             updateTurn(turns, id) { turn ->
+                val parsed = parsePart(partObj, idlessPartId(id, partObj, turn.parts.size)) ?: return@updateTurn turn
                 val existingPartIdx = turn.parts.indexOfFirst { it.id == parsed.id }
                 val newParts = if (existingPartIdx >= 0) {
                     turn.parts.toMutableList().also { it[existingPartIdx] = parsed }
@@ -405,7 +405,8 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                         subagentSummary = if (rich.subagentSummary.isNotBlank()) rich.subagentSummary else old.subagentSummary,
                         status = resolvedStatus,
                         confirmationTitle = confirmationTitle ?: old.confirmationTitle,
-                        confirmationOptions = if (parsedOptions.isNotEmpty()) parsedOptions else old.confirmationOptions
+                        confirmationOptions = if (parsedOptions.isNotEmpty()) parsedOptions else old.confirmationOptions,
+                        resultFailed = if (type == "chat/toolCallComplete") requiresResultConfirmation && success == false else old.resultFailed
                     )
                 } else {
                     val isTaskComplete = toolName == "task_complete" ||
@@ -430,7 +431,8 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                             subagentSummary = rich.subagentSummary,
                             status = settledIfTurnEnded(turn, newStatus),
                             confirmationTitle = confirmationTitle.orEmpty(),
-                            confirmationOptions = parsedOptions
+                            confirmationOptions = parsedOptions,
+                            resultFailed = type == "chat/toolCallComplete" && requiresResultConfirmation && success == false
                         )
                     )
                 }
@@ -465,11 +467,15 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
             val id = turnId ?: turns.lastOrNull()?.id ?: return turns
             val callId = action["toolCallId"]?.primOrNull?.contentOrNull ?: return turns
             val approved = action["approved"]?.primOrNull?.booleanOrNull ?: true
-            val nextStatus = if (approved) ToolCallStatus.COMPLETED else ToolCallStatus.CANCELLED
             updateTurn(turns, id, createIfMissing = false) { turn ->
                 val parts = turn.parts.map { part ->
                     if (part is ChatPart.ToolCall && part.id == callId && part.status !in TOOL_ENDED_STATUSES) {
-                        part.copy(status = nextStatus)
+                        // An approved failed result stays a failure (the host keeps `success: false`).
+                        part.copy(status = when {
+                            !approved -> ToolCallStatus.CANCELLED
+                            part.resultFailed -> ToolCallStatus.FAILED
+                            else -> ToolCallStatus.COMPLETED
+                        }, resultFailed = false)
                     } else part
                 }
                 turn.copy(parts = parts)
@@ -524,7 +530,9 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                 ?: turns.lastOrNull { it.isActive }?.id
                 ?: turns.lastOrNull()?.id
                 ?: "input-${parsed.id}"
-            val merged = existing?.second?.request?.let { old -> parsed.copy(draftAnswers = old.draftAnswers) } ?: parsed
+            // Spec: drafts are preserved unless the request carries its own `answers`.
+            val merged = existing?.second?.request?.takeIf { reqObj["answers"] !is JsonObject }
+                ?.let { old -> parsed.copy(draftAnswers = old.draftAnswers) } ?: parsed
             updateTurn(turns, targetTurnId) { turn ->
                 val existingIdx = turn.parts.indexOfFirst { it is ChatPart.InputRequest && it.id == parsed.id }
                 val newParts = if (existingIdx >= 0) {
@@ -584,7 +592,10 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                                 part.copy(
                                     request = part.request.copy(
                                         response = response,
-                                        submittedSummary = summary ?: part.request.submittedSummary
+                                        // Without `answers` the host takes the synced drafts as the final answers.
+                                        submittedSummary = summary
+                                            ?: part.request.draftAnswers.values.joinToString(" · ").ifBlank { null }
+                                            ?: part.request.submittedSummary
                                     )
                                 )
                             } else part
@@ -626,27 +637,26 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
             val callId = action["toolCallId"]?.primOrNull?.contentOrNull
                 ?: (action["toolCall"] as? JsonObject)?.get("toolCallId")?.primOrNull?.contentOrNull
                 ?: return turns
-            val chunk = action["content"]?.primOrNull?.contentOrNull
+            val invocationMsg = action["invocationMessage"].textOrMarkdown()?.takeIf { it.isNotBlank() }
+            // `content` is the tool's parameters streaming in (the state's partialInput), not its output: shown as
+            // output, the raw arguments JSON stayed there when the result had no content.
+            val inputDelta = action["toolInputDelta"]?.primOrNull?.contentOrNull
+                ?: action["inputDelta"]?.primOrNull?.contentOrNull
+                ?: action["content"]?.primOrNull?.contentOrNull
                 ?: action["delta"]?.primOrNull?.contentOrNull
                 ?: action["text"]?.primOrNull?.contentOrNull
                 ?: ""
-            val invocationMsg = action["invocationMessage"].textOrMarkdown()?.takeIf { it.isNotBlank() }
-            val inputDelta = action["toolInputDelta"]?.primOrNull?.contentOrNull
-                ?: action["inputDelta"]?.primOrNull?.contentOrNull
-                ?: ""
-            if (chunk.isEmpty() && inputDelta.isEmpty() && invocationMsg == null) return turns
+            if (inputDelta.isEmpty() && invocationMsg == null) return turns
 
             updateTurn(turns, id) { turn ->
                 val parts = turn.parts.toMutableList()
                 val idx = parts.indexOfFirst { it is ChatPart.ToolCall && it.id == callId }
                 if (idx >= 0) {
                     val old = parts[idx] as ChatPart.ToolCall
-                    val maxOut = if (isTaskCompleteTool(old)) 16000 else 3000
                     val maxIn = if (isTaskCompleteTool(old)) 16000 else 2000
                     parts[idx] = old.copy(
                         displayName = invocationMsg ?: old.displayName,
-                        input = if (inputDelta.isNotEmpty()) (old.input + inputDelta).take(maxIn) else old.input,
-                        output = if (chunk.isNotEmpty()) (old.output + chunk).take(maxOut) else old.output
+                        input = if (inputDelta.isNotEmpty()) (old.input + inputDelta).take(maxIn) else old.input
                     )
                 }
                 turn.copy(parts = parts, isActive = turn.runsOnUpdate())

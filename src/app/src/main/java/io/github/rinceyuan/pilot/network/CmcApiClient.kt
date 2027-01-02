@@ -194,14 +194,15 @@ class CmcApiClient(
         var oldestUpdatedAt: String? = null
         var oldestInstant: java.time.Instant? = null
         for (item in arr) {
+            // An entry of another shape is skipped: a throw kept the cached summary (and its stale filter) for good.
             val obj = item as? JsonObject ?: continue
-            val id = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
-            val archivedAt = obj["archived_at"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-            val deletedAt = obj["deleted_at"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val id = obj["id"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
+            val archivedAt = obj["archived_at"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+            val deletedAt = obj["deleted_at"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
             if (archivedAt == null && deletedAt == null) {
                 activeIds += id
             }
-            val updatedAt = obj["updated_at"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val updatedAt = obj["updated_at"]?.primOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
             val updatedInstant = parseIsoInstantOrNull(updatedAt)
             if (updatedInstant != null && (oldestInstant == null || updatedInstant.isBefore(oldestInstant))) {
                 oldestInstant = updatedInstant
@@ -324,9 +325,10 @@ class CmcApiClient(
         for (el in items) {
             val obj = el as? JsonObject ?: continue
             val task = obj["task"] as? JsonObject
-            val id = task?.get("id")?.jsonPrimitive?.contentOrNull
-                ?: obj["task_id"]?.jsonPrimitive?.contentOrNull
-                ?: obj["id"]?.jsonPrimitive?.contentOrNull
+            // An id of another shape skips the entry instead of failing the whole list (the known pins were kept).
+            val id = task?.get("id")?.primOrNull?.contentOrNull
+                ?: obj["task_id"]?.primOrNull?.contentOrNull
+                ?: obj["id"]?.primOrNull?.contentOrNull
             if (!id.isNullOrBlank()) ids += id
         }
         return ids
@@ -668,11 +670,13 @@ class CmcApiClient(
             maxTurns: Int = 80
         ): List<ChatTurn> {
             val act = actionObj ?: return turns
-            val actType = act["type"]?.jsonPrimitive?.contentOrNull ?: return turns
+            // One malformed action must not fail the whole download (a `type` of the wrong JSON type threw, and the
+            // chat's history never loaded); like live actions (reduceActionsBatch), it is skipped.
+            val actType = act["type"]?.primOrNull?.contentOrNull ?: return turns
             if (!actType.startsWith("chat/")) return turns
             // When root_chat_uri is present, filter out subagent chats so main conversation stays clean
             if (!rootChatUri.isNullOrBlank() && !channel.isNullOrBlank() && channel != rootChatUri) return turns
-            val updated = AhpParser.reduceAction(turns, act)
+            val updated = runCatching { AhpParser.reduceAction(turns, act) }.getOrElse { return turns }
             return if (updated.size > maxTurns) updated.takeLast(maxTurns) else updated
         }
 

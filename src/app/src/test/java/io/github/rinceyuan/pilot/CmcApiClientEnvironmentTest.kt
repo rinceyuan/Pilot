@@ -84,6 +84,14 @@ class CmcApiClientEnvironmentTest {
     }
 
     @Test
+    fun aTaskOrPinOfAnotherShape_isSkippedInsteadOfFailingTheList() = runBlocking {
+        val tasks = """{"tasks":[{"id":{"n":1}},{"id":"t1"},{"id":"t2","archived_at":["x"]}]}"""
+        assertEquals(setOf("t1", "t2"), apiAnswering(200, tasks).listActiveTasksSummary("tok").activeTaskIds)
+        val pins = """{"items":[{"task":{"id":[1]}},{"task":{"id":"p1"}},{"task_id":{"x":1},"id":"p2"}]}"""
+        assertEquals(setOf("p1", "p2"), apiAnswering(200, pins).listPinnedTaskIds("tok"))
+    }
+
+    @Test
     fun deleteTask_alreadyGoneCountsAsDeleted() = runBlocking {
         apiAnswering(404, """{"message":"Not Found"}""").deleteTask("tok", "t1")
         apiAnswering(404, """{"message":"Not Found"}""").unpinTask("tok", "t1")

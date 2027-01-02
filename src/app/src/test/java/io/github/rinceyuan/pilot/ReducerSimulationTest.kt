@@ -113,14 +113,17 @@ class ReducerSimulationTest {
                             }
                         }
                         if (tool.status == ToolCallStatus.RUNNING) {
+                            // Output streams as toolCallContentChanged, each replacing the content so far
+                            // (toolCallDelta carries the parameters, not output).
                             repeat(rnd.nextInt(3)) {
-                                val chunk = "o${rnd.nextInt(100)}"
-                                tool.output += chunk
+                                tool.output += "o${rnd.nextInt(100)}"
                                 actions += buildJsonObject {
-                                    put("type", "chat/toolCallDelta")
+                                    put("type", "chat/toolCallContentChanged")
                                     put("turnId", turnId)
                                     put("toolCallId", callId)
-                                    put("content", chunk)
+                                    put("content", buildJsonArray {
+                                        add(buildJsonObject { put("type", "text"); put("text", tool.output) })
+                                    })
                                 }
                             }
                             if (rnd.nextInt(3) != 0) {

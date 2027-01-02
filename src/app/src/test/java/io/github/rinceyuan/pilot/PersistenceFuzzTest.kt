@@ -176,7 +176,6 @@ class PersistenceFuzzTest {
     private fun expectedRoundTrip(t: ChatTurn, seq: Long) = t.copy(
         parts = t.parts.mapNotNull { p ->
             when (p) {
-                is ChatPart.InputRequest -> null
                 is ChatPart.ToolCall -> p.copy(displayName = p.displayName.ifBlank { p.toolName })
                 else -> p
             }
