@@ -680,6 +680,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 seenFinishedSessionId = chatLeftSeenFinished?.takeIf { nowMs - it.second < SEEN_FINISHED_GRACE_MS }?.first
             )
             nextAttention = reading.next
+            if (reading.seenFinishedSpent) chatLeftSeenFinished = null
             // Which source flipped which session (device: one session alerted 3 times in 12 s, cause unknown).
             flips += reading.flips
             cancelIds = reading.cancelIds

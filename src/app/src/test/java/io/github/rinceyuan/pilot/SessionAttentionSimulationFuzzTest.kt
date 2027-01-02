@@ -183,6 +183,7 @@ class SessionAttentionSimulationFuzzTest {
             val active = if (foreground && screen == AppScreen.CHAT) activeId else null
             val seen = seenFinished?.takeIf { now - it.second < SEEN_FINISHED_GRACE_MS }?.first
             val reading = applySessionAttentionReading(observed, changedAt, updated, active, attention, now, seen)
+            if (reading.seenFinishedSpent) seenFinished = null
             if (reading.flips.isNotEmpty()) log("via $source: ${reading.flips}")
             setAttention(reading.next)
             for (id in reading.cancelIds) jobs.remove(id)
@@ -528,6 +529,25 @@ class SessionAttentionSimulationFuzzTest {
         assertEquals(mapOf("h" to SessionAttention.COMPLETED), unread)
         val seen = computeSessionAttentionUpdates(prev, listOf(SessionSummary(id = "c", state = "idle")), null, emptyMap(), seenFinishedSessionId = "c")
         assertEquals(emptyMap<String, SessionAttention>(), seen)
+    }
+
+    @Test
+    fun aTurnStartedAfterLeavingTheChat_isBadgedWhenItEnds_withinTheSeenFinishedGrace() {
+        // Left with its turn seen ended (the feed already said idle); a turn then runs from the band or the PC.
+        var seen: String? = "c"
+        val observed = mutableMapOf("c" to "idle")
+        val changedAt = mutableMapOf<String, Long>()
+        var attention = emptyMap<String, SessionAttention>()
+        for ((i, state) in listOf("in_progress", "idle").withIndex()) {
+            val reading = applySessionAttentionReading(observed, changedAt, listOf(SessionSummary(id = "c", state = state)), null, attention, i * 1_000L, seen)
+            if (reading.seenFinishedSpent) seen = null
+            attention = reading.next
+        }
+        assertEquals(mapOf("c" to SessionAttention.COMPLETED), attention)
+        // The late end of the turn the user watched is still absorbed, and that uses the grace up.
+        val late = applySessionAttentionReading(mutableMapOf("c" to "in_progress"), mutableMapOf(), listOf(SessionSummary(id = "c", state = "idle")), null, emptyMap(), 0L, "c")
+        assertEquals(emptyMap<String, SessionAttention>(), late.next)
+        assertTrue(late.seenFinishedSpent)
     }
 
     @Test

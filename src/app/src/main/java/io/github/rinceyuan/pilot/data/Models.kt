@@ -276,7 +276,13 @@ class SessionAttentionReading(
     /** Badges this reading took away (their alerts are withdrawn). */
     val cancelIds: List<String>,
     val newlyTriggered: List<Pair<String, SessionAttention>>,
-    val flips: List<String>
+    val flips: List<String>,
+    /**
+     * The seen-finished grace covers one completion only: spent once it absorbed it, or once that session started a
+     * new turn (its end is news). Kept for 20 s regardless, a turn run from the band or the PC right after leaving
+     * the chat ended without a badge, notification or buzz (review).
+     */
+    val seenFinishedSpent: Boolean = false
 )
 
 /**
@@ -294,6 +300,11 @@ fun applySessionAttentionReading(
 ): SessionAttentionReading {
     val statesBefore = HashMap(observedStates)
     val next = computeSessionAttentionUpdates(observedStates, updatedSessions, activeChatSessionId, currentAttention, seenFinishedSessionId)
+    val seenFinishedSpent = seenFinishedSessionId != null && updatedSessions.any { s ->
+        val prev = statesBefore[s.id]?.lowercase()
+        val cur = s.state.lowercase()
+        s.id == seenFinishedSessionId && prev != null && prev != cur && (cur == "in_progress" || prev == "in_progress")
+    }
     for (s in updatedSessions) observedStates[s.id] = s.state
     val flips = mutableListOf<String>()
     for (sid in currentAttention.keys + next.keys) {
@@ -305,7 +316,8 @@ fun applySessionAttentionReading(
         next = next,
         cancelIds = currentAttention.keys.filter { it !in next },
         newlyTriggered = newlyTriggeredAttention(currentAttention, next),
-        flips = flips
+        flips = flips,
+        seenFinishedSpent = seenFinishedSpent
     )
 }
 
