@@ -70,6 +70,9 @@ object AhpHostRestart {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
         val stripped = when {
+            // A long-path UNC share keeps its leading \\: stripped like a drive path it became "UNC\srv\share" (relative).
+            trimmed.startsWith("""\\?\UNC\""", ignoreCase = true) -> "\\\\" + trimmed.substring(8)
+            trimmed.startsWith("//?/UNC/", ignoreCase = true) -> "//" + trimmed.substring(8)
             trimmed.startsWith("""\\?\""") -> trimmed.removePrefix("""\\?\""")
             trimmed.startsWith("//?/") -> trimmed.removePrefix("//?/")
             else -> trimmed
@@ -649,7 +652,9 @@ object AhpHostRestart {
         """.trimMargin() + "\n"
     }
 
-    private fun escapePowerShellSingleQuoted(value: String): String = value.replace("'", "''")
+    /** PowerShell also ends a single-quoted string at the typographic quotes U+2018-U+201B (e.g. a folder "Bob’s repo"). */
+    internal fun escapePowerShellSingleQuoted(value: String): String =
+        value.replace(Regex("['\u2018\u2019\u201A\u201B]")) { it.value + it.value }
 
     private fun escapePosixSingleQuoted(value: String): String = value.replace("'", "'\"'\"'")
 }
@@ -697,7 +702,8 @@ suspend fun AhpSessionClient.triggerHostRestartViaTerminal(
         when (action["type"]?.jsonPrimitive?.contentOrNull) {
             "terminal/data" -> {
                 val data = action["data"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val queries = AhpTerminalParser.cursorQueryCount(data)
+                val before = synchronized(outputLock) { outputBuf.takeLast(3).toString() }
+                val queries = AhpTerminalParser.cursorQueriesIn(data, before)
                 repeat(queries) { answerCursorQuery(uri) }
                 inspectOutput(data)
             }

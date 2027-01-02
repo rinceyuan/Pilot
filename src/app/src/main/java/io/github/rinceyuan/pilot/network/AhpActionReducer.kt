@@ -206,6 +206,9 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                 ?.get("copilot.visibility")?.primOrNull?.contentOrNull
                 .equals("internal", ignoreCase = true)
             val attachmentLabels = extractAttachmentLabels(msgObj?.get("attachments") as? JsonArray)
+            // A duplicate (replayed) start of a turn the host already ended does not reopen it, nor end the turn now
+            // running; a turn is resumed with chat/turnResume.
+            if (turns.any { it.id == id && it.state != null && !it.isActive }) return turns
             // A chat has at most one running turn: one still marked active here missed its end action.
             val turns = turns.map { if (it.isActive && it.id != id) endedWithoutItsAction(it) else it }
             val existingIdx = turns.indexOfFirst { it.id == id }
@@ -373,8 +376,11 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                         ) && statusStr.isBlank()
                     ) {
                         old.status
+                    } else if (old.status in TOOL_ENDED_STATUSES && newStatus !in TOOL_ENDED_STATUSES) {
+                        // A late or duplicate start/ready/result-confirmation request does not bring an ended tool back.
+                        old.status
                     } else {
-                        newStatus
+                        settledIfTurnEnded(turn, newStatus)
                     }
                     parts[idx] = old.copy(
                         toolName = resolvedToolName,
@@ -415,15 +421,14 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                             outputSizeHint = rich.sizeHint,
                             inlineDiff = rich.inlineDiff,
                             subagentSummary = rich.subagentSummary,
-                            status = newStatus,
+                            status = settledIfTurnEnded(turn, newStatus),
                             confirmationTitle = confirmationTitle.orEmpty(),
                             confirmationOptions = parsedOptions
                         )
                     )
                 }
-                // A late end or content update of a tool does not reopen a turn that already ended.
-                val ends = type == "chat/toolCallComplete" || type == "chat/toolCallContentChanged"
-                turn.copy(parts = parts, isActive = if (ends) turn.runsOnUpdate() else true)
+                // A late tool action does not reopen a turn that already ended (runsOnUpdate: a new turn still runs).
+                turn.copy(parts = parts, isActive = turn.runsOnUpdate())
             }
         }
 
@@ -502,18 +507,25 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
         "chat/inputRequested" -> {
             val reqObj = (action["request"] as? JsonObject) ?: return turns
             val parsed = parseInputRequest(reqObj, response = null) ?: return turns
-            val targetTurnId = turnId
+            // A duplicate (replayed) request: an answered one stays answered, a pending one keeps its drafts and turn.
+            val existing = turns.firstNotNullOfOrNull { t ->
+                (t.parts.firstOrNull { it is ChatPart.InputRequest && it.id == parsed.id } as? ChatPart.InputRequest)?.let { t to it }
+            }
+            if (existing != null && !existing.second.request.isPending) return turns
+            val targetTurnId = existing?.first?.id
+                ?: turnId
                 ?: turns.lastOrNull { it.isActive }?.id
                 ?: turns.lastOrNull()?.id
                 ?: "input-${parsed.id}"
+            val merged = existing?.second?.request?.let { old -> parsed.copy(draftAnswers = old.draftAnswers) } ?: parsed
             updateTurn(turns, targetTurnId) { turn ->
                 val existingIdx = turn.parts.indexOfFirst { it is ChatPart.InputRequest && it.id == parsed.id }
                 val newParts = if (existingIdx >= 0) {
-                    turn.parts.toMutableList().also { it[existingIdx] = ChatPart.InputRequest(parsed.id, parsed) }
+                    turn.parts.toMutableList().also { it[existingIdx] = ChatPart.InputRequest(parsed.id, merged) }
                 } else {
-                    turn.parts + ChatPart.InputRequest(parsed.id, parsed)
+                    turn.parts + ChatPart.InputRequest(parsed.id, merged)
                 }
-                turn.copy(parts = newParts, isActive = true)
+                turn.copy(parts = newParts, isActive = turn.runsOnUpdate())
             }
         }
 
@@ -1061,6 +1073,25 @@ private fun updateTurn(
 private fun ChatTurn.runsOnUpdate(): Boolean = isActive || state == null
 
 private val TOOL_ENDED_STATUSES = setOf(ToolCallStatus.COMPLETED, ToolCallStatus.FAILED, ToolCallStatus.CANCELLED)
+
+private val TOOL_OPEN_STATUSES = setOf(
+    ToolCallStatus.RUNNING,
+    ToolCallStatus.PENDING_CONFIRMATION,
+    ToolCallStatus.PENDING_RESULT_CONFIRMATION,
+    ToolCallStatus.AUTH_REQUIRED
+)
+
+/**
+ * A tool action arriving after its turn ended is settled like the turn's end settled its other tools: left open, a
+ * late toolCallReady put an approval of a dead turn on screen (and alerted for it).
+ */
+private fun settledIfTurnEnded(turn: ChatTurn, status: ToolCallStatus): ToolCallStatus =
+    if (status !in TOOL_OPEN_STATUSES || turn.runsOnUpdate()) status
+    else when (turn.state) {
+        "cancelled" -> ToolCallStatus.CANCELLED
+        "error" -> ToolCallStatus.FAILED
+        else -> ToolCallStatus.COMPLETED
+    }
 
 /**
  * A turn that ended without its own end action (only one runs at a time). Its tools still waiting are settled like a

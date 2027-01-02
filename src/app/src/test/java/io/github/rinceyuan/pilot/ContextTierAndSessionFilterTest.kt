@@ -955,6 +955,8 @@ class ContextTierAndSessionFilterTest {
         assertFalse(AhpHostRestart.isWindowsHost("linux", "/root"))
         assertFalse(AhpHostRestart.isWindowsHost(null, "/Users/work"))
         assertEquals("""C:\Users\alice\Downloads""", AhpHostRestart.sanitizeWorkingDirectory("""\\?\C:\Users\alice\Downloads"""))
+        assertEquals("""\\srv\share\proj""", AhpHostRestart.sanitizeWorkingDirectory("""\\?\UNC\srv\share\proj"""))
+        assertEquals("C:\\Bob\u2019\u2019s ''x''", AhpHostRestart.escapePowerShellSingleQuoted("C:\\Bob\u2019s 'x'"))
     }
 
     @Test

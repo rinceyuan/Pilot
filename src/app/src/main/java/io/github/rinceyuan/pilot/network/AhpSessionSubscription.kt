@@ -1872,17 +1872,27 @@ private suspend fun AhpSessionClient.attachToSessionImpl(
         // so L1/L2 delta replay actions apply cleanly on top of the cached transcript. A resume from the cache's seq
         // (not the previous subscription's) needs exactly the cached turns as its base: the screen may show newer
         // ones (the cache kept an older trusted copy), and replaying onto them applied actions twice.
+        // The cache holds only the last turns (MAX_CACHED_TURNS_PER_SESSION): compared whole, a long chat always
+        // differed, and every resume cut the screen to them.
+        val screenAheadOfCache = !sameAsPrevious && cachedBeforeUnsub != null &&
+            _state.value.turns.takeLast(cachedBeforeUnsub.turns.size) != cachedBeforeUnsub.turns
         if (cachedBeforeUnsub != null && cachedBeforeUnsub.turns.isNotEmpty() &&
-            (_state.value.sessionUri != sessionUri || _state.value.turns.isEmpty() ||
-                (!sameAsPrevious && _state.value.turns != cachedBeforeUnsub.turns))
+            (_state.value.sessionUri != sessionUri || _state.value.turns.isEmpty() || screenAheadOfCache)
         ) {
             _state.update { prev ->
-                prev.withRestoredSnapshot(
+                val restored = prev.withRestoredSnapshot(
                     cached = cachedBeforeUnsub,
                     phase = ConnectionPhase.CONNECTING,
                     environmentName = env.name.ifBlank { env.hostname ?: env.id },
                     connectionProgress = buildFastReconnectProgress(env.shortHostName)
                 )
+                // Older turns of this chat on screen (before the cached window) stay, with their paging cursor.
+                val firstCached = cachedBeforeUnsub.turns.first().id
+                val older = if (prev.sessionUri == sessionUri) {
+                    prev.turns.indexOfFirst { it.id == firstCached }.takeIf { it > 0 }?.let { prev.turns.subList(0, it) }
+                } else null
+                if (older.isNullOrEmpty()) restored
+                else restored.copy(turns = older + restored.turns, turnsNextCursor = prev.turnsNextCursor)
             }
         }
         // The old connection (and lastSeenServerSeq) belong to the previous subscription. For another cached

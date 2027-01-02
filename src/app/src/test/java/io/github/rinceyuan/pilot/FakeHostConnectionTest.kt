@@ -1896,6 +1896,26 @@ class FakeHostConnectionTest {
         assertEquals("abc", text(s, "t2-m"))
     }
 
+    @Test
+    fun fastResumeOfALongChat_keepsTurnsBeforeTheCachedWindow() {
+        // More turns than the cache keeps (AhpSessionClient.MAX_CACHED_TURNS_PER_SESSION).
+        repeat(AhpSessionClient.MAX_CACHED_TURNS_PER_SESSION + 10) { i ->
+            host.snapshotTurns.add(0, host.turn("old$i", "q$i", "old$i-m" to "a$i"))
+        }
+        attach()
+        val total = awaitState("connected") { it.phase == ConnectionPhase.CONNECTED }.turns.size
+        assertTrue(total > AhpSessionClient.MAX_CACHED_TURNS_PER_SESSION)
+        client.cacheCurrentSessionSnapshot()
+        val hostB = FakeAhpHost("b").also { extraHosts += it }
+        routeTo = hostB
+        runBlocking { withTimeout(15_000) { client.ensureConnected("gh-token", hostB.env) } }
+        client.closeAllParkedConnections("sleep")
+        client.closeSocketInternal()
+        attach()
+        val s = awaitState("back") { it.phase == ConnectionPhase.CONNECTED && it.sessionUri == host.sessionUri }
+        assertEquals("nothing new: the screen keeps every turn", total, s.turns.size)
+    }
+
     // The bypass's reconnect moves the seq past session actions it discards when it falls back to chat/subscribe.
     @Test
     fun lightweightBypassFallingBackToSubscribe_keepsSessionUpdatesFromItsReconnect() {
