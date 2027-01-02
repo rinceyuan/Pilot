@@ -421,7 +421,9 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
                         )
                     )
                 }
-                turn.copy(parts = parts, isActive = if (type == "chat/toolCallComplete") turn.runsOnUpdate() else true)
+                // A late end or content update of a tool does not reopen a turn that already ended.
+                val ends = type == "chat/toolCallComplete" || type == "chat/toolCallContentChanged"
+                turn.copy(parts = parts, isActive = if (ends) turn.runsOnUpdate() else true)
             }
         }
 
@@ -433,7 +435,9 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
             val nextStatus = if (approved) ToolCallStatus.RUNNING else ToolCallStatus.CANCELLED
             updateTurn(turns, id, createIfMissing = false) { turn ->
                 val parts = turn.parts.map { part ->
-                    if (part is ChatPart.ToolCall && part.id == callId) {
+                    // A local approval applied after another client's approval already ran the tool to its end
+                    // must not show it running again (nothing would settle it).
+                    if (part is ChatPart.ToolCall && part.id == callId && part.status !in TOOL_ENDED_STATUSES) {
                         part.copy(
                             input = editedInput ?: part.input,
                             status = nextStatus,
@@ -452,7 +456,7 @@ fun AhpParser.reduceAction(turns: List<ChatTurn>, action: JsonObject): List<Chat
             val nextStatus = if (approved) ToolCallStatus.COMPLETED else ToolCallStatus.CANCELLED
             updateTurn(turns, id, createIfMissing = false) { turn ->
                 val parts = turn.parts.map { part ->
-                    if (part is ChatPart.ToolCall && part.id == callId) {
+                    if (part is ChatPart.ToolCall && part.id == callId && part.status !in TOOL_ENDED_STATUSES) {
                         part.copy(status = nextStatus)
                     } else part
                 }
@@ -1055,6 +1059,8 @@ private fun updateTurn(
  * A turn whose end is unknown (no state, e.g. its running flag was only cleared locally) runs again.
  */
 private fun ChatTurn.runsOnUpdate(): Boolean = isActive || state == null
+
+private val TOOL_ENDED_STATUSES = setOf(ToolCallStatus.COMPLETED, ToolCallStatus.FAILED, ToolCallStatus.CANCELLED)
 
 /**
  * A turn that ended without its own end action (only one runs at a time). Its tools still waiting are settled like a

@@ -749,11 +749,33 @@ class ContextTierAndSessionFilterTest {
             """{"type":"chat/turnComplete","turnId":"t1"}""",
             // Stragglers after the end action: they must not leave the chat "running" for good.
             """{"type":"chat/toolCallComplete","turnId":"t1","toolCallId":"c1","success":true}""",
+            """{"type":"chat/toolCallContentChanged","turnId":"t1","toolCallId":"c1","content":"tail"}""",
             """{"type":"chat/responsePart","turnId":"t1","part":{"kind":"markdown","id":"m9","content":"late"}}""",
             """{"type":"chat/delta","turnId":"t1","partId":"m9","content":" text"}"""
         )
         assertNull(done.lastOrNull { it.isActive })
         assertEquals("t1", done.single().id)
+    }
+
+    @Test
+    fun approvalAppliedAfterTheToolEnded_keepsItEnded() {
+        val turns = listOf(ChatTurn(id = "t1", isActive = true)).reduce(
+            """{"type":"chat/toolCallStart","turnId":"t1","toolCallId":"c1","toolName":"bash"}""",
+            """{"type":"chat/toolCallComplete","turnId":"t1","toolCallId":"c1","result":{"success":true}}""",
+            """{"type":"chat/toolCallConfirmed","turnId":"t1","toolCallId":"c1","approved":true}"""
+        )
+        assertEquals(ToolCallStatus.COMPLETED, turns.single().parts.filterIsInstance<ChatPart.ToolCall>().single().status)
+    }
+
+    @Test
+    fun inputAnswerDraftFromAnotherClient_inTheAhpShape_isShown() {
+        assertEquals("foo", AhpParser.formatSingleInputAnswer(act(
+            """{"state":"draft","value":{"kind":"text","value":"foo"}}"""
+        )))
+        assertEquals("b / other", AhpParser.formatSingleInputAnswer(act(
+            """{"state":"draft","value":{"kind":"selected","value":"b","freeformValues":["other"]}}"""
+        )))
+        assertNull(AhpParser.formatSingleInputAnswer(act("""{"state":"skipped"}""")))
     }
 
     @Test

@@ -1073,8 +1073,14 @@ object AhpParser {
         val parts = answersObj.entries.mapNotNull { (_, v) ->
             val ansObj = v as? JsonObject ?: return@mapNotNull null
             val valObj = ansObj["value"] as? JsonObject ?: return@mapNotNull null
-            val kind = valObj["kind"]?.primOrNull?.contentOrNull
-            when (kind) {
+            formatInputAnswerValue(valObj)
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+    }
+
+    private fun formatInputAnswerValue(valObj: JsonObject): String? {
+        val kind = valObj["kind"]?.primOrNull?.contentOrNull
+        return when (kind) {
                 "text" -> valObj["value"]?.primOrNull?.contentOrNull
                 "boolean" -> if (valObj["value"]?.primOrNull?.booleanOrNull == true) "是" else "否"
                 "number" -> valObj["value"]?.primOrNull?.contentOrNull
@@ -1092,8 +1098,6 @@ object AhpParser {
                 }
                 else -> valObj["value"]?.primOrNull?.contentOrNull
             }?.takeIf { it.isNotBlank() }
-        }
-        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
     }
 
     fun parseGetPlanResult(result: JsonObject): SessionPlanState {
@@ -1170,6 +1174,8 @@ object AhpParser {
         if (el == null || el is JsonNull) return null
         if (el is JsonPrimitive) return el.contentOrNull?.takeIf { it.isNotBlank() }
         val obj = el as? JsonObject ?: return null
+        // AHP ChatInputAnswer: {state, value: {kind, value, freeformValues}} (what this app sends too); skipped has no value.
+        (obj["value"] as? JsonObject)?.let { return formatInputAnswerValue(it) }
         val kind = obj["kind"]?.primOrNull?.contentOrNull
         return when (kind) {
             "text" -> obj["value"]?.primOrNull?.contentOrNull
