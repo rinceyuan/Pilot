@@ -39,13 +39,13 @@ import io.github.rinceyuan.pilot.data.ToolCallStatus
 import io.github.rinceyuan.pilot.data.answerInputRequestFromText
 import io.github.rinceyuan.pilot.data.applyDisposedSessionState
 import io.github.rinceyuan.pilot.data.inputRequestReplyHint
-import io.github.rinceyuan.pilot.data.computeSessionAttentionUpdates
+import io.github.rinceyuan.pilot.data.applySessionAttentionReading
 import io.github.rinceyuan.pilot.data.COMPLETED_ALERT_SETTLE_MS
 import io.github.rinceyuan.pilot.data.COMPLETED_ALERT_LIVE_HOLD_MS
+import io.github.rinceyuan.pilot.data.SEEN_FINISHED_GRACE_MS
 import io.github.rinceyuan.pilot.data.settledAttention
 import io.github.rinceyuan.pilot.data.enrichSessionTitles
 import io.github.rinceyuan.pilot.data.isPlaceholderSessionTitle
-import io.github.rinceyuan.pilot.data.newlyTriggeredAttention
 import io.github.rinceyuan.pilot.data.resolveBestSessionTitle
 import io.github.rinceyuan.pilot.network.*
 import io.github.rinceyuan.pilot.service.CopilotIslandService
@@ -665,32 +665,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cancelIds: List<String>
         val toPost: List<PendingCrossHostAlert>
         val candidates: List<PendingCrossHostAlert>
+        val newlyTriggered: List<Pair<String, SessionAttention>>
         val flips = mutableListOf<String>()
 
         synchronized(attentionLock) {
-            val statesBefore = HashMap(lastObservedSessionStates)
-            nextAttention = computeSessionAttentionUpdates(
-                previousStates = lastObservedSessionStates,
+            val nowMs = System.currentTimeMillis()
+            val reading = applySessionAttentionReading(
+                observedStates = lastObservedSessionStates,
+                changedAtMs = attentionChangedAtMs,
                 updatedSessions = updatedSessions,
                 activeChatSessionId = activeChatSessionId,
-                currentAttention = currentAttention
+                currentAttention = currentAttention,
+                nowMs = nowMs,
+                seenFinishedSessionId = chatLeftSeenFinished?.takeIf { nowMs - it.second < SEEN_FINISHED_GRACE_MS }?.first
             )
-            for (s in updatedSessions) {
-                lastObservedSessionStates[s.id] = s.state
-            }
+            nextAttention = reading.next
             // Which source flipped which session (device: one session alerted 3 times in 12 s, cause unknown).
-            val changedAt = System.currentTimeMillis()
-            for (sid in currentAttention.keys + nextAttention.keys) {
-                if (currentAttention[sid] == nextAttention[sid]) continue
-                attentionChangedAtMs[sid] = changedAt
-                flips += "${sid.take(8)} ${currentAttention[sid]}->${nextAttention[sid]} (state ${statesBefore[sid]}->${lastObservedSessionStates[sid]})"
-            }
-            cancelIds = currentAttention.keys.filter { it !in nextAttention }
-            val shouldPostOsAlert = !foreground || activeChatSessionId != null
+            flips += reading.flips
+            cancelIds = reading.cancelIds
+            newlyTriggered = reading.newlyTriggered
             // Built even when no notification is due now: a completion posts after settling, by the state then.
             run {
                 val sessionsById = updatedSessions.associateBy { it.id }
-                val newlyTriggered = newlyTriggeredAttention(currentAttention, nextAttention)
                 candidates = newlyTriggered.mapNotNull { (sid, level) ->
                     if (sid == activeChatSessionId && foreground) return@mapNotNull null
                     val session = sessionsById[sid] ?: return@mapNotNull null
@@ -705,7 +701,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
-            toPost = if (shouldPostOsAlert) candidates else emptyList()
+            toPost = candidates.filter { shouldPostSessionAlert(foreground, st.screen, st.activeSessionSummary?.id, it.sessionId) }
         }
 
         if (nextAttention != currentAttention) {
@@ -723,8 +719,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         toPost.filter { it.attention != SessionAttention.COMPLETED }.forEach(::postCrossHostAlert)
         // Completions alert (notification, band) only once they have settled; the band also needs this call-back when no
         // notification is due (app on screen), since nothing else may change in the meantime.
-        val newlyCompleted = newlyTriggeredAttention(currentAttention, nextAttention)
-            .filter { it.second == SessionAttention.COMPLETED }.map { it.first }
+        val newlyCompleted = newlyTriggered.filter { it.second == SessionAttention.COMPLETED }.map { it.first }
         for (sid in newlyCompleted) {
             val osAlert = candidates.firstOrNull { it.sessionId == sid }
             val since = attentionChangedAtMs[sid]
@@ -777,6 +772,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * The chat on screen is about to leave it (list, another chat, image studio, background). A turn the user watched
+     * end there is no news for the list: the feed reports it a second or two later, and then badged it 已完成 and
+     * notified (the chat no longer counted as open), e.g. for pressing home right after the reply ended.
+     */
+    private fun noteChatLeftView() {
+        val st = _uiState.value
+        val session = st.activeSessionSummary ?: return
+        if (!isAppInForeground || st.screen != AppScreen.CHAT) return
+        val live = liveState.value
+        val turnEnded = live.phase == ConnectionPhase.CONNECTED && live.sessionUri == session.ahpResourceUri &&
+            live.activeTurnId == null && live.turns.isNotEmpty()
+        chatLeftSeenFinished = if (turnEnded) session.id to System.currentTimeMillis() else null
+    }
+
+    /** The chat last left with its turn seen ended, and when; see [noteChatLeftView] and [SEEN_FINISHED_GRACE_MS]. */
+    @Volatile
+    private var chatLeftSeenFinished: Pair<String, Long>? = null
+
     private fun liveTurnStillRunning(sessionId: String): Boolean {
         if (ahpSuspendedForScreenOff) return false
         val live = liveState.value
@@ -786,9 +800,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun shouldPostOsAlertNow(sessionId: String): Boolean {
-        if (!isAppInForeground) return true
         val st = _uiState.value
-        return st.screen == AppScreen.CHAT && st.activeSessionSummary?.id != sessionId
+        return shouldPostSessionAlert(isAppInForeground, st.screen, st.activeSessionSummary?.id, sessionId)
     }
 
     /**
@@ -2444,7 +2457,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 applyHydratedCloudMetadata(it, hydratedCloudSessionCache[it.id])
                             }
                             discoveredHostSessions[host.id] = hydratedInitially
-                            hostListFetchedAtMs[host.id] = System.currentTimeMillis()
+                            // When it was asked: a probe takes seconds, and its reading taken as of its answer beat a
+                            // cloud update from meanwhile (a turn started then listed as idle, and badged 已完成).
+                            hostListFetchedAtMs[host.id] = listAskedAtMs
                             val discoveredDirs = hydratedInitially.mapNotNull { it.workingDirectory }
                             val updatedRecentDirs = if (discoveredDirs.isNotEmpty()) {
                                 tokenStore.recordRecentDirectories(host.id, discoveredDirs)
@@ -2465,6 +2480,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         recentDirectoriesByHost = updatedRecentDirs ?: st.recentDirectoriesByHost
                                     )
                                 }
+                                // What the host list changed is news now: left to the next refresh or feed event, a
+                                // host-only session's finished turn was badged late, often after the user had opened
+                                // and read it meanwhile.
+                                reconcileSessionAttention(mergedNow, stNow.environments, "host")
                             }
                             publishMergedHostSessions()
                             clearAttentionReadElsewhere(hostSessions, listAskedAtMs)
@@ -2583,6 +2602,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         // The window counts from leaving a chat, so the one left now is noted again.
         _uiState.value.activeSessionSummary?.takeIf { it.id != session.id }?.let {
+            noteChatLeftView()
             recentlyOpenedSessions.note(it.id, System.currentTimeMillis())
         }
         recentlyOpenedSessions.note(session.id, System.currentTimeMillis())
@@ -3674,6 +3694,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onAppBackgrounded() {
         Log.i(CONN_LOG_TAG, "app backgrounded")
         diagnosticsLog.record("Lifecycle", "app backgrounded phase=${liveState.value.phase}")
+        noteChatLeftView()
         isAppInForeground = false
         PinnedSessionRefreshWorker.isForegroundAppActive = false
         lastBackgroundedAtMs = System.currentTimeMillis()
@@ -3738,17 +3759,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val activeChatId = if (_uiState.value.screen == AppScreen.CHAT) _uiState.value.activeSessionSummary?.id else null
         if (bgAttention.isNotEmpty() || lastBgAt != _uiState.value.lastPinnedBgRefreshAtMs) {
             _uiState.update { cur ->
-                val merged = LinkedHashMap(cur.attentionSessions)
-                for ((sid, level) in bgAttention) {
-                    if (sid == activeChatId) continue
-                    val prev = merged[sid]
-                    if (prev == null || (prev == SessionAttention.COMPLETED && level == SessionAttention.NEEDS_ATTENTION)) {
-                        merged[sid] = level
-                    }
-                }
-                // One the worker dropped meanwhile (running again, archived): kept, a stale 已完成 blocked that
-                // session's next completion alert.
-                for (sid in bgTracked) if (sid !in bgAttention) merged.remove(sid)
+                val merged = mergeWorkerPinnedAttention(cur.attentionSessions, bgAttention, bgTracked, activeChatId)
                 cur.copy(attentionSessions = merged, lastPinnedBgRefreshAtMs = lastBgAt)
             }
         }
@@ -3887,6 +3898,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun backToSessions() {
+        noteChatLeftView()
         _uiState.value.activeSessionSummary?.let {
             recentlyOpenedSessions.note(it.id, System.currentTimeMillis())
             tokenStore.setRecentlyOpenedSessions(recentlyOpenedSessions.entries())
@@ -4454,13 +4466,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** A session the host reports as read (seen on the PC or another client) no longer needs the 未读 badge. */
     private fun clearAttentionReadElsewhere(hostSessions: List<SessionSummary>, listAskedAtMs: Long) {
-        val readIds = hostSessions.filter { it.hostIsRead == true }.mapTo(HashSet()) { it.id }
-        if (readIds.isEmpty()) return
-        // A probe takes seconds: its read bit is from before a completion that came in meanwhile (the previous turn's),
-        // and cleared that new badge, its settling alert and the band buzz.
-        val cleared = _uiState.value.attentionSessions.filter { (id, level) ->
-            level == SessionAttention.COMPLETED && id in readIds && (attentionChangedAtMs[id] ?: 0L) < listAskedAtMs
-        }.keys
+        val cleared = attentionReadOnHost(_uiState.value.attentionSessions, attentionChangedAtMs, hostSessions, listAskedAtMs)
         if (cleared.isEmpty()) return
         diagnosticsLog.record("Attention", "unread cleared by host read bit: ${cleared.joinToString { it.take(8) }}")
         _uiState.update { st -> st.copy(attentionSessions = st.attentionSessions - cleared) }
@@ -4817,6 +4823,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openImageStudio(sessionId: String? = null) {
+        noteChatLeftView()
         _uiState.update { st ->
             val ret = if (st.screen == AppScreen.CHAT) AppScreen.CHAT else AppScreen.SESSIONS
             st.copy(
@@ -4947,6 +4954,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 AppScreen.SESSIONS
             }
             st.copy(screen = target)
+        }
+        // Back in the chat left for the studio: what it got meanwhile is read now, as on opening it. Its 未读 badge (and
+        // the notification) stayed after the user had read it, and a completion settling then still buzzed the band.
+        val st = _uiState.value
+        val session = st.activeSessionSummary?.takeIf { st.screen == AppScreen.CHAT } ?: return
+        tokenStore.clearPendingPinnedAttentionFor(session.id)
+        forgetPendingAlert(session.id)
+        CopilotIslandService.cancelCrossHostSessionAlert(getApplication(), session.id, force = true)
+        if (session.id in st.attentionSessions) {
+            _uiState.update { it.copy(attentionSessions = it.attentionSessions - session.id) }
         }
     }
 
@@ -7456,11 +7473,72 @@ internal fun applyCompletionInsert(
 /**
  * State of a session listed by both the cloud and its host. The cloud wins for its own task states and for updates
  * newer than our last read of the host list; a later host reading wins (the cloud reports idle when the agent's
- * reply ends while the CLI may keep the turn open for attached background work).
+ * reply ends while the CLI may keep the turn open for attached background work). The cloud's waiting-for-the-user state
+ * gives way only to a later idle host reading (answered or cancelled on the PC).
  */
 internal fun mergeHostSessionState(cloudState: String, cloudUpdatedAt: String?, hostState: String, hostSeenAtMs: Long?): String {
-    if (cloudState != "in_progress" && cloudState != "idle") return hostState
+    val cloudWaits = io.github.rinceyuan.pilot.data.isWaitingForUserState(cloudState)
+    if (cloudState != "in_progress" && cloudState != "idle" && !cloudWaits) return hostState
     val cloudAtMs = io.github.rinceyuan.pilot.network.parseIsoInstantOrNull(cloudUpdatedAt)?.toEpochMilli()
     val hostIsNewer = hostSeenAtMs != null && (cloudAtMs == null || hostSeenAtMs > cloudAtMs)
+    // The host lists a session waiting for input as running (InProgress | InputNeeded), and an older host reading
+    // often as idle: either replaced the cloud's waiting state, which dropped the 待处理 badge and withdrew its alert.
+    if (cloudWaits && (!hostIsNewer || hostState != "idle")) return cloudState
     return if (hostIsNewer) hostState else cloudState
+}
+
+/**
+ * 未读 badges a host list's read bits clear (seen on the PC or another client). A probe takes seconds: its read bit is
+ * from before a completion that came in meanwhile (the previous turn's), so only older badges are cleared.
+ */
+internal fun attentionReadOnHost(
+    attention: Map<String, SessionAttention>,
+    changedAtMs: Map<String, Long>,
+    hostSessions: List<SessionSummary>,
+    listAskedAtMs: Long
+): Set<String> {
+    val readIds = hostSessions.filter { it.hostIsRead == true }.mapTo(HashSet()) { it.id }
+    if (readIds.isEmpty()) return emptySet()
+    return attention.filter { (id, level) ->
+        level == SessionAttention.COMPLETED && id in readIds && (changedAtMs[id] ?: 0L) < listAskedAtMs
+    }.keys
+}
+
+/**
+ * The badges after merging what the pinned-session worker found while the app was away ([workerAttention] for the
+ * sessions it tracks, [workerTracked]); the open chat [activeChatId] gets none.
+ */
+internal fun mergeWorkerPinnedAttention(
+    current: Map<String, SessionAttention>,
+    workerAttention: Map<String, SessionAttention>,
+    workerTracked: Set<String>,
+    activeChatId: String?
+): Map<String, SessionAttention> {
+    val merged = LinkedHashMap(current)
+    for ((sid, level) in workerAttention) {
+        if (sid == activeChatId) continue
+        val prev = merged[sid]
+        // A tracked session's level is the worker's, which started from this app's: escalating only, a 待处理 stayed
+        // on a session the worker saw answered and finish since (已完成), until it was opened.
+        if (prev == null || sid in workerTracked || (prev == SessionAttention.COMPLETED && level == SessionAttention.NEEDS_ATTENTION)) {
+            merged[sid] = level
+        }
+    }
+    // One the worker dropped meanwhile (running again, archived): kept, a stale 已完成 blocked that
+    // session's next completion alert.
+    for (sid in workerTracked) if (sid !in workerAttention) merged.remove(sid)
+    return merged
+}
+
+/**
+ * Whether an alert for [sessionId] goes out as a notification: not while the list (with its badges) or that chat is on
+ * screen. The image studio covers the list too: an approval asked meanwhile was neither notified nor seen.
+ */
+internal fun shouldPostSessionAlert(foreground: Boolean, screen: AppScreen, activeSessionId: String?, sessionId: String): Boolean {
+    if (!foreground) return true
+    return when (screen) {
+        AppScreen.SESSIONS -> false
+        AppScreen.CHAT -> activeSessionId != sessionId
+        AppScreen.LOGIN, AppScreen.IMAGE_STUDIO -> true
+    }
 }

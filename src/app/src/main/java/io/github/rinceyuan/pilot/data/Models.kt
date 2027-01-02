@@ -233,7 +233,9 @@ fun computeSessionAttentionUpdates(
     previousStates: Map<String, String>,
     updatedSessions: List<SessionSummary>,
     activeChatSessionId: String?,
-    currentAttention: Map<String, SessionAttention>
+    currentAttention: Map<String, SessionAttention>,
+    /** A chat just left after its turn was seen ending there: that completion is not news (see SEEN_FINISHED_GRACE_MS). */
+    seenFinishedSessionId: String? = null
 ): Map<String, SessionAttention> {
     if (updatedSessions.isEmpty()) return currentAttention
     // A session missing from one refresh keeps its badge: host-only sessions drop out whenever that host's
@@ -244,16 +246,17 @@ fun computeSessionAttentionUpdates(
         val prev = previousStates[s.id]?.lowercase()
         val cur = s.state.lowercase()
         if (prev == null || prev == cur) continue
-        fun waiting(state: String) = state.contains("wait") || state.contains("attention") || state.contains("approval") ||
-            state.contains("input")
         when {
-            waiting(cur) -> next[s.id] = SessionAttention.NEEDS_ATTENTION
+            isWaitingForUserState(cur) -> next[s.id] = SessionAttention.NEEDS_ATTENTION
             // Waiting straight to idle: the question was answered or cancelled on the PC (a refresh may miss the brief
             // in_progress between). Kept, the 待处理 badge and its alert stayed until the session was opened.
-            waiting(prev) && (cur == "idle" || cur == "completed") ->
+            isWaitingForUserState(prev) && (cur == "idle" || cur == "completed") ->
                 if (next[s.id] == SessionAttention.NEEDS_ATTENTION) next.remove(s.id)
+            // Not when the host lists it as read along with that state (a host-only session is only seen finished
+            // through a host probe, often after the user already read the turn in its chat, here or on the PC), nor
+            // for the chat just left after the user saw that turn end in it.
             prev == "in_progress" && (cur == "idle" || cur == "completed") ->
-                if (next[s.id] != SessionAttention.NEEDS_ATTENTION) {
+                if (next[s.id] != SessionAttention.NEEDS_ATTENTION && s.hostIsRead != true && s.id != seenFinishedSessionId) {
                     next[s.id] = SessionAttention.COMPLETED
                 }
             cur == "in_progress" ->
@@ -263,12 +266,61 @@ fun computeSessionAttentionUpdates(
     return next
 }
 
+/** A session state that waits for the user (approval, an answer, input). */
+fun isWaitingForUserState(state: String): Boolean = state.lowercase().let {
+    it.contains("wait") || it.contains("attention") || it.contains("approval") || it.contains("input")
+}
+
+class SessionAttentionReading(
+    val next: Map<String, SessionAttention>,
+    /** Badges this reading took away (their alerts are withdrawn). */
+    val cancelIds: List<String>,
+    val newlyTriggered: List<Pair<String, SessionAttention>>,
+    val flips: List<String>
+)
+
+/**
+ * Applies one reading of the session list to the badges. [observedStates] (what the next reading is compared with) and
+ * [changedAtMs] (when each badge last changed, see [COMPLETED_ALERT_SETTLE_MS]) are updated in place.
+ */
+fun applySessionAttentionReading(
+    observedStates: MutableMap<String, String>,
+    changedAtMs: MutableMap<String, Long>,
+    updatedSessions: List<SessionSummary>,
+    activeChatSessionId: String?,
+    currentAttention: Map<String, SessionAttention>,
+    nowMs: Long,
+    seenFinishedSessionId: String? = null
+): SessionAttentionReading {
+    val statesBefore = HashMap(observedStates)
+    val next = computeSessionAttentionUpdates(observedStates, updatedSessions, activeChatSessionId, currentAttention, seenFinishedSessionId)
+    for (s in updatedSessions) observedStates[s.id] = s.state
+    val flips = mutableListOf<String>()
+    for (sid in currentAttention.keys + next.keys) {
+        if (currentAttention[sid] == next[sid]) continue
+        changedAtMs[sid] = nowMs
+        flips += "${sid.take(8)} ${currentAttention[sid]}->${next[sid]} (state ${statesBefore[sid]}->${observedStates[sid]})"
+    }
+    return SessionAttentionReading(
+        next = next,
+        cancelIds = currentAttention.keys.filter { it !in next },
+        newlyTriggered = newlyTriggeredAttention(currentAttention, next),
+        flips = flips
+    )
+}
+
 /**
  * A turn ending with the next one already queued leaves its session idle for under a second (device: idle, then
  * in_progress 0.5 s later), and alerting that buzzed the band, notified and caught the session up for nothing. A
  * completed alert therefore waits until the session has stayed finished this long.
  */
 const val COMPLETED_ALERT_SETTLE_MS = 5_000L
+
+/**
+ * How long after leaving a chat whose turn was seen ending there a completion of it counts as that seen one: the task
+ * feed reports it a second or two late, and a refresh or host probe asked before it later still.
+ */
+const val SEEN_FINISHED_GRACE_MS = 20_000L
 
 /** Longest a settled completion waits for the live turn of the subscribed session to end (the feed said idle early). */
 const val COMPLETED_ALERT_LIVE_HOLD_MS = 60_000L

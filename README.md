@@ -26,7 +26,7 @@ No port forwarding, reverse tunnels, or public IPs required. Pilot connects dire
 
 ### 1. Multi-Host Fleet & Instant Cold Start
 * **Unified Multi-Host Management**: Automatically discovers all online Copilot CLI hosts and reconciles cloud sessions against live host `listSessions` state (distinguishing active vs. sleeping sessions).
-* **Cross-Host Completion & Attention Badges + Deep-Link OS Notifications**: While backgrounded or chatting in another session, sessions on other hosts that finish (`Completed`) or pause for approval/input (`Needs attention`) both light up an in-app badge and post a per-session Android notification (`Completed` / `Needs attention`) — tapping the notification jumps directly into that target session.
+* **Cross-Host Completion & Attention Badges + Deep-Link OS Notifications**: While backgrounded, chatting in another session or in the image studio, sessions on other hosts that finish (`Completed`) or pause for approval/input (`Needs attention`) both light up an in-app badge and post a per-session Android notification (`Completed` / `Needs attention`) — tapping the notification jumps directly into that target session.
 * **Cold-Start Snapshot Cache**: Caches the last session/host list locally (with HPKE keys stripped) so the home screen renders immediately on launch while fresh data streams in silently.
 * **Fast Switching, Pinning & Remote Creation**: Tap the chat title bar to open the quick session switcher; pin cloud tasks or local-only sessions; browse remote directories (`resourceList` / `extensions/listProjects`) to create, rename, archive, or destroy sessions remotely.
 
